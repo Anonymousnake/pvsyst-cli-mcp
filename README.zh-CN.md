@@ -2,7 +2,7 @@
 
 [English](README.md) · **简体中文** · [从 v0.109.0 迁移](docs/v2/migration-guide.md) · [MIT 许可证](LICENSE)
 
-**V2（0.200.0）仍在开发，尚未发布。** CLI 和 MCP 共用同一个研究服务。[V2 工程约定](docs/v2/v2-contracts.md)说明目标行为。已验证的功能与仍需验收的项目请查阅[能力清单](docs/v2/capability-ledger.json)。
+**V2（0.200.1）仍在开发，尚未发布。** CLI 和 MCP 共用同一个研究服务。[V2 工程约定](docs/v2/v2-contracts.md)说明目标行为。已验证的功能与仍需验收的项目请查阅[能力清单](docs/v2/capability-ledger.json)。
 
 PVsyst CLI MCP 将项目原始资料、物理模型、仿真回读和工程交付对应起来，便于另一位工程师独立复核。适用对象为 **固定倾角大型地面电站**和**常规工商业（C&I）屋顶光伏**。仅面向 Windows x64，直接调用 `PVsystCLI.exe`，不操作图形界面。原生仿真需要自行安装并授权使用 PVsyst 8；每次启动须获明确许可，同一 Windows 用户配置下同时只运行一个进程。
 
@@ -23,7 +23,7 @@ Windows x64 的 `cp310-abi3` wheel 已包含 Rust 内核。持续集成的目标
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install ".\pvsyst_cli_mcp-0.200.0-cp310-abi3-win_amd64.whl[pdf]"
+python -m pip install ".\pvsyst_cli_mcp-0.200.1-cp310-abi3-win_amd64.whl[pdf]"
 pvsyst status
 pvsyst catalog --kind components
 pvsyst inspect --sources survey.txt --project campus
@@ -33,7 +33,9 @@ pvsyst inspect --sources survey.txt --project campus
 
 `pvsyst-cli-mcp` 启动同一个标准输入输出服务，不增加工具。用 `PVSYST_WORKSPACE` 指定独立项目目录（默认为当前目录），CLI 和 MCP 应使用同一目录。输入和 ZIP 目标均使用相对路径。`.pvsyst` 保存证据绑定、原生输入和已完成的研究，不应作为交付包分发。非默认安装位置请用 `PVSYST_CLI` 指定已授权的 8.1.7.49382 可执行文件。状态查询不会启动 PVsyst 或检查许可证。
 
-执行最后一条命令前，请创建内容为 `Site: Mesa` 的 `survey.txt`。设计时提交 `*.packet.json`，包含 `scope` 及 `documents` 数组，每条记录形如 `{ "path": "Survey.txt", "kind": "text", "revision": "A" }`。提交测量资料、授权、已安装或拟建接线、PAN、OND、站点和逐时气象数据，完整示例见 `tests/support/plant.py`。预览时引用检查结果中的授权事实编号和项目范围。当前仅接通有据可查的固定式阵列流程；未支持的操作会返回阻断原因和处理建议。暂不推荐不代表模拟失败，CLI 退出码 3 不授权再次启动模拟。
+执行最后一条命令前，请创建内容为 `Site: Mesa` 的 `survey.txt`。正式研究时，使用 `project` 指定项目范围，使用 `sources` 列出工作区内的原始文件，包括签署的指令、电网许可、测量资料、接线表、PAN、OND、站点和逐时气象数据。合成示例见 `tests/support/loose_plant.py`。仍支持 `*.packet.json`，示例见 `tests/support/plant.py`。
+
+预览时引用检查返回的 `evidence_id`、项目范围 `case_id` 和授权事实编号 `authority_id`。比较时还要提交完整的 `candidate_ids` 和 `policy_id`。修订预算包含已核实的母方案，比较预算则指剩余可启动次数。批准前请核对变更、费用、限制和所需次数。核准交流容量与并网注入上限互不替代。增量净现值按基准方案计算，单独列出电量、首年结算和折现差额。平局、经济证据不足或仅限研究时不选出推荐方案。CLI 退出码 3 不授权再次启动模拟。
 
 ## 同一套接口，16 个工具
 

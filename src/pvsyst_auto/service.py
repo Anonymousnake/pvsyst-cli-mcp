@@ -379,10 +379,7 @@ class StudyService:
                             for options, _, model, _ in requests for finding in model.findings
                             if finding.status == "hard_infeasible")
             raise ValueError("hard_infeasible: " + "; ".join(reasons))
-        station_key = (station, series)
-        if station_key not in self._stations:
-            self._stations[station_key] = self.provider.convert(station, series)
-        met, sit = self._stations[station_key]
+        met, sit = self._station_inputs(station, series, parent)
         plans = []
         for options, initial_policy, initial_model, initial_owner in requests:
             policy, model, field, owner = solve(inspected.batch, weather_digest=sha256(met).hexdigest(), **options)
@@ -399,6 +396,17 @@ class StudyService:
             self._remember_plan(plan)
             plans.append(plan)
         return tuple(plans)
+
+    def _station_inputs(self, station, series, parent):
+        if parent:
+            inputs = self.compiled_inputs(parent.execution)
+            weather = {item.role: inputs[item.name] for item in parent.execution.dependencies
+                       if item.role in ("MET", "SIT")}
+            return weather["MET"], weather["SIT"]
+        key = station, series
+        if key not in self._stations:
+            self._stations[key] = self.provider.convert(station, series)
+        return self._stations[key]
 
     def _compile(self, model, field, origins, station, weather, met, sit, components, parent):
         panel = self._component_bytes(components[0])

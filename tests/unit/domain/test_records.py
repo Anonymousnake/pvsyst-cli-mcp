@@ -107,6 +107,42 @@ class DomainRecords(unittest.TestCase):
         attempt = replace(cls.receipt.attempts[0], launch_id=launch)
         return replace(cls.receipt, execution=plan, saved_model=saved, attempts=(attempt,), holds=plan.model.holds)
 
+    def test_export_limit_checks_every_signed_interval_at_receipt_construction(self):
+        for limit in (0, 4):
+            citation = domain.CandidateFact("cap", "permit:2", "register", "rev-a", "export_limit",
+                                            f"{limit} kW", limit, "kW", "meter", "approved", "campus", "project")
+            ledger = replace(self.ledger, facts=self.ledger.facts + (citation,),
+                             resolved_ids=self.ledger.resolved_ids + ("cap",))
+            intent = replace(self.spec.intent, export_limit_kw=limit, export_fact_id="cap")
+            model = replace(self.model, spec=replace(self.spec, ledger=ledger, intent=intent))
+            for step in (900, 3600):
+                output = replace(self.execution.output, cadence_seconds=step)
+                execution = replace(self.execution, output=output, model=model)
+                saved = replace(self.receipt.saved_model, model_id=model.model_id)
+                series = tuple(replace(item, timestamps_utc=(0, step)) for item in self.receipt.readback.series)
+                for extra in (0, 0.002):
+                    values = (-2, limit * step / 3600 + extra)
+                    samples = tuple(replace(item, samples=values) if item.variable == "E_Grid" else item
+                                    for item in series)
+                    observed = replace(self.receipt.readback, series=samples)
+                    if extra:
+                        with self.assertRaisesRegex(ValueError, "grid export limit"):
+                            replace(self.receipt, execution=execution, saved_model=saved, readback=observed)
+                    else:
+                        replace(self.receipt, execution=execution, saved_model=saved, readback=observed)
+
+    def test_unapproved_and_missing_investment_metrics_are_not_recommendations(self):
+        prices = tuple(domain.Settlement(binding.receipt.run_id, "1" * 64, 502, "USD") for binding in self.bindings)
+        enriched = tuple(replace(price, incremental_npv_minor=1200) for price in prices)
+        with self.assertRaisesRegex(ValueError, "unapproved NPV"):
+            replace(self.decision, settlement=enriched)
+        with self.assertRaisesRegex(ValueError, "requires settlement"):
+            replace(self.policy, required_evidence=("native_readback", "incremental_npv"))
+        policy = replace(self.policy, required_evidence=("native_readback", "settlement", "incremental_npv"))
+        plan = replace(self.plan, policy=policy)
+        with self.assertRaisesRegex(ValueError, "unverified feasible challenger"):
+            replace(self.decision, plan=plan, settlement=(enriched[0], prices[1]))
+
     def test_seven_wire_roots_round_trip_frozen_and_schema_checked(self):
         records = (self.ledger, self.spec, self.policy, self.model, self.receipt, self.decision, self.artifact)
         self.assertEqual(tuple(map(type, records)), domain.RECORD_TYPES)

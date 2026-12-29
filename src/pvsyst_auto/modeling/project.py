@@ -142,6 +142,9 @@ _LOCK = (r"(?:lock(?:ed)?|retain(?:ed)?|keep|preserve|unchanged|fixed|freeze|fro
 def _mandate(batch, scope, purpose, candidate_id, authority_id):
     named = [item for item in batch.facts if item.field == "candidate" and item.applicability == scope]
     require(all(_option(item) == item.normalized for item in named), "candidate name and column mismatch")
+    if purpose == "as_built":
+        require(candidate_id is None, "reconstruct installed wiring without a proposed option")
+        named = []
     if named or candidate_id is not None:
         require(candidate_id in {item.normalized for item in named}, "select an explicitly authorized candidate")
     owners = _facts(batch, "authorization", candidate_id, scope)
@@ -362,7 +365,10 @@ def _circuit(batch, purpose, topology, parent, owner, planes, fields, equipment,
                                    topology.strings)
     wiring = propose_wiring(topology, authorization_ids=(owner.fact_id,), parent=original.wiring if original else None)
     if not original:
-        return wiring, None, ()
+        changes = ()
+        if candidate_id:
+            changes = (domain.AuthorizedChange("wiring", owner.fact_id, wiring.topology.topology_id),)
+        return wiring, None, changes
     changed = _revision(parent, owner, topology, planes, fields, equipment, physical)
     lineage = domain.ParentLineage(original.spec_id, original.wiring.topology.topology_id)
     geometry_key = "roof-geometry" if original.family == "ci_roof" else "geometry"
@@ -419,7 +425,7 @@ def _authorities(batch, scope, owner, planes, basis):
 
 
 def solve(batch, *, scope, purpose, components, topology, weather_digest, mapped_wind, budget,
-          parent=None, loss_channel=None, basis=None, candidate_id=None, authority_id=None):
+          parent=None, loss_channel=None, basis=None, candidate_id=None, authority_id=None, comparison=False):
     require(not batch.diagnostics, "resolve extraction diagnostics before planning: " + "; ".join(batch.diagnostics))
     require((purpose == "revision") == (parent is not None), "provide a baseline only for a revision")
     if parent is not None:
@@ -447,8 +453,26 @@ def solve(batch, *, scope, purpose, components, topology, weather_digest, mapped
         _validate_parent(parent, spec, policy)
     model = _model(spec, components, fields, candidate_id, parent)
     field = fields[0] if len(fields) == 1 else fields
-    placement(model, field)
+    if model.feasible:
+        try:
+            placement(model, field)
+        except ValueError as error:
+            if not str(error).startswith("hard_infeasible:"):
+                raise
+            citations = tuple(plane.geometry_fact_id for plane in planes)
+            finding = domain.Finding("hard_infeasible", scope, citations, str(error).partition(": ")[2])
+            model = replace(model, findings=model.findings + (finding,), holds=_restrictions(spec, (finding,)))
+    if not model.feasible and not (comparison and candidate_id):
+        reasons = (item.detail for item in model.findings if item.status == "hard_infeasible")
+        raise ValueError("hard_infeasible: " + "; ".join(reasons))
     return policy, model, field, owner.fact_id
+
+
+def _restrictions(spec, findings):
+    exclusions = tuple(domain.Hold("hard_infeasible", item.subject, "project", ("launch",), item.evidence_ids,
+                                   "Revise the design: " + item.detail)
+                       for item in findings if item.status == "hard_infeasible")
+    return spec.holds | domain.HoldSet(exclusions)
 
 
 def _capacity(spec, candidate_id):
@@ -481,13 +505,11 @@ def _model(spec, components, fields, candidate_id, parent):
     _check_module_dimensions(panel, fields, parent)
     devices = tuple(domain.Inverter(name, inverter.model, inverter.mppt_count) for name in ids)
     findings = validate_electrical(spec, devices, components=components)
-    failures = [item.detail for item in findings if item.status == "hard_infeasible"]
-    require(not failures, "hard_infeasible: " + "; ".join(failures))
     variables = ("E_Grid", "EOutInv", "EArray", "IL_Imax", "IL_Pmax", "GlobInc")
     if spec.intent.mapped_wind:
         variables += ("WindVel",)
     losses = (domain.Loss("dc_wiring", fields[0].wiring_loss), domain.Loss("mismatch", fields[0].mismatch))
-    return domain.ModelPlan(spec, devices, losses, variables, findings, spec.holds)
+    return domain.ModelPlan(spec, devices, losses, variables, findings, _restrictions(spec, findings))
 
 
 def _validate_parent(parent, spec, policy):
@@ -509,7 +531,8 @@ def approval(model, policy, owner, execution, parent):
     spec = model.spec
     require((spec.purpose == "revision") == (parent is not None), "revision requires its verified parent")
     candidate, = policy.allowed_candidates
-    named = any(item.field == "candidate" and item.applicability == policy.scope for item in spec.ledger.facts)
+    named = spec.purpose != "as_built" and any(item.field == "candidate" and item.applicability == policy.scope
+                                               for item in spec.ledger.facts)
     identifier = candidate if named else None
     require(named or candidate == "field", "unexpected unnamed candidate")
     authority = _mandate(spec.ledger, policy.scope, spec.purpose, identifier, owner)

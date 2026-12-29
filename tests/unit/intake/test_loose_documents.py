@@ -287,4 +287,3 @@ export,0.1 USD/kWh,18,10
                                            original("readings.csv", observations(), "csv")))
         self.assertTrue(any("station_id changes" in item for item in packet.batch.diagnostics),
                         packet.batch.diagnostics)
-

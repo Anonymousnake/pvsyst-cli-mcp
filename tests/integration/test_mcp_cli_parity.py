@@ -218,9 +218,9 @@ class SurfaceParityTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
         order = root / "authorization.txt"
-        order.write_bytes(b"Authorization: Owner approval signed F-532\nSite: Tidal Kiln\n"
+        order.write_bytes(b"Signed owner instruction\nProject: tidal\nInstruction: Design the proposed roof.\n"
                           b"Zero loss comparison basis: Independent meter check")
-        (root / "outline.txt").write_bytes(b"Plane: Loft\nStudy only authority: Owner sensitivity permit L-29")
+        (root / "outline.txt").write_bytes(b"Signed owner instruction\nProject: tidal\nStudy only planes: Loft")
         (root / "purchases.txt").write_bytes(b"Export rate: 114 USD/MWh")
         sources = ["outline.txt", "authorization.txt", "purchases.txt"]
         Random(853).shuffle(sources)

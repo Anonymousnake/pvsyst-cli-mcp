@@ -16,7 +16,8 @@ from .weather import normalize_weather, verify_wind
 def _check_power(plan, inputs, observed):
     channels = {series.variable: series.samples for series in observed.series}
     limit = float(number(lines(inputs[one(plan, "OND").name]), "PMaxOUT")) * len(plan.model.inverters)
-    require(limit > 0 and max(channels["E_Grid"]) > 0, "inconsistent_results: missing positive production")
+    production = "EArray" if plan.model.spec.intent.export_limit_kw == 0 else "E_Grid"
+    require(limit > 0 and max(channels[production]) > 0, "inconsistent_results: missing positive production")
     require(all(grid <= output + 0.001 and output <= limit + 0.001
                 for grid, output in zip(channels["E_Grid"], channels["EOutInv"], strict=True)),
             "inconsistent_results: AC excess")

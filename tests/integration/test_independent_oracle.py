@@ -479,22 +479,24 @@ class IndependentReceiverTests(unittest.TestCase):
             identifier = run_id(receipt)
             path = f"runs/{identifier}/receipt.json"
             self.assertEqual(parse_json(files[path]), receipt, "candidate receipt")
-            run_links.append(dict(candidate_id=name, run_id=identifier, receipt=path))
             grid = self.check_native(files, receipt, identifier)
             exported = min(grid, Decimal(str(tariff["export_limit_kw"])))
             value = exported * Decimal(str(tariff["export_rate"])) * 10 ** tariff["minor_digits"]
             prices[name] = int(value.quantize(Decimal(1), rounding=ROUND_HALF_UP))
-            sections["Settlement"].append(dict(run_id=identifier, amount_minor=prices[name], currency=tariff["currency"],
-                                               tariff_sha256=identity("year-one-tariff", tariff, None)))
+            payment = dict(run_id=identifier, amount_minor=prices[name], currency=tariff["currency"],
+                           incremental_npv_minor=None, tariff_sha256=identity("year-one-tariff", tariff, None))
+            sections["Settlement"].append(dict(candidate_id=name, settlement_version="1.0.0", **payment))
+            run_links.append(dict(candidate_id=name, run_id=identifier, receipt=path, grid_kwh=float(grid),
+                                  holds=hold_set(proofs[name]), loss_totals=[],
+                                  settlement=dict(type="Settlement", settlement_version="1.0.0", **payment)))
             sections["Runs"].append(dict(role="candidate", candidate_id=name, run_id=identifier,
-                                         result_sha256=receipt["result_sha256"], interval_count=1))
+                                         result_sha256=receipt["result_sha256"], interval_count=1, grid_kwh=float(grid)))
             self.assertEqual(len(receipt["attempts"]), 1)
             attempt = receipt["attempts"][0]
             self.assertEqual((attempt["status"], attempt["launch_id"]), ("success", "launch-" + name))
             sections["Attempts"].append(dict(run_id=identifier, launch_id=attempt["launch_id"], status="success", charged=True))
+        self.assertEqual(decision["settlement"], [link["settlement"] for link in run_links], "verified prices")
         self.assertEqual(package["runs"], run_links, "package run links")
-        self.assertEqual(decision["settlement"], [dict(type="Settlement", settlement_version="1.0.0", **row)
-                                                 for row in sections["Settlement"]], "verified prices")
         return prices, sections
 
     def check_candidates(self, package, decision, proofs, sections):
@@ -551,9 +553,13 @@ class IndependentReceiverTests(unittest.TestCase):
             self.assertFalse({"selected_id", "candidate_ids", "missing"}.intersection(projection), "second verdict")
         sections["Evidence"] = [self.check_seal(files, package, sealed, decision)]
         sections["Sources"] = [dict(source_id="design", revision="C", sha256=digest(files[REGISTER]))]
+        metrics = dict(objective="year1_revenue", reference_candidate=None, uncertainty=decision["uncertainty"],
+                       budget_used=len(prices), budget=policy["budget"], parent_charges=0, remaining_budget=remaining)
+        for key, value in metrics.items():
+            self.assertEqual(package[key], value, "package decision metrics")
         sections["Decision"] = [dict(outcome=outcome["type"], scope="campus", purpose="design", permitted_uses=uses,
-                                     required_evidence=policy["required_evidence"], uncertainty=decision["uncertainty"],
-                                     budget_used=len(prices), budget=policy["budget"], study_id=package["study_id"], **details)]
+                                     required_evidence=policy["required_evidence"], study_id=package["study_id"],
+                                     **(metrics | details))]
         expected = {title: [{key: cell(value) for key, value in row.items()} for row in rows]
                     for title, rows in sections.items()}
         self.assertEqual(markdown_sections(files["decision.md"]), expected, "Markdown projection")

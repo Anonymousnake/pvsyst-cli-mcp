@@ -71,7 +71,7 @@ class IntervalSeries(Value):
     def _check(self):
         require(self.unit == _UNITS[self.variable], "incompatible_units")
         require(self.samples and len(self.timestamps_utc) == len(self.samples), "missing_coverage")
-        if self.variable in ("WindVel", "IL_Imax", "IL_Pmax", "EArray"):
+        if self.variable in ("WindVel", "IL_Imax", "IL_Pmax", "EArray", "EGrdLim"):
             require(min(self.samples) >= 0, "inconsistent_results")
 
 
@@ -144,6 +144,8 @@ class NativeExecutionPlan(Value):
         distinct((logical_name_key(item.name) for item in self.dependencies), "dependency names")
         require(set(self.model.required_observations) <= set(self.output.required_variables),
                 "required_channel_missing")
+        if self.model.spec.intent.export_limit_kw is not None:
+            require("E_Grid" in self.output.required_variables, "required_channel_missing: E_Grid")
         weather = self.model.spec.intent.weather_sha256
         require(self.output.mapped_wind == self.model.spec.intent.mapped_wind, "WindVel mapping mismatch")
         require(self.output.source_sha256 == weather, "unbound output source")
@@ -218,6 +220,11 @@ class NativeReceipt(Value):
                 "missing verification evidence")
         self.saved_model.validate(self.execution.model)
         self.execution.output.validate(self.readback)
+        limit = self.execution.model.spec.intent.export_limit_kw
+        if limit is not None:
+            grid = next(series for series in self.readback.series if series.variable == "E_Grid")
+            maximum_kwh = limit * self.execution.output.cadence_seconds / 3600
+            require(max(grid.samples) <= maximum_kwh + 0.001, "inconsistent_results: grid export limit exceeded")
 
     @property
     def run_id(self) -> str:

@@ -160,11 +160,12 @@ class FieldCompilationTests(unittest.TestCase):
         for initial, replacement in ((b"PLimGrid=3.5", b"PLimGrid=60"), (b"$05000000", b"$01000000")):
             with self.assertRaisesRegex(ValueError, "grid limit"):
                 saved_model(result.plan, {**result.inputs, "Field.VC0": result.variant.replace(initial, replacement)})
-        for grid in (-5., 3.5, 3.51):
+        with self.assertRaisesRegex(ValueError, "grid export limit exceeded"):
+            self.receipt(result, 3.51)
+        for grid in (-5., 3.5):
             receipt = self.receipt(result, grid)
             backend = SimpleNamespace(request=lambda *args, **kwargs: nullcontext(SimpleNamespace(replayed=receipt)))
-            check = self.assertRaisesRegex(ValueError, "metered export") if grid > 3.5 else nullcontext()
-            with self.subTest(grid=grid), check:
+            with self.subTest(grid=grid):
                 NativeWorkspaceSession(backend).run(result.plan, request_id="wharf-check",
                                                     original_request_sha256=receipt.original_request_sha256,
                                                     effective_request_sha256=receipt.effective_request_sha256)

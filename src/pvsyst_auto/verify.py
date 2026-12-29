@@ -118,6 +118,7 @@ def model_geometry(inspection, model):
 def project_context(inspection, installed, name, owner):
     options = {} if name is None else {"candidate_id": name}
     options["topology"] = inspection.topology(installed, **options)
+    options["comparison"] = name is not None and len(approved_options(inspection)) > 1
     mandates = [item for item in inspection.batch.facts if item.field == "authorization"]
     if owner and (name is not None or len(mandates) != 1 or mandates[0].model_column == "project"):
         options["authority_id"] = owner

@@ -2,7 +2,7 @@
 
 **English** · [简体中文](README.zh-CN.md) · [Migration from v0.109.0](docs/v2/migration-guide.md) · [MIT license](LICENSE)
 
-**V2 (0.200.0) is in development, not a published release.** The CLI and MCP server share one study service. The [V2 contract](docs/v2/v2-contracts.md) describes the target behavior; the [capability ledger](docs/v2/capability-ledger.json) distinguishes verified behavior from work still awaiting acceptance.
+**V2 (0.200.1) is in development, not a published release.** The CLI and MCP server share one study service. The [V2 contract](docs/v2/v2-contracts.md) describes the target behavior; the [capability ledger](docs/v2/capability-ledger.json) distinguishes verified behavior from work still awaiting acceptance.
 
 PVsyst CLI MCP connects project evidence to a PVsyst model, a checked simulation and a handover that another engineer can audit. It targets **fixed-tilt utility-scale ground arrays** and **conventional commercial and industrial (C&I) rooftops** on Windows x64. It uses the installed `PVsystCLI.exe`, not GUI automation. Native work requires your own licensed PVsyst 8 installation, explicit authorization and one running process per Windows profile.
 
@@ -23,7 +23,7 @@ The distribution is a Windows x64 `cp310-abi3` wheel with the Rust kernel includ
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install ".\pvsyst_cli_mcp-0.200.0-cp310-abi3-win_amd64.whl[pdf]"
+python -m pip install ".\pvsyst_cli_mcp-0.200.1-cp310-abi3-win_amd64.whl[pdf]"
 pvsyst status
 pvsyst catalog --kind components
 pvsyst inspect --sources survey.txt --project campus
@@ -33,7 +33,11 @@ Omit `[pdf]` if you do not need `pypdf` for text-layer extraction. For MCP, conf
 
 `pvsyst-cli-mcp` also starts the same stdio server, not a second tool registry. Set `PVSYST_WORKSPACE` to a dedicated project directory (default: current directory). Keep the same workspace for CLI and MCP. Inputs and ZIP destinations are relative to it. The private `.pvsyst` subdirectory stores evidence bindings, native inputs and completed studies. Do not share it as a handover. Set `PVSYST_CLI` to the licensed 8.1.7.49382 executable if it is outside the default installation directory. Status does not test the license or launch PVsyst.
 
-For a first inspection, create `survey.txt` containing `Site: Mesa` before the last command. For design, provide a `*.packet.json` with `scope` and a `documents` array of `{ "path": "Survey.txt", "kind": "text", "revision": "A" }` entries. Include the survey, authorization, installed or proposed wiring, PAN, OND, station and hourly weather; see `tests/support/plant.py` for complete examples. Use the returned authorization fact ID and scope in the preview. Only the source-bound fixed-field workflows are wired; unsupported actions return a blocking remedy. A withheld decision can still have a verified physical receipt; CLI exit code 3 does not authorize a retry.
+For a first inspection, create `survey.txt` containing `Site: Mesa` before the last command. For a study, pass each original file as a workspace-relative `sources` entry with the exact `project` scope. Provide the signed instructions, utility permit, dimensioned survey, circuit schedule, PAN/OND files, station metadata and hourly observations. Text sheets and delimited registers use their content, not their filenames. See `tests/support/loose_plant.py` for synthetic examples. Typed `*.packet.json` inputs remain supported; see `tests/support/plant.py`.
+
+Use the returned `evidence_id`, project scope as `case_id`, and the applicable `authorization` fact ID as `authority_id`. For comparisons pass the signed `candidate_ids` and `policy_id` from inspection. Revision budgets include the verified parent; comparison budgets specify remaining new starts. Check the preview's changes, exclusions, costs, restrictions and required starts before approval. CLI `--json -` takes the same object as MCP. A withheld decision can still have verified quantities; CLI exit code 3 does not authorize a retry.
+
+Approved AC capacity and metered export limits are separate. A shared inverter requires explicit tracker assignments, and multiple planes require origins in a common datum. For incremental NPV, identify the reference option and supply firm dated offers, annual operating costs, valuation date, discount rate, study years, degradation, and import/export rates for the signed net grid boundary. The comparison discounts year-end net flows relative to the reference. Reports distinguish kWh, first-year settlement and incremental NPV in currency minor units. A tie, missing terms or study-only restriction does not select a winner.
 
 ## One registry, 16 tools
 

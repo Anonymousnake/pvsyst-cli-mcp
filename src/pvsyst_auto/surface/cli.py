@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections.abc import Sequence
+from functools import cache
 import json
 import re
 import sys
@@ -56,6 +57,7 @@ def _flags(parser: argparse.ArgumentParser, schema: JsonSchemaValue) -> None:
                                 type=_integer if kind == "integer" else str, help=help_text)
 
 
+@cache
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="pvsyst", allow_abbrev=False)
     commands = parser.add_subparsers(required=True, metavar="COMMAND")

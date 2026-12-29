@@ -28,6 +28,7 @@ from pvsyst_auto.surface import REGISTRY, invoke
 from pvsyst_auto.surface.cli import main
 from pvsyst_auto.surface.mcp_server import create_server
 from pvsyst_auto.verify import check_budget, combined_policy, grid_energy, loss_terms, validate_option_set, verify_study
+from tests.support.loose_plant import write_originals
 from tests.support.plant import components, documents
 
 
@@ -45,12 +46,12 @@ class OfflineEngine(WindowsEngine):
 
     def convert(self, station, weather):
         self.conversions += 1
-        site = b"Site=Mesa\nTimeZone=-7\nEnd of PVObject pvSite\n"
+        site = f"Site={station.site}\nTimeZone=-7\nEnd of PVObject pvSite\n".encode()
         met = (b"PVObject_=pvMeteo\nNomF=Station.MET\nSiteM=Mesa\nTimeShiftTotalMin=0\nPasAccum=60\n"
                b"DateDebF=01/01/25 00:00\nDateFinF=31/12/25 23:00\nPVObject_SiteMet=pvSite\n"
                + site + b"End of PVObject pvMeteo\n")
         self.weather = weather
-        return met, b"PVObject_=pvSite\n" + site
+        return met.replace(b"SiteM=Mesa", f"SiteM={station.site}".encode()), b"PVObject_=pvSite\n" + site
 
     def validate(self, runtime, *evidence):
         if evidence:
@@ -215,6 +216,37 @@ class ServiceVerificationTests(unittest.TestCase):
         self.assertIn("hard_infeasible", reply["remedy"])
         self.assertIn("voltage", reply["remedy"])
         self.assertEqual((self.engine.conversions, self.engine.starts), (0, []))
+
+    def test_infeasible_original_option_is_sealed_but_never_dispatched(self):
+        root = self.engine.workspace.parent
+        sources = write_originals(root, "Quarry", economics="firm", year=2025)
+        panel = root / "base" / "b42.PAN"
+        panel.write_bytes(panel.read_bytes().replace(b"VMaxIEC=1500", b"VMaxIEC=600"))
+        self.engine.stamps = tuple(row.split(";")[1].replace(" ", "T") for row in
+                                   (root / "base" / "anemometer.csv").read_text().splitlines()[1:])
+        packet = self.request("pv_inspect", via="cli", sources=sources, project="Quarry")
+        owner, = [fact["fact_id"] for fact in packet["facts"] if fact["field"] == "authorization"]
+        plan = self.request("pv_plan_comparison", via="mcp", authority_id=owner, budget=2, case_id="Quarry",
+                            evidence_id=packet["evidence_id"], policy_id=packet["policy_id"],
+                            candidate_ids=["Willow", "Copper"])
+        self.assertEqual(plan["status"], "planned", plan.get("remedy"))
+        self.assertEqual(plan["required_starts"], 1)
+        self.assertRegex(plan["message"], "Willow: hard_infeasible: .*voltage")
+        self.assertEqual(len(self.engine.starts), 0)
+        result = self.request("pv_execute", via="cli", plan_sha256=plan["plan_sha256"])
+        self.assertEqual(result["status"], "withheld", result.get("remedy"))
+        self.assertEqual([item["candidate_id"] for item in result["quantities"]], ["Copper"])
+        self.assertNotIn("selected_id", result["outcome"])
+        self.request("pv_export", study_id=result["study_id"], destination="quarry.zip")
+        archive = (root / "quarry.zip").read_bytes()
+        candidates = verify_archive(archive).adjudication.plan.candidates
+        self.assertEqual([(item.candidate_id, item.model.feasible) for item in candidates],
+                         [("Copper", True), ("Willow", False)])
+        self.assertIsInstance(candidates[1].plan, domain.ModelPlan)
+        self.assertTrue(candidates[1].model.holds.prohibits("launch"))
+        verified = self.request("pv_verify", via="mcp", artifact="quarry.zip", mode="audit")
+        self.assertEqual(verified.get("study_id"), result["study_id"], verified.get("remedy"))
+        self.assertEqual(len(self.engine.starts), 1)
 
     def test_grid_cap_allows_only_interval_csv_rounding_and_preserves_imports(self):
         intent = SimpleNamespace(export_limit_kw=655.0)
