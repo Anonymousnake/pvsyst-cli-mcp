@@ -361,12 +361,17 @@ class ZeroTemplateSynthesizerTests(unittest.TestCase):
             self.assertEqual(resumed_omit["phase"], "completed")
             self.assertEqual(len(run_cli.sim_calls), 1)
             # Reset checkpoint to gui_closed again and resume with explicit scene_import_method='native'
+            receipt = self.root / "Results" / resumed_omit["run_receipt"]
             Path(resumed_omit["artifacts"]["csv"]).unlink(missing_ok=True)
             record2 = json.loads(manifest_path.read_text(encoding="utf-8"))
             record2["phase"] = "gui_closed"
             record2["runs"] = []
             record2["request"]["scene_import_method"] = "native"
             manifest_path.write_text(json.dumps(record2, indent=2), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "receipt"):
+                pvsyst_run_house_task(model_native, dry_run=False, confirm=True, resume=True)
+            self.assertEqual(len(run_cli.sim_calls), 1)
+            receipt.unlink()
             resumed_native = pvsyst_run_house_task(model_native, dry_run=False, confirm=True, resume=True)
             self.assertIn(resumed_native["status"], ("completed", "needs_review"), resumed_native)
             self.assertEqual(resumed_native["phase"], "completed")

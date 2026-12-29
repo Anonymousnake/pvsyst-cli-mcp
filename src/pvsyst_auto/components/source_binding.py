@@ -148,7 +148,7 @@ def _normalize_unit(token):
     return UNIT_FORMS.get(plain.casefold(), plain)
 
 
-_COUNT_WORD = re.compile(r"(?:count|mppts?|mppt trackers?|(?:dc )?inputs?|strings?|channels?|"
+_COUNT_WORD = re.compile(r"(?:count|mppts?|(?:mppt )?trackers?|(?:dc )?inputs?|strings?|channels?|"
                          r"cells?|diodes?|phases?|pcs|units?)", re.I | re.ASCII)
 
 

@@ -21,25 +21,39 @@ _COUNT_WORDS = {
 }
 _COUNT = r"(?:\d{1,3}|" + "|".join(_COUNT_WORDS) + r")"
 _MPPT_LABEL = re.compile(
-    r"\bindependent\s+mppts?\s+per\s+(?:complete\s+)?(?:unit|inverter|cabinet)\b", re.I
+    r"\bindependent\s+(?:mppts?|(?:mppt\s+)?trackers?)\s+per\s+(?:complete\s+)?(?:unit|inverter|cabinet)\b"
+    r"|^number\s+of\s+(?:independent\s+)?mppt\s+trackers?(?=\s*(?:[:=]|$))", re.I,
 )
 _MPPT_VALUE = re.compile(
-    rf"\s*(?P<value>\d{{1,3}})(?:\s+(?P<unit>mppts?))?"
-    rf"(?:(?:\s*[,;:]\s*|\s+)(?:each\s+(?:with\s+)?(?P<each>{_COUNT})\s+(?:dc\s+)?sockets?"
-    rf"|(?P<after>{_COUNT})\s+(?:dc\s+)?sockets?\s+each))?", re.I,
+    r"\s*(?P<value>\d{1,3})(?:\s+(?P<unit>(?:mppt\s+)?trackers?|mppts?))?"
+    r"(?:(?:\s*[,;:]\s*|\s+)(?P<clause>.+))?", re.I,
 )
+_TRACKER_COUNT = re.compile(r"^\d{1,3}\s+(?:mppt\s+)?trackers?(?=\s*(?:[,;:]|$))", re.I)
+_PER_TRACKER = r"per\s+(?:tracker|mppt)"
+_TRACKER_ACTION = r"(?:tracker|mppt)\s+(?:accepts|has)"
+_TRACKER_HEADING = re.compile(rf"each\s+{_TRACKER_ACTION}\s*:?", re.I)
 _TRACKER_INPUTS = re.compile(
-    rf"each\s+(?:tracker|mppt)\s+accepts\s+(?P<value>{_COUNT})\s+(?:parallel\s+)?(?:dc\s+)?inputs?"
-    r"(?:,?\s+and\s+each\s+terminal\s+carries\s+.+)?", re.I,
+    rf"(?P<each>each\s+(?:(?:{_TRACKER_ACTION}|with)\s+)?)?"
+    rf"(?P<value>{_COUNT})\s+(?:parallel\s+)?(?:dc\s+)?(?:inputs?|sockets?)"
+    rf"(?P<per>\s+(?:each|{_PER_TRACKER}))?"
+    r"(?:\s*\(\s*(?P<amps>\d+(?:\.\d+)?)\s*(?P<unit>A)\s+per\s+terminal\s*\)"
+    r"|,?\s+and\s+each\s+terminal\s+carries\s+.+)?", re.I,
+)
+_INPUT_CLAUSE = re.compile(
+    rf"^(?:each\s+{_TRACKER_ACTION}\b.*\binputs?\b|{_COUNT}\b.*\binputs?\s+{_PER_TRACKER}\b)", re.I,
 )
 _EXPLICIT_PAIR = re.compile(
     r"(?<![\w.+-])(?P<mppt>\d+)\s*(?P<mppt_unit>mppts?)\s*(?:/|,|;|\|)\s*"
     r"(?P<inputs>\d+)\s*(?P<input_unit>inputs?)\b", re.I
 )
+_TOTAL = r"(?:total\s+)?(?:dc\s+)?inputs?\s*"
 _TOTAL_INPUT = re.compile(
-    r"^(?:total\s+)?(?:dc\s+)?inputs?\s*[:=]\s*(?P<inputs>\d+)"
+    rf"^{_TOTAL}[:=]\s*(?P<inputs>\d+)"
     r"(?:\s+(?P<input_unit>inputs?))?\s*$", re.I
 )
+_TOTAL_LABEL = re.compile(rf"{_TOTAL}:?", re.I)
+_RANGE = re.compile(r"(?:or\b|to\b|[-–—/])", re.I)
+_TOTAL_RANGE = re.compile(rf"^{_TOTAL}[:=]\s*\d+\s*{_RANGE.pattern}", re.I)
 _MODEL_HEADER = re.compile(r"^(?:model|models|order\s+code|product|inverter|型号)\b", re.I)
 MODEL_SECTION = re.compile(r"(?:inverter\s+)?model\s*[:=]\s*([^|;\t]+)", re.I)
 
@@ -73,27 +87,27 @@ def _cells(line: str) -> list[str]:
 def _selected_data(cells: list[str], selected_column: int | None) -> tuple[str, int | None]:
     if len(cells) == 1:
         return cells[0], None
-    if selected_column is not None and 0 <= selected_column < len(cells):
-        return cells[selected_column], selected_column
+    if selected_column is not None:
+        return (cells[selected_column], selected_column) if selected_column < len(cells) else ("", None)
     if len(cells) == 2:
         return cells[1], 1
     return "", None
 
 
 def _semantic_candidate(line: str, cells: list[str], data: str, column: int | None) -> dict[str, Any] | None:
-    label_match = next((match for cell in cells if (match := _MPPT_LABEL.search(cell))), None)
-    if label_match is None:
+    label_match = _MPPT_LABEL.search(cells[0]) if cells else None
+    if not label_match and not _TRACKER_COUNT.match(data):
         return None
-    if len(cells) == 1:
+    if label_match and len(cells) == 1:
         data = data[label_match.end():].lstrip(" :=：|;")
     mppt_match = _MPPT_VALUE.fullmatch(data)
-    if mppt_match is None:
+    if mppt_match is None or _RANGE.match(mppt_match["clause"] or ""):
         return None
     mppt_token = mppt_match["value"]
     mppt_hit = _hit(int(mppt_token), line, mppt_token, mppt_match["unit"] or "")
     return {
         "mppt_hit": mppt_hit,
-        "socket_token": mppt_match["each"] or mppt_match["after"],
+        "clause": mppt_match["clause"],
         "line_excerpt": line,
         "column": column,
     }
@@ -122,7 +136,7 @@ def extract_ond_topology(text: str, model: str | None = None) -> dict[str, Any] 
     selected_column = None
     issues: list[str] = []
     semantic, explicit = [], []
-    sockets = {}
+    sockets, ratings = {}, {}
     selected = True
     for number, line in enumerate(text.splitlines(), 1):
         for row in prose_sentences(line):
@@ -140,21 +154,37 @@ def extract_ond_topology(text: str, model: str | None = None) -> dict[str, Any] 
             if not selected or not row:
                 continue
             data, column = _selected_data(cells, selected_column)
-            token = None
+            clause = data
             if candidate := _semantic_candidate(row, cells, data, column):
                 semantic.append(dict(candidate, line=number))
-                token = candidate["socket_token"]
-            elif _MPPT_LABEL.search(row) and data:
+                clause = candidate["clause"]
+            elif cells and _MPPT_LABEL.search(cells[0]) and data:
                 issues.append("Conflicting MPPT counts or invalid units in the selected OND source")
-            if candidate := _explicit_candidate(row, data, column):
+            total = data
+            if column is not None and _TOTAL_LABEL.fullmatch(cells[0]):
+                total = f"{cells[0].rstrip(':')}: {data}"
+            if candidate := _explicit_candidate(row, total, column):
                 explicit.append(dict(candidate, line=number))
-            if match := _TRACKER_INPUTS.fullmatch(data):
+            elif _TOTAL_RANGE.match(total):
+                issues.append("Ambiguous total input count in the selected OND source")
+            if not clause:
+                continue
+            heading = column is not None and _TRACKER_HEADING.fullmatch(cells[0])
+            scoped = heading or _INPUT_CLAUSE.match(clause)
+            match = _TRACKER_INPUTS.fullmatch(clause)
+            if match and (scoped or (clause != data and (match["each"] or match["per"] or match["amps"]))):
                 token = match["value"]
-            elif re.match(r"each\s+(?:tracker|mppt)\s+accepts\b.*\binputs?\b", data, re.I):
+                excerpt = clause if column is None else row
+                sockets[_count_value(token)] = {
+                    "socket_excerpt": excerpt, "socket_value_text": token,
+                    "socket_position": {"line": number, "column": column},
+                }
+                if raw := match["amps"]:
+                    ratings[float(raw)] = (float(raw), "A", excerpt, raw, match["unit"])
+            elif scoped or (clause != data and re.search(r"inputs?|sockets?", clause, re.I)):
                 issues.append("Ambiguous inputs per MPPT in the selected OND source")
-            if token:
-                sockets[_count_value(token)] = {"socket_excerpt": row, "socket_value_text": token,
-                                                "socket_position": {"line": number, "column": column}}
+            elif clause != data:
+                issues.append("Conflicting MPPT counts or invalid units in the selected OND source")
     mppt_candidates = [*semantic, *(candidate for candidate in explicit if candidate["mppt_hit"])]
     if sockets and not mppt_candidates:
         issues.append("No independent MPPT count for the stated tracker inputs")
@@ -184,6 +214,7 @@ def extract_ond_topology(text: str, model: str | None = None) -> dict[str, Any] 
         "mppt_hit": preferred["mppt_hit"] if preferred else None,
         "inputs_hit": inputs_hit,
         "socket_count": socket_count,
+        "terminal_ratings": list(ratings.values()),
         **sockets.get(socket_count, {}),
         "derived_inputs": None if issues else total,
         "excerpt": preferred["line_excerpt"] if preferred else None,

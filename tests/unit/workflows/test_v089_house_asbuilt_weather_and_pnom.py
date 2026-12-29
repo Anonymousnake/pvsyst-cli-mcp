@@ -15,7 +15,7 @@ from pvsyst_auto.project.synthesize import synthesize_house_source, synthesize_p
 from pvsyst_auto.project.variants import VariantStore
 from pvsyst_auto.results import fingerprint
 from pvsyst_auto.workflows._run_evidence import evaluate_run_gate
-from tests._fixtures import init_workspace, write_utf8_crlf
+from tests._fixtures import init_workspace, write_sfi_csv, write_utf8_crlf
 from tests.unit.core.test_components import OND, PAN
 from tests.unit.core.test_synthesize import FakeCLI, MET_TEXT, SITE_TEXT, _south_roof_house_and_layout
 
@@ -91,7 +91,9 @@ class HouseProvenanceTests(unittest.TestCase):
         self.manifest.write_text(json.dumps(dict(status="prepared", year=1990, source={"name": "raw.csv"},
             inspection={"metadata": metadata}, created_files=created)), encoding="utf8")
         def simulate(project, variant, *, out_csv, **kwargs):
-            out_csv.write_text(f"Project;{project}\nSimulation variant;{Path(project).stem}.{variant}\nWeather data;{self.met}\n")
+            write_sfi_csv(out_csv, [("E_Grid", "kW")], [["01/01/90 00:00", 0], ["01/01/90 01:00", 0]],
+                          project=project, variant=f"{Path(project).stem}.{variant}", site=self.sit, met=self.met)
+            annual["metrics"]["sha256"] = fingerprint(out_csv)
             return {"warnings": []}
         # Keep the CLI and the hourly parser out of this test; use the real preparation,
         # native variant writer, handoff, checkpoint, CSV hash, discovery and run gate.

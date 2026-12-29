@@ -431,7 +431,10 @@ def extract_ond(text: str, model: str | None = None):
         fields.pop(field, None)
     topology = extract_ond_topology(original_text, selected or model) if selected or len(names) <= 1 else None
     if topology is not None:
-        meta["topology"] = {key: value for key, value in topology.items() if key not in ("mppt_hit", "inputs_hit")}
+        meta["topology"] = {key: value for key, value in topology.items()
+                            if key not in ("mppt_hit", "inputs_hit", "terminal_ratings")}
+        for rating in topology["terminal_ratings"]:
+            merge_cells(("terminal_rating_a",), [(rating,)] if 0.1 <= rating[0] <= 2000 else [], [])
         if topology["status"] != "ok":
             ambiguous.add("NbInputs")
             if not topology["mppt_hit"] or any(issue.startswith("Conflicting MPPT counts") for issue in topology["issues"]):

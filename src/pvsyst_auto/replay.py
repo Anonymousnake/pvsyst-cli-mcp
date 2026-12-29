@@ -85,6 +85,9 @@ def _check(archive):
 def check_archive(path):
     """Check every recorded byte. This does not authenticate the sender or prove a simulation ran."""
     with zipfile.ZipFile(path) as archive:
+        if {'package.json', 'decision.json'} & set(archive.namelist()):
+            from pvsyst_auto.workflows._decision_replay import check_decision
+            return check_decision(archive, Path(path))
         if 'manifest.json' in archive.namelist():
             return _native_replay(archive)
         info = _check(archive)
@@ -309,6 +312,12 @@ def replay_package(path, *, cli_path=None, workspace=None, reference_csv=None, r
     if bool(cli_path) == bool(reference_csv) or reference_role not in ('baseline', 'revised'):
         raise ValueError('Select one native CLI or one independent reference CSV and a valid role')
     with zipfile.ZipFile(path) as archive, tempfile.TemporaryDirectory(prefix='pvsyst-replay-') as tmp:
+        if {'package.json', 'decision.json'} & set(archive.namelist()):
+            if (not cli_path or workspace is not None or reference_build is not None or reference_role != 'baseline'
+                    or run_index != 0 or output_csv is not None or inverter_limit is not None):
+                raise ValueError('Decision replay requires only the original CLI build, without overrides')
+            from pvsyst_auto.workflows._decision_replay import replay_decision
+            return replay_decision(archive, Path(tmp), cli_path, PVsystCLI, _recorded_clock)
         if 'manifest.json' in archive.namelist() and run_index == 0:
             return _native_replay(archive, cli_path=cli_path, reference_csv=reference_csv,
                                   output_csv=output_csv, inverter_limit=inverter_limit)
@@ -402,9 +411,12 @@ def main():
                                     reference_build=args.reference_build, reference_role=args.reference_role, run_index=args.run_index)
         else:
             result = check_archive(args.package)
-    except (ValueError, KeyError, TypeError, AttributeError, OSError, RuntimeError, zipfile.BadZipFile, PVsystError) as exc:
+    except (ValueError, KeyError, TypeError, AttributeError, OSError, RuntimeError, csv.Error,
+            subprocess.TimeoutExpired, zipfile.BadZipFile, PVsystError) as exc:
         result = {'status': 'blocked', 'error': str(exc)}
     print(json.dumps(result, ensure_ascii=False, allow_nan=False, indent=2))
+    if 'verdict_matched' in result:
+        return 0 if result['matched'] else 1
     return {'intact': 0, 'matched': 0, 'different': 1, 'blocked': 2}[result['status']]
 
 

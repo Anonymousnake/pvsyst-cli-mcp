@@ -526,6 +526,7 @@ class SingleDesignRequest(_StrictModel):
     sizing_mode='auto_from_components' estimates capacity from readable PAN/OND files and
     marks the output needs_review with full assumptions.
     """
+    decision: dict[str, object] | None = None
     new_project: StrictStr = ""
     year: StrictInt | None = Field(default=None, description="Required integer year in 1969..2068 matching the weather file.")
     target_dc_kw: StrictNum | None = None

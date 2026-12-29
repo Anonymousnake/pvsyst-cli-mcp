@@ -114,6 +114,38 @@ def _params(spec, capacity, placed):
             'albedo':(spec.get('bifacial') or {}).get('ground_albedo',.2)}
 
 
+def _latitude(store, spec):
+    site = workspace_file(store.workspace, 'Sites', spec['weather']['sit_name'], '.sit')
+    values = [float(line.split('=', 1)[1]) for line in site.read_text(encoding='utf-8-sig', errors='replace').splitlines()
+              if line.strip().startswith('Latitude=')]
+    if len(values) != 1 or not -90 < values[0] < 90:
+        raise ValueError('Screening needs a valid SIT latitude')
+    return values[0]
+
+
+def decision_score(store, spec, capacity):
+    candidate = _params(spec, capacity, {})
+    scores, _ = prescreen_pv_candidates_bvh(latitude_deg=_latitude(store, spec), candidates=[candidate])
+    if len(scores) != 1 or not math.isfinite(scores[0]['E_Grid_pred_kwh']):
+        raise ValueError('Incomplete decision prescreen')
+    return scores[0]['E_Grid_pred_kwh']
+
+
+def valid_loading(limits, panel, inverter, series, strings, count, trackers, independent):
+    voltage = series * panel['vmp_stc']
+    if not inverter['vmpp_min'] <= voltage <= inverter['vmpp_max']:
+        return False
+    current = limits.get('idc_max_a')
+    if current and (not panel.get('imp_stc') or strings * panel['imp_stc'] > count * current):
+        return False
+    if strings > count * limits['nb_inputs']:
+        return False
+    if independent:
+        return (not trackers % count and not strings % trackers and trackers <= count * limits['nb_mppt']
+                and strings <= trackers * limits['max_parallel_per_mppt'])
+    return trackers == 1 and not strings % count
+
+
 def screen(store,spec,options,preview):
     axes = options['axes']
     levels = _baseline(spec,axes)
@@ -129,11 +161,7 @@ def screen(store,spec,options,preview):
         levels['placement_id'] = placed['candidate_id']
         if levels['placement_id'] not in axes['placement_id']:
             raise ValueError('The allowed placement IDs must include the resolved baseline')
-    site = workspace_file(store.workspace,'Sites',spec['weather']['sit_name'],'.sit')
-    lat = [float(l.split('=',1)[1]) for l in site.read_text(encoding='utf-8-sig',errors='replace').splitlines()
-           if l.strip().startswith('Latitude=')]
-    if len(lat)!=1 or not math.isfinite(lat[0]) or not -90<lat[0]<90:
-        raise ValueError('Screening needs a valid SIT latitude')
+    lat = _latitude(store, spec)
     grid = [list(dict.fromkeys([levels[k],*values])) for k,values in axes.items()]
     rows, valid, projects, inputs = [], [], {}, []
     for index,combination in enumerate(itertools.product(*grid)):
@@ -153,7 +181,7 @@ def screen(store,spec,options,preview):
         raise ValueError('Baseline could not be screened')
     if len(rows)<2:
         raise ValueError('Every declared alternative duplicates the baseline')
-    scores,backend = prescreen_pv_candidates_bvh(latitude_deg=lat[0], candidates=inputs)
+    scores,backend = prescreen_pv_candidates_bvh(latitude_deg=lat, candidates=inputs)
     if len(scores)!=len(valid):
         raise ValueError('Incomplete prescreen')
     for row,score in zip(valid,scores):
@@ -163,5 +191,5 @@ def screen(store,spec,options,preview):
     ranked = sorted(valid[1:],key=lambda r:(-r['estimate']['E_Grid_pred_kwh'],len(r['changes']),r['id']))
     for n,row in enumerate(ranked,1):
         row['screen_rank'] = n
-    return rows, projects, [valid[0],*ranked], levels, dict(backend=backend,latitude_deg=lat[0],candidates=len(scores),
+    return rows, projects, [valid[0],*ranked], levels, dict(backend=backend,latitude_deg=lat,candidates=len(scores),
         weather='deterministic_clear_sky_8760',basis='Baseline electrical capacity and simplified row geometry. Screen order only. Native runs use the bound MET file.')

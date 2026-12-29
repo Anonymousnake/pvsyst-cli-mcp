@@ -19,7 +19,7 @@ from pvsyst_auto.results import fingerprint
 from pvsyst_auto.weather._native_validation import CLEARNESS_LOAD_BLOCKER
 from pvsyst_auto.workflows._house_preflight import _prepare
 from pvsyst_auto.workflows.house import run_house_task
-from tests._fixtures import init_workspace, write_utf8_crlf
+from tests._fixtures import init_workspace, write_sfi_csv, write_utf8_crlf
 from tests.unit.core.test_components import OND, PAN
 from tests.unit.core.test_synthesize import FakeCLI, MET_TEXT, SITE_TEXT, _south_roof_house_and_layout
 
@@ -193,16 +193,17 @@ class Wave5HouseWeatherManifestTests(unittest.TestCase):
                 self.assertEqual(out["status"], "blocked")
                 self.assertIn(role, str(out["issues"]).lower())
 
+    def _simulate(self, project, variant, *, out_csv, **kwargs):
+        write_sfi_csv(out_csv, [("E_Grid", "kW")], [["01/01/20 00:00", 0], ["01/01/20 01:00", 0]],
+                      project=project, variant=f"{Path(project).stem}.{variant}", site=self.sit, met=self.met)
+        return {"warnings": []}
+
+    def _annual(self, csv_path, *args, **kwargs):
+        return dict(metrics={"diagnostic_flags": [], "pr": 0.81, "sha256": fingerprint(csv_path)},
+                    native_roof_hourly_outputs={})
+
     def test_live_run_and_resume_with_identical_omitted_sit_met_request(self):
         self._write_prepared_manifest()
-        annual = dict(metrics={"diagnostic_flags": [], "pr": 0.81}, native_roof_hourly_outputs={})
-
-        def simulate(project, variant, *, out_csv, **kwargs):
-            out_csv.write_text(
-                f"Project;{project}\nSimulation variant;{Path(project).stem}.{variant}\nWeather data;{self.met}\n",
-                encoding="utf-8",
-            )
-            return {"warnings": []}
 
         # First attempt stops after writing the initialized checkpoint (before project creation).
         with patch.object(self.store, "create_project", side_effect=ValueError("simulated pause")):
@@ -227,8 +228,8 @@ class Wave5HouseWeatherManifestTests(unittest.TestCase):
         self.manifest_path.write_bytes(original_manifest_bytes)
 
         # Resume with the exact same request (still omitting site_name and met_name!).
-        with patch.object(self.cli, "run_simulation", create=True, side_effect=simulate), \
-                patch("pvsyst_auto.workflows.house._annual", return_value=annual), \
+        with patch.object(self.cli, "run_simulation", create=True, side_effect=self._simulate), \
+                patch("pvsyst_auto.workflows.house._annual", side_effect=self._annual), \
                 patch("pvsyst_auto.workflows.house.record_effects", return_value=False):
             done = self._run_api(self.base_spec, dry_run=False, confirm=True, resume=True, verbose=True)
         self.assertEqual(done.get("phase"), "completed", done.get("issues"))
@@ -292,20 +293,12 @@ class Wave5HouseWeatherManifestTests(unittest.TestCase):
 
     def test_background_house_job_binds_weather_manifest_without_site_or_met(self):
         self._write_prepared_manifest()
-        annual = dict(metrics={"diagnostic_flags": [], "pr": 0.82}, native_roof_hourly_outputs={})
         bg_spec = {**self.base_spec, "new_project": "SRM104_BG.PRJ"}
-
-        def simulate(project, variant, *, out_csv, **kwargs):
-            out_csv.write_text(
-                f"Project;{project}\nSimulation variant;{Path(project).stem}.{variant}\nWeather data;{self.met}\n",
-                encoding="utf-8",
-            )
-            return {"warnings": []}
 
         with patch("pvsyst_auto.api.simulation.variant_store", return_value=self.store), \
                 patch("pvsyst_auto.api.simulation.cli", return_value=self.cli), \
-                patch.object(self.cli, "run_simulation", create=True, side_effect=simulate), \
-                patch("pvsyst_auto.workflows.house._annual", return_value=annual), \
+                patch.object(self.cli, "run_simulation", create=True, side_effect=self._simulate), \
+                patch("pvsyst_auto.workflows.house._annual", side_effect=self._annual), \
                 patch("pvsyst_auto.workflows.house.record_effects", return_value=False):
             submitted = pvsyst_run_house_task(
                 HouseTaskRequest(**bg_spec), dry_run=False, confirm=True, background=True

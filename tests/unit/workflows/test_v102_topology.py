@@ -60,6 +60,51 @@ class OndTopologyTests(unittest.TestCase):
         self.assertEqual(fields["NbMPPT"][0], 12)
         self.assertEqual(metadata["topology"]["socket_count"], 1)
 
+    def test_selected_tracker_and_terminal_citations_are_not_total_inputs(self):
+        self.assertEqual(self.preview(ond_text("12 trackers, two DC inputs per tracker"))["requested_fields"]["NbInputs"], "24.0")
+        for clause in ("two DC inputs per tracker", "Each tracker accepts two DC inputs (15 A per terminal)"):
+            with self.subTest(clause=clause):
+                counts = "Independent MPPTs per inverter | 8 | 12"
+                terminals = f"Connections | Each tracker accepts three DC inputs (20 A per terminal) | {clause}"
+                text = ond_text(f"Model | Other-69S | 69S\n{counts}\n{terminals}")
+                fields, meta = extract_ond(text, "69S")
+                self.assertEqual(fields["NbMPPT"][2:4], (counts, "12"))
+                self.assertNotIn("NbInputs", fields)
+                derived = meta["derived_fields"]["NbInputs"]
+                self.assertEqual((derived["value"], derived["socket_excerpt"]), (24, terminals))
+                self.assertEqual(derived["socket_position"], {"line": 9, "column": 2})
+                evidence = meta["metadata_only_fields"]
+                self.assertEqual(evidence["inputs_per_mppt"]["source_value_text"], "two")
+                if "15 A" in clause:
+                    self.assertEqual(evidence["terminal_rating_a"]["source_value_text"], "15")
+                else:
+                    self.assertNotIn("terminal_rating_a", evidence)
+                built = self.preview(text)
+                self.assertFalse(built["issues"])
+                self.assertEqual(built["requested_fields"]["NbInputs"], "24.0")
+
+    def test_uncertain_or_conflicting_tracker_input_counts_cannot_be_derived(self):
+        for clause in (
+            "two or three DC inputs", "2–3 DC inputs", "two DC inputs except tracker 12 with one",
+            "two DC inputs (15 A per terminal). Total DC inputs: 15",
+            "two DC inputs. Each MPPT accepts three DC inputs",
+        ):
+            with self.subTest(clause=clause):
+                text = ond_text(f"Independent MPPTs per inverter: 12. Each tracker accepts {clause}.")
+                fields, meta = extract_ond(text, "69S")
+                self.assertEqual(fields["NbMPPT"][0], 12)
+                self.assertIn("NbInputs", meta["ambiguous_fields"])
+                self.assertNotIn("NbInputs", fields)
+                self.assertIsNone(meta["topology"]["derived_inputs"])
+
+    def test_inline_rating_does_not_resolve_a_tracker_range(self):
+        rated = "each with two DC inputs (15 A per terminal)"
+        text = ond_text(f"Independent MPPTs per unit: 12, {rated}")
+        self.assertEqual(self.preview(text)["requested_fields"]["NbInputs"], "24.0")
+        fields, meta = extract_ond(text.replace("12,", "12 or 13,"), "69S")
+        self.assertNotIn("NbMPPT", fields)
+        self.assertIn("NbInputs", meta["ambiguous_fields"])
+
     def test_total_and_per_tracker_conflict_blocks_instead_of_defaulting(self):
         text = ond_text(
             "Independent MPPTs per unit: 12, each with two sockets\n"

@@ -76,6 +76,7 @@ class EngineeringChanges(_StrictModel):
 
 
 class EngineeringRevisionRequest(_StrictModel):
+    decision: dict[str, object] | None = None
     source_project: StrictStr
     source_variant: StrictStr
     new_project: StrictStr
@@ -253,6 +254,12 @@ def pvsyst_project_handoff(
 @categorized_tool()
 def pvsyst_run_engineering_task(spec: EngineeringRevisionRequest, dry_run: StrictBool = True) -> dict:
     """Revise or repower an existing project in a fresh copy. Preview Plant.PRJ/VC0 to Study.PRJ/VC1. For +2° use changes.tilt=2, declarations={"tilt_mode":"per_slope_increment","tilt_planes":[1],"sfi_name":"Plant.SFI"}. Use wired plane IDs, saved ground geometry or roof_sections by ID / documented sensitivity_authorization."""
+    if spec.decision is not None:
+        from pvsyst_auto.api._decision_entry import dispatch
+
+        outer = spec.model_dump(mode="json", exclude_unset=True, exclude={"decision"})
+        return dispatch(variant_store(), cli(), route="revision", outer=outer, raw=spec.decision, dry_run=dry_run)
+
     from pvsyst_auto.workflows.revision import run_engineering_task
 
     return run_engineering_task(cli(), variant_store(), **spec.model_dump(exclude_none=True), dry_run=dry_run)
@@ -429,10 +436,12 @@ def pvsyst_run_feasibility_study(
         return poll_feasibility_job(cli().workspace, job_id=job_id)
     if spec is None:
         raise ValueError("Provide spec to preview/run a feasibility study, or job_id to poll an existing background job")
+    dumped = spec.model_dump(exclude_none=True)
+    if dumped.get("design", {}).get("decision") is not None:
+        raise ValueError("Run a decision separately, not inside a feasibility study")
     from pvsyst_auto.workflows.progress import make_progress
     from pvsyst_auto.workflows.optimize import run_feasibility_study
 
-    dumped = spec.model_dump(exclude_none=True)
     current = cli()
     store = variant_store()
     if background:

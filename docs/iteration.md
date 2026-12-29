@@ -41,6 +41,62 @@ Use `pvsyst_simulate_design` with an existing SIT/MET pair, a new grid project a
 
 Use `tilt` or `azimuth` on a fixed plane, `pitch_m` on a regular shed or tracker, and `backtracking` on a tracker. A `modules_per_string` trial needs one unlocked uniform subarray and must conserve the module and inverter counts and integral MPPT loading. For a ground placement, provide just `placement_id` with a subset of declared candidate IDs including the baseline. The physical placement solver still checks the site and inventory. As-built projects, documented locks, imported layouts, independent variants, automatic terrain downloads, unbounded changes, random outages, cabling feedback and nested studies cannot be varied. Use separate calls for CAD and HTML outputs.
 
+## Verify an authorized decision
+
+Use `spec.decision` **instead of** `spec.iteration` when every feasible challenger must be verified before choosing.
+Use `pvsyst_simulate_design` for a new fixed grid design or regular ground sheds on one prepared SIT/MET pair.
+For `pvsyst_run_engineering_task`, keep all required revision fields, including `changes` equal to the first
+authorized patch. Set `decision.baseline_receipt` to the bare `run_receipt` of the verified source run.
+The project, variant, year and source evidence must match. A missing or invalid receipt never triggers a replacement run.
+Omit the receipt for a new design: its baseline runs first and consumes a start.
+
+For example, replace the iteration block in a fixed design with this `decision` object. The identifiers and hashes
+are illustrative: cite the actual approved documents, specify the matching native inverter limit and lock the
+required design facts before execution. A citation alone does not set a control.
+
+```json
+{
+  "study_id": "rack_review",
+  "objective": "net_grid_kwh",
+  "signal": "tilt",
+  "locked_constraints": [],
+  "authorized_variables": [{
+    "candidate_id": "steeper",
+    "changes": {"tilt": 35},
+    "permitted_dependencies": [],
+    "basis": {"source_id": "rack", "locator": "position B", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+  }],
+  "max_native_simulations": 2,
+  "uncertainty_pct": 0.5,
+  "uncertainty_basis": {"source_id": "study", "locator": "section 4", "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+  "grid_evidence": {
+    "point": "inverter", "quantity": "active", "limit_kw": 12,
+    "approval": {"source_id": "permit", "locator": "clause 2", "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}
+  }
+}
+```
+
+1. **Preview** with `dry_run=true`. Inspect `decision.study.plan`, candidate checks, order, and the start cap
+   (0–12, including qualifications, retries and failed starts). Preview writes nothing and starts no simulations.
+   Receipt reuse costs no new starts; account separately for acquiring that baseline and for receiver replay.
+2. **Approve** the exact plan. Copy `decision.study.plan_sha256` to `spec.decision.expected_plan_sha256`.
+   Keep the inputs, evidence, order and budget unchanged. Do not combine this with background jobs, other
+   studies, repairs, optional renders, historical CSVs, outer economics or inline `delivery_zip`.
+3. **Execute** with `dry_run=false`. Read `decision.verdict`, not a screen rank. Only `recommended` has a
+   `selected_id`. `tie` includes equality at the uncertainty threshold. `needs_verification` calls for more proof;
+   `withheld` means an unresolved blocker. Inspect `required_evidence` and `decision.study.usage` before proceeding.
+4. **Export** with `pvsyst_export_engineering_delivery(manifest_name=<decision_manifest>, output_name=<fresh .zip>)`.
+   Preview with `dry_run=true`, then use `false`. Supply only the returned bare Results name; a null manifest is
+   not exportable. A verified ordinary `run_receipt` can also be exported without rerunning its simulation.
+
+Authorize one absolute `tilt` or shed `pitch_m` per design candidate. Revision candidates replace, not merge,
+`changes`: use `tilt` with the original plane/mode declarations, `subarray_sizing`, `dc_cabling` or `components.ond_name`.
+Use exact JSON pointers for `permitted_dependencies` and locks (`path`, `value_sha256`, `basis`). Other changes
+are not authorized. Empty authorization or missing evidence is not permission. Use explicit `null` for missing
+grid or uncertainty evidence. `inverter` refers to EOutInv, not injection (E_Grid). Unpriced energy comparisons
+are physical only; `incremental_npv` requires comparable `cost_evidence` including the base, tariff, currency,
+financial assumptions and a positive approved NPV scale. Native verification is not construction approval.
+
 ## Handover
 
 Optional `spec.delivery_zip` works with a single `pvsyst_simulate_design`, a completed iteration or `pvsyst_run_house_task`. The name must be new and must end in `.zip`. Output stays under `Results`. A dry run checks the target. Execution packages the selected native project, variant, available device and weather files, result evidence, assumptions, physical schedules and a comparison when present. Nonwinning projects remain in the workspace. `manifest.json` lists required items and per-file digests. `SHA256SUMS` also covers the manifest. The response supplies the archive hash. Check `delivery.status`, `package_complete`, the required-item list and unresolved external references. A ZIP can be partial, and a complete package can still require engineering review or a matching installed PVsyst database. Source text and host paths are filtered from generated summaries. Inspect original project assets for embedded metadata before sharing externally.

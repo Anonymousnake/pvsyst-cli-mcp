@@ -232,6 +232,9 @@ def _run_house_task_sync(
                 "native_consumption_verified": False,
                 "issues": [{"field": "physical_layout", "message": str(exc)}],
             }
+    from pvsyst_auto.workflows._design_outputs import house_target
+    from pvsyst_auto.workflows._run_receipt import record_success
+    capture = not dry_run and confirm and house_target(store, request['new_project'], resume)
     result = run_house_task(
         store, store.components, current, request=request,
         dry_run=dry_run, confirm=confirm, resume=resume,
@@ -243,8 +246,13 @@ def _run_house_task_sync(
     if spec.physical_layout:
         from pvsyst_auto.workflows.physical_design import attach_roof
         attach_roof(result, layout_report, verbose or bool(delivery))
+    if capture:
+        record_success(store, current, 'house', spec, request, result, source_report)
     if delivery:
-        return finish_delivery(store, result, request, delivery, dry_run=dry_run, verbose=verbose)
+        delivered = finish_delivery(store, result, request, delivery, dry_run=dry_run, verbose=verbose)
+        if 'run_receipt' in result:
+            delivered['run_receipt'] = result['run_receipt']
+        return delivered
     return with_evidence(result)
 
 
@@ -286,7 +294,7 @@ def pvsyst_run_house_task(
             workspace=current.workspace,
             tool_name="pvsyst_run_house_task",
             request_payload=req_payload,
-            output_targets=house_job_targets(current.workspace, req_payload["spec"]),
+            output_targets=house_job_targets(current.workspace, req_payload["spec"], include_receipt=True),
             runtime=bound_rt,
             runner=lambda: _run_house_task_sync(
                 current, store, spec,
@@ -549,10 +557,11 @@ def _simulate_design_sync(
 ) -> dict:
     from pvsyst_auto.workflows.progress import make_progress
     prog = make_progress(ctx)
-    if spec.iteration or spec.delivery_zip is not None:
+    original = spec
+    delivery = spec.delivery_zip
+    if spec.iteration or delivery is not None:
         from pvsyst_auto.workflows.execution import delivery_preflight, finish_delivery, compact_execution
         store = variant_store()
-        delivery = spec.delivery_zip
         if delivery is not None and (stopped := delivery_preflight(store,delivery,dry_run)):
             return stopped
         raw = spec.model_dump(exclude_unset=True,exclude_none=True,exclude={'iteration','delivery_zip'})
@@ -565,15 +574,15 @@ def _simulate_design_sync(
                 raise ValueError('Generate optional CAD and preview outputs separately from budgeted iteration')
             from pvsyst_auto.workflows.iteration import iterate
             result,chosen = iterate(store,cli(),raw,spec.iteration.model_dump(exclude_none=True),run=execute,dry_run=dry_run)
-        else:
-            if (spec.design_sources and spec.design_sources.inspect_only) or (spec.device_check and spec.device_check.mode!='require'):
-                raise ValueError('Delivery requires an executable project design')
-            result,chosen = execute(raw,dry_run),raw
-        if delivery:
-            result = finish_delivery(store,result,chosen,delivery,dry_run=dry_run,verbose=verbose)
-        else:
-            result = with_evidence(result if verbose else compact_execution(result))
-        return result if verbose else _deduplicate_simulation_preview(result)
+            if delivery:
+                result = finish_delivery(store,result,chosen,delivery,dry_run=dry_run,verbose=verbose)
+            else:
+                result = with_evidence(result if verbose else compact_execution(result))
+            return result if verbose else _deduplicate_simulation_preview(result)
+        if (spec.design_sources and spec.design_sources.inspect_only) or (spec.device_check and spec.device_check.mode!='require'):
+            raise ValueError('Delivery requires an executable project design')
+        spec = SingleDesignRequest.model_validate(raw)
+        public_verbose, verbose = verbose, True
     spec_dict = spec.model_dump(exclude_none=True)
     input_report = None
     device_options = spec_dict.pop("device_check", None)
@@ -673,6 +682,9 @@ def _simulate_design_sync(
         if not verbose and res.get("design_evidence"):
             res["design_evidence"].pop("source_report", None)
     eff_spec = solved_preview_scene.pop("_effective_spec", None) or spec_dict
+    if not dry_run and not is_sharded_req and spec.scope != 'stand_alone':
+        from pvsyst_auto.workflows._run_receipt import record_success
+        record_success(variant_store(), cli(), 'design', original, eff_spec, res, input_report)
     prog.report(3, 3, f"Design finished ({res.get('status', 'done')})")
     if res.get("status") not in ("blocked", "error", "failed") and not res.get("sharding_summary"):
         want_bom = bool(
@@ -695,6 +707,11 @@ def _simulate_design_sync(
                 preview_html_name=preview_html_name, workspace=ws, spec=eff_spec, prep_result=res, overwrite=False,
                 solved_preview_scene=(solved_preview_scene or None),
             ))
+    if delivery is not None:
+        result = finish_delivery(store, res, raw, delivery, dry_run=dry_run, verbose=public_verbose)
+        if 'run_receipt' in res:
+            result['run_receipt'] = res['run_receipt']
+        return result if public_verbose else _deduplicate_simulation_preview(result)
     return with_evidence(res if verbose else _deduplicate_simulation_preview(res))
 
 
@@ -712,9 +729,7 @@ def pvsyst_simulate_design(
     job_id: StrictStr | None = None,
     ctx: Context | None = None,
 ) -> dict:
-    """Use as the default end-to-end entry for ONE new greenfield project (fixed_unshaded_grid, ground_sheds, ground_tracker, ground_dome, or stand_alone off-grid; use pvsyst_run_house_task for 3D rooftop houses).
-    Combines component lookup, zero-template synthesis, sizing, optional 3D terrain/bifacial/MV-HV transformers, weather acquisition/preparation, full-year simulation, optional 3D WebGL preview (preview_html_name), and AutoCAD DXF/SLD export with 3D cabling-loss closed-loop re-simulation (apply_cabling_feedback=true).
-    Pass background=true with dry_run=false for long runs, then poll with job_id only."""
+    """Default for ONE new greenfield fixed/ground or stand_alone project; use pvsyst_run_house_task for 3D rooftops. Set spec.delivery_zip for handover. Preview spec.iteration for permitted trials or spec.decision for budgeted verification. Supports sizing, weather, 3D, preview_html_name, DXF/SLD and apply_cabling_feedback. For long runs set background=true, dry_run=false; poll with job_id only."""
     if job_id is not None:
         if (spec is not None or background or not dry_run or verbose or preview_html_name is not None
                 or dxf_output_name is not None or sld_output_name is not None
@@ -724,6 +739,13 @@ def pvsyst_simulate_design(
         return poll_design_job(cli().workspace, job_id=job_id)
     if spec is None:
         raise ValueError("Provide spec to preview/simulate a design, or job_id to poll an existing background job")
+    if spec.decision is not None:
+        if background or apply_cabling_feedback or any(value is not None for value in (
+                preview_html_name, dxf_output_name, sld_output_name, cabling_options)):
+            raise ValueError('Decision studies require synchronous execution without optional outputs')
+        from pvsyst_auto.api._decision_entry import dispatch
+        outer = spec.model_dump(mode='json', exclude_unset=True, exclude={'decision'})
+        return dispatch(variant_store(), cli(), route='design', outer=outer, raw=spec.decision, dry_run=dry_run)
     if background:
         if dry_run:
             raise ValueError("background=true requires dry_run=false")

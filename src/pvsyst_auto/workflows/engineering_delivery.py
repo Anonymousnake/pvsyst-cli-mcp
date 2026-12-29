@@ -20,6 +20,19 @@ from ._owner_settlement import contractual_manifest, settlement_export
 GREENFIELD_PACKAGE_FLAGS = {"package_kind": "greenfield_engineering_delivery", "replay_cli_supported": False}
 
 
+def from_receipt(store, workspace, record, filename, dry_run):
+    import json
+    from ._run_receipt import paths_by_role
+
+    receipt = record['receipt']
+    paths = paths_by_role(receipt)
+    _, data = workspace.scan(paths['manifest'], keep_bytes=True)
+    result = json.loads(data)
+    result.update(working_project=receipt['project'], working_variant=receipt['variant'],
+                  design_digest=receipt['design_digest'], _bound_assets=receipt['files'])
+    return build_delivery(store, result=result, spec=record['effective_request'], filename=filename, dry_run=dry_run)
+
+
 def _manifest(inventory, identity, external, context, result, members):
     missing = inventory.missing_required()
     return {
@@ -141,6 +154,14 @@ def build_delivery(store, *, result: dict, spec: dict, filename: str, dry_run: b
             workspace.require_new(parent, directory, filename)
             bind_pricing(result, spec)
             identity, external, context, docs, shard_index = _collect(inventory, result, spec)
+            if bound := result.get('_bound_assets'):
+                expected = {item['relative']: item['sha256'] for item in bound}
+                if any(expected.get(snap.relative) != snap.sha256 for snap, _ in inventory.snapshots.values()):
+                    raise AssetChanged('Standalone inventory differs from the original run')
+                for item in bound:
+                    if item['role'] == 'manifest':
+                        inventory.add('run_manifest', 'Results', item['relative'].split('/')[-1], '.json',
+                                      expected=item['sha256'], archive=False)
             docs.update(comparison_documents(inventory, identity, comparison))
             handover_scope = None
             if eligible_greenfield(identity, result, spec):

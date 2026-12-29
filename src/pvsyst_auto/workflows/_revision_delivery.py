@@ -231,6 +231,15 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
             if type(dry_run) is not bool: raise ValueError("Use a strict dry_run boolean")
             if type(native_handover) is not bool:
                 raise ValueError("Use a strict native_handover boolean")
+            safe_filename(manifest_name, '.json')
+            from ._decision_delivery import decision_export
+            exported = decision_export(
+                store, manifest_name, output_name, dry_run,
+                overrides=(native_handover or any((comparison_name, excel_name, preview_html_name, dxf_name, sld_name))
+                           or engineering_audits is not None or tariff is not None or settlement_sources is not None),
+            )
+            if exported is not None:
+                return {**result, **exported}
             if native_handover:
                 result.update(package_kind="native_revision_handover", replay_cli_supported=False,
                               package_complete=False, engineering_approval="not_assessed")
@@ -260,7 +269,6 @@ def export_engineering_delivery(store, *, manifest_name, output_name, dry_run=Tr
                 if native.setdefault('contractual_complete', False):
                     context['owner_settlement_check'] = native['physical_checks']['owner_settlement_check']
                 return {**native, **context}
-            safe_filename(manifest_name, ".json")
             output = workspace_file(store.workspace, "Results", output_name, ".zip")
             if output.name.casefold() != output_name.casefold(): raise ValueError("Delivery filename resolves to a different file")
             if output.exists(): raise FileExistsError("Delivery already exists; use a new output_name")

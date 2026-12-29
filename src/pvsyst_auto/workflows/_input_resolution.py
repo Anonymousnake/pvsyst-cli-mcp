@@ -118,6 +118,20 @@ def _source_purpose(report, declared_rows):
     return 'new_design'
 
 
+class _SourceReport(dict):
+    source_binding: dict
+
+
+def binding_digest(binding):
+    def checksum(value):
+        encoded = json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False)
+        return hashlib.sha256(encoded.encode()).hexdigest()
+
+    base = checksum(binding['base'])
+    extension = binding['extension']
+    return base if extension is None else checksum([base, *extension])
+
+
 def resolve_project_inputs(store, spec, *, manifest=None):
     raw = spec.get('design_sources')
     wiring = spec.get('wiring')
@@ -195,11 +209,12 @@ def resolve_project_inputs(store, spec, *, manifest=None):
             report['review_required'] = True
         except (ValueError, KeyError, TypeError, OverflowError) as exc:
             _issue(report, 'loss_model', exc)
-    report['binding_sha256'] = hashlib.sha256(json.dumps([raw, manifest, wiring, network, loss_model, report.get('network_hashes'), report['sources'], report.get('equipment_matches')], sort_keys=True,
-        separators=(',', ':'), allow_nan=False).encode()).hexdigest()
-    if placement or routes:
-        report['binding_sha256'] = hashlib.sha256(json.dumps([report['binding_sha256'], placement, routes,
-            report.get('asset_summary')],sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
+    report = _SourceReport(report)
+    base = [raw, manifest, wiring, network, loss_model, report.get('network_hashes'),
+            report['sources'], report.get('equipment_matches')]
+    extension = [placement, routes, report.get('asset_summary')] if placement or routes else None
+    report.source_binding = json.loads(json.dumps(dict(base=base, extension=extension), allow_nan=False))
+    report['binding_sha256'] = binding_digest(report.source_binding)
     if spec.get('scope') == 'roof_house':
         if (
             spec.get('auto_layout')

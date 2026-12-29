@@ -1,14 +1,14 @@
 """Check project and seed output names for conflicts before any write."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from pvsyst_auto.contracts.jobs import JobTargetSet
 from pvsyst_auto.project.paths import project_entries, project_name, project_path, safe_filename, workspace_file
-
 from pvsyst_auto.weather.shared import REMOTE_WEATHER_MODES
 from pvsyst_auto.workflows._handover_files import delivery_filename
-from pvsyst_auto.workflows._job_targets import _family_prefixes, _targets
+from pvsyst_auto.workflows._job_targets import _family_prefixes, _targets, receipt_name
 from pvsyst_auto.workflows._sim_job_store import workspace_root
 
 _RAW_SUFFIX_FOR_MODE = {"open_meteo": "_openmeteo_raw.json", "pvgis_tmy": "_pvgis_tmy_raw.json", "nasa_power": "_nasapower_raw.json"}
@@ -91,6 +91,7 @@ def design_job_targets(workspace: Path, spec_dict: dict, extras: dict) -> JobTar
         paths.extend(_reservation_file(root, *name) for name in names)
 
     def reserve_annual(project_stem, weather_mode="existing", site="", met="", csv=""):
+        paths.append(root / 'Results' / receipt_name(project_stem + '.PRJ'))
         names = _output_names(project_stem, year, weather_mode, site, met, csv)
         if year is None:
             # A source-backed design can supply its year during input resolution.
@@ -156,6 +157,17 @@ def design_job_targets(workspace: Path, spec_dict: dict, extras: dict) -> JobTar
     return JobTargetSet(tuple(_targets(root, paths)), tuple(_family_prefixes(root, families)))
 
 
+def house_target(store, project, resume):
+    from ._run_receipt import load_receipt
+    if workspace_file(store.workspace, 'Results', receipt_name(project), '.json').exists():
+        if not resume:
+            raise ValueError('House run receipt already exists')
+        load_receipt(store, manifest_name=receipt_name(project))
+        return True
+    path = workspace_file(store.workspace, 'Results', Path(project).stem + '_house_task.json', '.json')
+    return not resume or not path.exists() or json.loads(path.read_bytes()).get('phase') != 'completed'
+
+
 def _output_targets(cli, store, spec, weather, sit_name, met_name, csv_name, *, prepare_only=False):
     """Every name the flow could create, checked before the first write of any phase."""
     issues, targets = [], {}
@@ -168,6 +180,8 @@ def _output_targets(cli, store, spec, weather, sit_name, met_name, csv_name, *, 
     try:
         names = _output_names(stem, year, weather["mode"], sit_name, met_name, csv_name,
                               prepare_only=prepare_only)
+        if not prepare_only and spec.get("scope") != "stand_alone":
+            names["receipt"] = ("Results", receipt_name(new_project), ".json")
         targets = {label: workspace_file(cli.workspace, *name) for label, name in names.items()}
     except (ValueError, OSError) as exc:
         issues.append({"field": "outputs", "message": str(exc)})
@@ -179,6 +193,7 @@ def _output_targets(cli, store, spec, weather, sit_name, met_name, csv_name, *, 
             issues.append({"field": label, "message": f"Two planned outputs resolve to the same file: {path.name} (also planned as {seen[key]}); choose distinct names"})
         else: seen[key] = label
         if path.exists(): issues.append({"field": label, "message": "Destination already exists: " + path.name})
+    targets.pop("receipt", None)
     return issues, targets
 
 

@@ -2,6 +2,12 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## v0.109.0 — Budgeted comparison of design changes
+
+- Preview authorized changes and a simulation budget, then compare verified grid energy, cost and remaining constraints against the baseline. Report ties, pending checks and missing evidence instead of picking an unsupported winner.
+- Export completed runs without repeating simulations. Keep the original inputs and replay each verified alternative from its own native files.
+- Read tracker counts separately from DC terminals per tracker and their current ratings.
+
 ## v0.108.0 — Consistent project intake and revision previews
 
 - Keep shared equipment evidence when selecting a model, and recognize a staged weather CSV by its workspace path or filename.

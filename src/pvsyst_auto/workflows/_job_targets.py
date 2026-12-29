@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -59,7 +60,12 @@ def _family_prefixes(root: Path, paths) -> list[str]:
     return sorted(names)
 
 
-def house_job_targets(workspace: Path, spec: dict) -> list[str]:
+def receipt_name(project):
+    key = project_name(project).casefold().encode('utf-8')
+    return 'r' + hashlib.sha256(key).hexdigest()[:23] + '.run.json'
+
+
+def house_job_targets(workspace: Path, spec: dict, *, include_receipt=False) -> list[str]:
     root = workspace_root(workspace)
     project = project_name(spec.get("new_project"))
     prefix = Path(project).stem + "_house"
@@ -73,6 +79,8 @@ def house_job_targets(workspace: Path, spec: dict) -> list[str]:
     ]
     if spec.get("report_pdf") is not False:
         paths.append(root / "Results" / (prefix + "_run01.pdf"))
+    if include_receipt:
+        paths.append(root / 'Results' / receipt_name(project))
     if spec.get("delivery_zip") is not None:
         paths.append(root / "Results" / delivery_filename(spec["delivery_zip"], ".zip"))
     return _targets(root, paths)

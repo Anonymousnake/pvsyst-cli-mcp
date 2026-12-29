@@ -740,7 +740,7 @@ def _checked_request(func, arguments):
     except SimulationPreflightError as error:
         result = _blocked(request, [{"field": "simulation", "message": str(error)}])
         raise _RequestError(json.dumps(result, ensure_ascii=False)) from None
-    if name != _DESIGN:
+    if name != _DESIGN and not (name == _REVISION and "decision" in result):
         result = {**result, **native_receipt(request, result)}
     return result
 
