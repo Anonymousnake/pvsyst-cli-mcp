@@ -330,6 +330,8 @@ class Reply(WireModel):
     runtime: Text | None = None
     entries: tuple[CatalogEntry, ...] | None = None
     scope: Text | None = None
+    authority_id: Reference | None = None
+    run_ids: tuple[Digest, ...] | None = None
     remedy: Text | None = None
     evidence_id: Digest | None = None
     ledger_id: Digest | None = None

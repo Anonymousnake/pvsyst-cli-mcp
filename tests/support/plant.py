@@ -145,18 +145,19 @@ def station():
     return ("\n".join(rows) + "\n").encode()
 
 
-def documents(*, roof=False, parent=None, sensitivity=False):
+def documents(*, roof=False, parent=None, sensitivity=False, authorization=None):
     devices = 2 if roof else 54
     tilt = 10 if roof else 20 if parent else 18
     field = Field("ci_roof" if roof else "fixed_ground", tilt, 0, 18.1, 10.7 if roof else 540,
                   8 if roof else 0.8, 10, 1, 1.8, 18, 6 if roof else 3, 0.015, 0.01)
     revision = "B" if parent else "A"
-    authority = f"Tilt {tilt} deg retain circuits {parent.spec_id}" if parent else "Owner approval signed 25A"
+    if authorization is None:
+        authorization = f"Tilt {tilt} deg retain circuits {parent.spec_id}" if parent else "Owner approval signed 25A"
     survey = ["Plane: South", "Geometry: " + canonical_bytes(field).decode()]
     if roof:
         survey.append("Study only authority: Owner study permit S-14" if sensitivity else "Roof section: Section A-12")
     ownership = ["Site: Mesa", f"Total modules: {devices * 54}", "Module model: Mono361", "Inverter model: Grid20",
-                 f"Authorization: {authority}", f"Approved capacity: {devices * 20} kW",
+                 f"Authorization: {authorization}", f"Approved capacity: {devices * 20} kW",
                  "Zero loss comparison basis: Compare metered export independently of clipping"]
     circuits = ["string,plane,module,count,inverter,mppt"]
     for device in range(devices):

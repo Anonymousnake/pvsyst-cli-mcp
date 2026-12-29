@@ -29,7 +29,7 @@ from pvsyst_auto.surface.cli import main
 from pvsyst_auto.surface.mcp_server import create_server
 from pvsyst_auto.verify import check_budget, combined_policy, grid_energy, loss_terms, validate_option_set, verify_study
 from tests.support.loose_plant import write_originals
-from tests.support.plant import components, documents
+from tests.support.plant import components, documents, station
 
 
 class OfflineEngine(WindowsEngine):
@@ -479,6 +479,40 @@ class ServiceVerificationTests(unittest.TestCase):
         self.assertFalse(report["replayed"])
         self.assertIsNone(report["replay_parity"])
         self.assertEqual((len(self.engine.starts), self.engine.conversions), (1, 1))
+
+    def test_zip_only_audit_supplies_parent_first_replay_approval(self):
+        packet = self.inspect()
+        prepared = components(self.service, packet)
+        plan = self.service.plan_design(packet, prepared, purpose="as_built")
+        original = self.service.execute_plan(plan, plan_sha256=plan.plan_sha256)
+        parent, = self.service.get_results(original)
+        child = self.inspect(parent=parent.execution.model.spec)
+        revision = self.service.plan_revision(child, prepared, parent=parent, budget=2)
+        result = self.service.execute_plan(revision, plan_sha256=revision.plan_sha256)
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            artifact = "handover.zip"
+            (root / artifact).write_bytes(self.service.export_study(result))
+            engine = OfflineEngine(root)
+            rows = station().decode().splitlines()[1:]
+            engine.stamps = tuple(row.partition(",")[0] for row in rows)
+            engine.weather = SimpleNamespace(wind_m_s=tuple(float(row.rpartition(",")[2]) for row in rows))
+            operations = build_operations(root=root, provider=engine)
+            integrity = invoke(operations, "pv_verify", dict(artifact=artifact, mode="integrity"))
+            audit = asyncio.run(self.mcp_request(operations, "pv_verify", dict(artifact=artifact, mode="audit")))
+            for key in ("scope", "authority_id", "run_ids"):
+                self.assertEqual(audit[key], integrity[key])
+            self.assertEqual(audit["run_ids"], [parent.run_id, audit["quantities"][0]["run_id"]])
+            replay = dict(artifact=artifact, mode="plan_replay", case_id=audit["scope"],
+                          authority_id=audit["authority_id"], run_ids=audit["run_ids"], budget=len(audit["run_ids"]))
+            preview = invoke(operations, "pv_verify", replay)
+            self.assertEqual(preview["required_starts"], 2)
+            self.assertEqual(engine.starts, [])
+            receiver = build_operations(root=root, provider=engine)
+            verified = invoke(receiver, "pv_execute", dict(plan_sha256=preview["plan_sha256"]))
+            self.assertEqual(verified.get("study_id"), audit["study_id"], verified.get("remedy"))
+            self.assertEqual(verified["run_ids"], audit["run_ids"])
+            self.assertEqual((len(engine.starts), engine.conversions), (2, 0))
 
     def test_d3_verified_zero_stops_before_challenger_unless_independently_authorized(self):
         packet = self.inspect()

@@ -31,9 +31,12 @@ def _accounting(plan, used):
 def _summary(study):
     result = study.adjudication
     plan = result.plan
+    baseline = (plan.baseline.run_id,) if plan.baseline else ()
+    replay = dict(scope=result.scope, authority_id=plan.authority_id,
+                  run_ids=baseline + tuple(item.receipt.run_id for item in result.receipts))
     quantities = tuple(dict(candidate_id=item.candidate_id, run_id=item.receipt.run_id,
                             grid_kwh=grid_energy(item.receipt)) for item in result.receipts)
-    return dict(study_id=study.study_id, plan_sha256=study.plan_sha256, scope=result.scope,
+    return dict(study_id=study.study_id, plan_sha256=study.plan_sha256, **replay,
                 evidence_id=study.request.evidence_id, holds=result.holds, candidate_ids=plan.policy.allowed_candidates,
                 conflicts=plan.policy.ledger.conflicts, permitted_uses=result.permitted_uses,
                 required_evidence=result.required_evidence, **_accounting(plan, result.budget_used),

@@ -113,12 +113,20 @@ class W4LiveTests(unittest.TestCase):
         self.assertEqual(excess, 0)
         self.assertGreater(grid_total(receipt), 0)
 
-    def comparison_plans(self):
+    def comparison_plans(self, *, settlement=False):
         installed = self.service.inspect(self.scope, documents())
         installed_components = components(self.service, installed)
         parent = self.service.plan_design(installed, installed_components, purpose="as_built",
                                           mapped_wind=True)
-        proposal = self.service.inspect(self.scope, documents(parent=parent.candidates[0].model.spec))
+        authority = "Signed owner approval to design the proposed field and compare both temperature scenarios"
+        sources = documents(parent=parent.candidates[0].model.spec, authorization=authority)
+        if settlement:
+            terms = (b"Signed owner settlement agreement\nAccount: Yard\nPeriod: 2025\n"
+                     b"Settlement boundary: E_Grid\nSettlement deduction: included\n"
+                     b"Import rate: 0.18 USD/kWh\nExport rate: 0.12 USD/kWh")
+            sources = tuple(replace(item, kind="settlement", data=terms) if item.kind == "commercial" else item
+                            for item in sources)
+        proposal = self.service.inspect(self.scope, sources)
         prepared = components(self.service, proposal)
         weather = proposal.weather()
         alternate = replace(weather, temperature_c=tuple(value + 8.0 for value in weather.temperature_c))
@@ -263,10 +271,15 @@ class W4LiveTests(unittest.TestCase):
         self.assertEqual(len(bom.cable_runs), len(segments))
 
     def test_cli_and_mcp_return_identical_live_study_parity(self):
-        plan = self.comparison_plans()
-        result = self.service.execute_plan(plan, plan_sha256=plan.plan_sha256)
+        plan = self.comparison_plans(settlement=True)
+        priced = self.service.execute_plan(plan, plan_sha256=plan.plan_sha256)
         tariff = TariffSchedule("USD", -420, 0.18, 0.12)
-        priced = self.service.reprice(result, tariff)
+        with self.assertRaisesRegex(ValueError, "single physical receipt"):
+            self.service.reprice(priced, tariff)
+        expected = tuple(settle_columnar_year1(receipt, schedule=tariff, load=None)
+                         for receipt in self.service.get_results(priced))
+        self.assertEqual(priced.settlement, expected)
+        self.assertEqual(len(self.launched), 2)
         archive = self.service.export_study(priced)
         surface_root = self.root / "surface"
         surface_root.mkdir()
