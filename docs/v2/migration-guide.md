@@ -62,6 +62,14 @@ Replace a V1 dry run and design digest with **`pv_plan_*` → review → `pv_exe
 
 An explicitly authorized unchanged single run (`pv_run`) and an explicitly authorized isolated single replay (`pv_verify`) may launch directly after internal planning and preflight only when unbudgeted. Budgeted work and multi-run replay always need preview and approval. Native work requires licensed PVsyst 8 and one running process per Windows profile. Inspection, pricing, export and integrity checks spend no starts.
 
+### Original correspondence and document-only review
+
+Pass the original correspondence, equipment certificates, circuit schedules, surveys and hourly series together. A document can serve more than one purpose. Cite the project in the instrument itself: the `project` request argument only selects a scope. The signed instruction must identify the authorized action, alternatives, objective and start allowance. An equipment model or a quote does not authorize a substitution. Explicitly identify the option and affected plane for a local pitch or tilt change; other planes and connections are retained.
+
+`pv_inspect` reports cited facts, conflicts, prohibited uses and remedies. Review the `source_id` and `locator` of each disputed fact. A commissioned controller is evidence of an installed setting, not utility permission. Supply the dated approval and commissioning record for the same meter, direction and period. A correction must identify the earlier permit and revision; it does not replace unrelated obligations.
+
+For a document-only comparison, submit the inspected option and policy identifiers with `budget: 0`. No simulation receipt is required and no executable approval is returned. Resolve each independent hold before seeking a new preview. A blank price is not zero: an authorized energy comparison can proceed without an investment quote. An investment decision requires firm, applicable costs and a signed reference for recurring and upfront differences. A sensitivity-only study can retain measured results but cannot select an option.
+
 ## One handover ZIP
 
 `pv_export` reads the sealed study without a new simulation. Replace separate project and report archives with this layout:

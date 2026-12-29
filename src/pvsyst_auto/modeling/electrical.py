@@ -6,7 +6,7 @@ import math
 import re
 
 from pvsyst_auto.domain import (
-    Finding, InstalledWiring, Inverter, NativeComponentSnapshot, ProjectSpec, require,
+    FIELD_SPECS, Finding, InstalledWiring, Inverter, NativeComponentSnapshot, ProjectSpec, require,
 )
 
 
@@ -99,7 +99,7 @@ def _saturation(params, gamma):
     return numerator / denominator
 
 
-def _solve(params):
+def _solve(params, points):
     from pvsyst_auto.native.kernel import (
         evaluate_single_diode_matrix_rs, simulate_single_diode_pmp_rs, solve_pan_stc_mpp_rs,
     )
@@ -118,15 +118,15 @@ def _solve(params):
     )
     matrix = evaluate_single_diode_matrix_rs(
         params.isc, params.voc, params.series, params.shunt, gamma, params.mu_isc,
-        params.mu_gamma, params.cells, _REFERENCE_POINTS, params.rp_zero, params.rp_exp,
+        params.mu_gamma, params.cells, points, params.rp_zero, params.rp_exp,
     )
+    require(len(matrix) == len(points), "incomplete single-diode matrix")
     _validate_matrix(matrix, point)
     require(abs(point[0] / (voltage * current) - 1) <= 0.01, "PAN Gamma contradicts STC fit")
     return matrix
 
 
 def _validate_matrix(matrix, point):
-    require(len(matrix) == len(_REFERENCE_POINTS), "incomplete single-diode matrix")
     for row in matrix:
         require(len(row) == 5 and all(math.isfinite(value) and value > 0 for value in row),
                 "nonphysical single-diode matrix")
@@ -135,7 +135,7 @@ def _validate_matrix(matrix, point):
                 "inconsistent matrix IV point")
     require(all(math.isclose(actual, expected, rel_tol=1e-5) for actual, expected in
                 zip(point, matrix[0][:3], strict=True)), "single-diode STC evaluations disagree")
-    stc, low, middle, cold, warm, hot = matrix
+    stc, low, middle, cold, warm, hot = matrix[:len(_REFERENCE_POINTS)]
     require(low[0] < middle[0] < stc[0] and cold[0] > stc[0] > warm[0] > hot[0],
             "nonphysical irradiance or temperature response")
 
@@ -149,22 +149,61 @@ class _Module:
     isc: float
     max_voltage: float | None
     matrix: tuple[tuple[float, ...], ...]
+    extremes: tuple[tuple[float, tuple[float, ...]], ...]
 
 
-def _module(pan):
+def _certificates(ledger, snapshots):
+    certificates = defaultdict(dict)
+    citations = defaultdict(set)
+    resolved = set(ledger.resolved_ids)
+    for fact in ledger.facts:
+        spec = FIELD_SPECS[fact.field]
+        if spec.authority != "manufacturer" or fact.field == "equipment" or fact.fact_id not in resolved:
+            continue
+        key = ("PAN" if fact.scope == "module" else "OND", fact.model_column)
+        if key not in snapshots or fact.applicability not in (ledger.scope, fact.model_column):
+            continue
+        if fact.scope == "module" and fact.condition == "operating":
+            continue
+        field = "total_terminals" if fact.scope == "inverter" and fact.field == "terminal_count" else fact.field
+        values = certificates[key]
+        previous = values.setdefault(field, fact.normalized)
+        require(abs(previous - fact.normalized) <= spec.tolerance, f"conflicting certificate {field} for {key[1]}")
+        citations[key].add(fact.fact_id)
+    return certificates, citations
+
+
+def _temperature_points(certificate):
+    low = certificate.get("cell_min_temperature")
+    high = certificate.get("cell_max_temperature")
+    if low is None and high is None:
+        return ()
+    require(low is not None and high is not None and low <= high, "supply ordered minimum and maximum cell temperatures")
+    return tuple(dict.fromkeys(((1000, low), (1000, high))))
+
+
+def _module(pan, certificate):
     fields = _fields(pan)
     params = _parameters(pan, fields)
     limits = [_number(fields, name) for name in ("VMaxIEC", "VMaxUL") if name.casefold() in fields]
     require(all(limit > 0 for limit in limits), "invalid module system voltage rating")
-    matrix = _solve(params)
+    extremes = _temperature_points(certificate)
+    points = _REFERENCE_POINTS + tuple(point for point in extremes if point not in _REFERENCE_POINTS)
+    matrix = _solve(params, points)
     power, voltage, current, voc, isc = matrix[0]
     require(math.isclose(params.voc, voc, rel_tol=1e-5) and math.isclose(params.isc, isc, rel_tol=1e-5),
             "STC matrix contradicts PAN open or short circuit")
     nominal = _number(fields, "PNom")
+    declared = {"rated_power": nominal, "operating_current": params.imp, "short_circuit_current": params.isc,
+                "operating_voltage": params.vmp, "open_circuit_voltage": params.voc}
+    for field, value in declared.items():
+        require(abs(certificate.get(field, value) - value) <= FIELD_SPECS[field].tolerance,
+                f"certificate {field} contradicts PAN {pan.model}")
     require(nominal > 0 and all(abs(value - nominal) <= 0.01 * nominal for value in (power, params.vmp * params.imp)),
             "PAN nominal and STC power differ by more than 1 percent")
     return _Module(min(params.vmp, voltage), max(params.vmp, voltage), params.voc,
-                   max(params.imp, current), params.isc, min(limits, default=None), tuple(matrix))
+                   max(params.imp, current), params.isc, min(limits, default=None), tuple(matrix[:len(_REFERENCE_POINTS)]),
+                   tuple((point[1], matrix[points.index(point)]) for point in extremes))
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,6 +215,8 @@ class _Limits:
     maximum: float
     absolute: float
     total_operating: float | None
+    terminal_current: float | None
+    terminal_short: float | None
 
 
 def _uniform_rating(fields, prefix):
@@ -229,7 +270,7 @@ def _port_ratings(ond, converter):
     return terminals, operating, short
 
 
-def _limits(ond):
+def _limits(ond, certificate):
     fields = _fields(ond, converter=True)
     terminals, operating, short = _port_ratings(ond, fields)
     require("modeoper" not in fields or fields["modeoper"] == ["MPPT"], "require an MPPT converter")
@@ -242,7 +283,17 @@ def _limits(ond):
     require(total is None or total >= 0, "provide a valid converter operating current rating")
     require(alternate is None or alternate > 0, "provide a valid IMaxDC rating")
     require(not total or alternate is None or total == alternate, "contradictory converter current ratings")
-    return _Limits(terminals, operating, short, minimum, maximum, absolute, total or alternate)
+    counts = {"mppt_count": ond.mppt_count, "terminal_count": terminals, "total_terminals": terminals * ond.mppt_count}
+    for field, count in counts.items():
+        require(certificate.get(field, count) == count, f"certificate {field} contradicts OND {ond.model}")
+    minimum = max(minimum, certificate.get("mppt_min_voltage", minimum))
+    maximum = min(maximum, certificate.get("mppt_max_voltage", maximum))
+    absolute = min(absolute, certificate.get("absolute_voltage", absolute))
+    require(minimum < min(maximum, absolute), "no common certified voltage window")
+    operating = min(operating, certificate.get("operating_current", operating))
+    short = min(short, certificate.get("short_circuit_current", short))
+    return _Limits(terminals, operating, short, minimum, maximum, absolute, total or alternate,
+                   certificate.get("terminal_current"), certificate.get("terminal_short_circuit"))
 
 
 def _bind(spec, components):
@@ -301,7 +352,33 @@ def _series_findings(subject, types, modules, limits, evidence):
             findings.append(Finding("review", subject, evidence, "reference matrix voltage outside window"))
         if module.max_voltage is None:
             findings.append(Finding("review", subject, evidence, f"verify {model} system voltage rating"))
+        for temperature, point in module.extremes:
+            vmp, voc = count * point[1], count * point[3]
+            if not limits.minimum <= vmp <= limits.maximum or voc > ceiling:
+                detail = (f"{model} x {count} at {temperature:g} degC, 1000 W/m2: Vmp {vmp:.8g} V "
+                          f"(range {limits.minimum:g}..{limits.maximum:g} V), Voc {voc:.8g} V (max {ceiling:g} V)")
+                findings.append(Finding("hard_infeasible", subject, evidence, detail))
     return findings
+
+
+def _terminal_findings(subject, strings, modules, limits, evidence):
+    for string in strings:
+        module = modules[string.module_model]
+        operating = max([module.imp] + [point[2] for temperature, point in module.extremes])
+        short = max([module.isc] + [point[4] for temperature, point in module.extremes])
+        checks = (("operating", operating, limits.terminal_current), ("short-circuit", short, limits.terminal_short))
+        for name, current, rating in checks:
+            if rating is not None and current > rating:
+                detail = f"{string.string_id} terminal {name} current {current:.8g} A exceeds {rating:g} A"
+                yield Finding("hard_infeasible", subject, evidence, detail)
+
+
+def _concurrent_currents(strings, modules):
+    points = [dict(modules[string.module_model].extremes) for string in strings]
+    for temperature in sorted(set.intersection(*(set(rows) for rows in points))):
+        operating = math.fsum(rows[temperature][2] for rows in points)
+        short = math.fsum(rows[temperature][4] for rows in points)
+        yield temperature, operating, short
 
 
 def _tracker_findings(subject, strings, modules, planes, limits, evidence):
@@ -317,6 +394,12 @@ def _tracker_findings(subject, strings, modules, planes, limits, evidence):
         (short > limits.short_circuit, f"short-circuit current {short:.6g} A exceeds {limits.short_circuit:g} A"),
     )
     findings = [Finding("hard_infeasible", subject, evidence, detail) for failed, detail in checks if failed]
+    findings.extend(_terminal_findings(subject, strings, modules, limits, evidence))
+    for temperature, amps, isc in _concurrent_currents(strings, modules):
+        if amps > limits.operating or isc > limits.short_circuit:
+            detail = (f"At {temperature:g} degC, 1000 W/m2 concurrent operating current {amps:.8g} A "
+                      f"(max {limits.operating:g} A), short-circuit {isc:.8g} A (max {limits.short_circuit:g} A)")
+            findings.append(Finding("hard_infeasible", subject, evidence, detail))
     if len(orientations) > 1:
         findings.append(Finding("review", subject, evidence, "mixed orientations share one tracker"))
     findings.extend(_series_findings(subject, types, modules, limits, evidence))
@@ -339,8 +422,9 @@ def validate_electrical(
     require(type(spec) is ProjectSpec, "provide a cited project specification")
     snapshots, citations = _bind(spec, components)
     physical, groups = _allocation(spec, inverters, snapshots)
-    limits = {model: _limits(item) for (kind, model), item in snapshots.items() if kind == "OND"}
-    modules = {model: _module(item) for (kind, model), item in snapshots.items() if kind == "PAN"}
+    certificates, proof = _certificates(spec.ledger, snapshots)
+    limits = {model: _limits(item, certificates[kind, model]) for (kind, model), item in snapshots.items() if kind == "OND"}
+    modules = {model: _module(item, certificates[kind, model]) for (kind, model), item in snapshots.items() if kind == "PAN"}
     planes = {plane.plane_id: plane for plane in spec.planes}
     wiring = spec.wiring
     authority = wiring.supporting_fact_ids if type(wiring) is InstalledWiring else wiring.authorization_ids
@@ -349,8 +433,10 @@ def validate_electrical(
     findings = []
     for (inverter_id, mppt), strings in sorted(groups.items()):
         model = physical[inverter_id].model
-        refs = {citations["OND", model], *authority}
+        refs = {citations["OND", model], *authority, *proof["OND", model]}
         refs.update(citations["PAN", item.module_model] for item in strings)
+        for item in strings:
+            refs.update(proof["PAN", item.module_model])
         refs.update(planes[item.plane_id].geometry_fact_id for item in strings)
         evidence[inverter_id].update(refs)
         results, operating = _tracker_findings(f"{inverter_id}:MPPT:{mppt}", strings, modules,
@@ -364,7 +450,15 @@ def validate_electrical(
                                     "verify the undeclared converter total operating current rating"))
         elif math.fsum(currents) > maximum:
             findings.append(Finding("hard_infeasible", inverter_id, tuple(sorted(evidence[inverter_id])),
-                                    "converter total operating current exceeded"))
-    findings.append(Finding("review", spec.ledger.scope, tuple(sorted(citations.values())),
-                            "STC and reference matrix only; verify site temperature and irradiance extremes"))
+                                    f"converter total operating current {math.fsum(currents):.8g} A exceeds {maximum:g} A"))
+        if maximum is not None:
+            connected = [item for item in wiring.topology.strings if item.inverter_id == inverter_id]
+            for temperature, amps, short in _concurrent_currents(connected, modules):
+                if amps > maximum:
+                    detail = f"At {temperature:g} degC, converter total operating current {amps:.8g} A exceeds {maximum:g} A"
+                    findings.append(Finding("hard_infeasible", inverter_id, tuple(sorted(evidence[inverter_id])), detail))
+    coverage = "STC and reference matrix only; verify site temperature and irradiance extremes"
+    if all(module.extremes for module in modules.values()):
+        coverage = "Specified cell temperature endpoints checked at 1000 W/m2; verify site irradiance extremes"
+    findings.append(Finding("review", spec.ledger.scope, tuple(sorted(citations.values())), coverage))
     return tuple(findings)

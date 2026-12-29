@@ -444,7 +444,7 @@ class Inspection:
                 book = Evidence(item.source(self.scope), self.scope)
                 groups.extend(_circuits(item, book, purpose))
                 domain.require(not book.diagnostics, "; ".join(book.diagnostics))
-        overrides = set(offers.replacements(self.batch.facts))
+        overrides = set(authority.replacements(self.batch.facts))
         issues = tuple(_geometry_issues(groups, self.batch.facts, overrides))
         domain.require(not issues, "; ".join(issues))
         topology, members = _select(groups, candidate_id, overrides)
@@ -610,7 +610,7 @@ def _bindings(documents, books, permits, pending):
     except ValueError as error:
         diagnostics.append("survey override: " + str(error))
     facts = tuple(fact for book in books for fact in book.facts)
-    overrides = set(offers.replacements(facts))
+    overrides = set(authority.replacements(facts))
     diagnostics.extend(authority.disputes(facts, overrides))
     for kind, registers in groups.items():
         diagnostics.extend(_geometry_issues(registers, facts, overrides))

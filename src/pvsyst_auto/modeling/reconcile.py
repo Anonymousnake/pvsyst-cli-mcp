@@ -9,7 +9,9 @@ from pvsyst_auto.domain import (
     EvidenceChoice, EvidenceLedger, ExtractionBatch, Hold, HoldSet, InstalledWiring, ParentLineage,
     PhysicalIntent, Plane, ProjectSpec, ProposedWiring, ZeroLossBasis, fingerprint,
 )
-from pvsyst_auto.domain.evidence import ISOLATED, SETTLEMENT_FIELDS, equivalent, has_incompatible_units
+from pvsyst_auto.domain.evidence import (
+    ISOLATED, SETTLEMENT_FIELDS, equivalent, grid_conflicts, has_incompatible_units, unbound_controllers,
+)
 from pvsyst_auto.domain.physical import ChangeField, Requirement
 from pvsyst_auto.domain.values import Purpose, Value, distinct, require
 
@@ -18,8 +20,7 @@ from .roof import roof_holds
 
 _PHYSICAL = ("launch", "compare", "recommend", "construct", "quote")
 _COMMERCIAL = ("compare", "recommend", "quote")
-_GRID = ("approved_capacity", "export_limit")
-_SINGLETONS = (*_GRID, "site", "total_quantity")
+_SINGLETONS = ("site", "total_quantity")
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,9 +167,6 @@ def _conflict(group: list[CandidateFact], basis: str) -> ConflictRecord:
     elif field in ("installed_wiring", "string_state") or any(fact.condition == "installed" for fact in group):
         code = "installed_contradiction"
         remedy = f"Correct the installed {field} record at source."
-    elif field in _GRID:
-        code = "grid_authority"
-        remedy = f"Obtain a corrected grid authority for {field}."
     elif FIELD_SPECS[field].conflict_policy == "selectable":
         code = "selectable"
         remedy = f"Select a cited {field} alternative with scoped authority and rationale."
@@ -183,9 +181,15 @@ def _conflict(group: list[CandidateFact], basis: str) -> ConflictRecord:
 def _resolve(facts, basis, choices, purpose):
     latest = {choice.conflict_id: choice.candidate_id for choice in choices}
     resolved = {}
-    conflicts = []
+    conflicts = list(grid_conflicts(facts))
     holds = []
-    for group in _groups(facts, purpose):
+    disputed = set()
+    for conflict in conflicts:
+        require(conflict.conflict_id not in latest, "non-waivable conflict: correct the source")
+        disputed.update(conflict.candidate_ids)
+        holds.append(Hold(conflict.code, conflict.conflict_id, "project", conflict.affected_actions,
+                          conflict.candidate_ids, conflict.remedy))
+    for group in _groups(tuple(fact for fact in facts if fact.fact_id not in disputed), purpose):
         if len(group) == 1:
             resolved[group[0].fact_id] = group[0]
             continue
@@ -246,6 +250,8 @@ def _missing_fields(intent, resolved, authority_ids):
     fields = {fact.field for fact in resolved.values()}
     yield from {"site", "total_quantity", "geometry", "tariff"} - fields
     yield from _physical_gaps(intent.physical_intent, fields, resolved)
+    if any(unbound_controllers(resolved.values())):
+        yield "export_limit"
     yield from _wiring_gaps(intent, resolved, authority_ids)
     if not intent.planes or any(plane.geometry_fact_id not in resolved for plane in intent.planes):
         yield "geometry"
@@ -266,6 +272,10 @@ def _gap_hold(field, intent, facts, sources):
     code = "missing_identity" if field in ("site", "equipment") else "missing_coverage"
     if field == "export_limit":
         code = "grid_authority"
+        missing = tuple(unbound_controllers(facts))
+        if missing:
+            return Hold(code, field, scope, _PHYSICAL, missing,
+                        "Supply utility export approval for the commissioned meter and effective period.")
     return Hold(code, field, scope, _PHYSICAL, evidence, f"Supply explicit, cited {field} for this project.")
 
 

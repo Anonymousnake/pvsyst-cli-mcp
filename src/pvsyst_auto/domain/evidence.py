@@ -1,6 +1,7 @@
 """Cited observations, field semantics and auditable resolution history."""
 
 from dataclasses import dataclass, field
+from datetime import date
 from decimal import Decimal
 import json
 from operator import attrgetter
@@ -240,6 +241,8 @@ class CandidateFact(Value):
         spec.validate(self)
         if self.field in SETTLEMENT_FIELDS:
             _settlement_axes(self.model_column)
+        if self.field in ("export_limit", "controller_limit"):
+            meter_scope(self)
         if self.field == "settlement_boundary":
             require(self.normalized in ("E_Grid", "EOutInv"), "invalid settlement boundary")
         if self.field == "objective":
@@ -305,6 +308,61 @@ class ConflictRecord(Value):
         object.__setattr__(self, "affected_actions", tuple(sorted(self.affected_actions)))
         if self.code in ("selectable", "equivalent"):
             require(len(self.candidate_ids) >= 2, "no alternatives")
+
+
+def meter_scope(fact):
+    if not fact.model_column.startswith("meter:"):
+        return "", "", "", "export"
+    values = json.loads(fact.model_column[6:])
+    require(type(values) is list and len(values) == 4 and all(type(value) is str for value in values),
+            "invalid meter scope")
+    point, start, end, direction = values
+    require(direction == "export" and point.strip() == point, "invalid export meter or direction")
+    require(all(not bound or date.fromisoformat(bound).isoformat() == bound for bound in (start, end)),
+            "invalid meter effective date")
+    require(not start or not end or start <= end, "reversed meter effective period")
+    return point, start, end, direction
+
+
+def _grid_groups(facts):
+    groups = {}
+    for fact in facts:
+        if fact.field not in ("approved_capacity", "export_limit", "controller_limit"):
+            continue
+        point, start, end, direction = meter_scope(fact)
+        quantity = "capacity" if fact.field == "approved_capacity" else "export"
+        group = fact.applicability, quantity, point, direction
+        groups.setdefault(group, []).append((start, end, fact))
+    return groups
+
+
+def unbound_controllers(facts):
+    for members in _grid_groups(facts).values():
+        permits = [(start, end) for start, end, fact in members if fact.field == "export_limit"]
+        for start, end, fact in members:
+            if fact.field != "controller_limit":
+                continue
+            if not any((not end or first <= end) and (not last or start <= last) for first, last in permits):
+                yield fact.fact_id
+
+
+def grid_conflicts(facts):
+    """Compare concurrent meter obligations without promoting an observed setting to approval."""
+    for group, members in sorted(_grid_groups(facts).items()):
+        project, quantity, point, direction = group
+        conflicts = set()
+        for instant in sorted({start for start, end, fact in members}):
+            active = [fact for start, end, fact in members if start <= instant and (not end or instant <= end)]
+            if len({fact.normalized for fact in active}) > 1:
+                conflicts.add(tuple(sorted({fact.fact_id for fact in active})))
+        for ids in sorted(conflicts):
+            if any(set(ids) < set(other) for other in conflicts):
+                continue
+            remedy = "Provide a single applicable utility capacity approval" if quantity == "capacity" else (
+                "Reconcile the utility export approval and all commissioned controller settings at " + (point or "the project meter"))
+            yield ConflictRecord(fingerprint("intake.grid_authority", ids), "grid_authority", ids,
+                                 ("launch", "compare", "recommend", "construct", "quote"),
+                                 remedy + " for " + project + "; cite the effective period and any signed supersession.")
 
 
 @dataclass(frozen=True, slots=True)

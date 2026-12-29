@@ -11,6 +11,7 @@ from zipfile import ZipFile
 
 from . import decision, domain
 from .delivery.integrity import verify_archive
+from .domain.evidence import unbound_controllers
 from .intake.packet import Document, inspect_documents
 from .modeling.project import approval, evidence_holds, field_geometry, placement, signed_topology, solve
 from .native.session import compile_native_plan, decode_component
@@ -35,8 +36,8 @@ def document_holds(inspection):
     for conflict in inspection.conflicts:
         holds.append(domain.Hold(conflict.code, inspection.scope, "project", conflict.affected_actions,
                                  conflict.candidate_ids, conflict.remedy))
-    controllers = tuple(item.fact_id for item in facts if item.field == "controller_limit")
-    if controllers and not any(item.field == "export_limit" for item in facts):
+    controllers = tuple(unbound_controllers(facts))
+    if controllers:
         holds.append(domain.Hold("grid_authority", "export_limit", "project",
                                  ("launch", "compare", "recommend", "construct", "quote"), controllers,
                                  "Supply utility export approval at the commissioned meter and period; "

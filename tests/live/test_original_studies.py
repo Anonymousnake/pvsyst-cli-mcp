@@ -24,6 +24,7 @@ from pvsyst_auto.native.cli import PVsystCLI
 from pvsyst_auto.native.windows import profile_ini
 from pvsyst_auto.surface.cli import main
 from pvsyst_auto.surface.mcp_server import create_server
+from tests.support.correspondence import project_files, write_sources
 from tests.support.loose_plant import write_composite, write_originals
 
 
@@ -168,6 +169,36 @@ class OriginalStudyTests(unittest.TestCase):
                 self.assertGreaterEqual(max(grid), limit - .01)
             print(f"{model.spec.family} {binding.candidate_id}: {math.fsum(grid):.6f} kWh, AC excess {excess} h, "
                   f"planes={len(model.spec.planes)}, PLimGrid={model.spec.intent.export_limit_kw}", flush=True)
+
+    def test_restricted_one_section_change_with_blank_prices_retains_both_measured_runs(self):
+        scope = "Quay-" + uuid4().hex
+        files, names, section, tilt = project_files(scope, seed=1549, roof=True)
+        sources = write_sources(self.root, files, 874)
+        packet = self.call(self.root, "pv_inspect", project=scope, sources=sources, mcp=True)
+        owner, = [item for item in packet["facts"] if item["field"] == "authorization"]
+        self.assertIn("sensitivity_only", {item["code"] for item in packet["holds"]})
+        plan = self.call(self.root, "pv_plan_comparison", case_id=scope, authority_id=owner["fact_id"],
+                         evidence_id=packet["evidence_id"], policy_id=packet["policy_id"], budget=2,
+                         candidate_ids=packet["candidate_ids"])
+        self.assertEqual(self.dispatches, [])
+        result, archive = self.execute(self.root, plan, 2)
+        self.assertEqual(result["status"], "withheld")
+        self.assertIsNone(result["outcome"].get("selected_id"))
+        self.assertEqual(result["budget_used"], 2)
+        self.assertEqual({item["candidate_id"] for item in result["quantities"]}, set(names))
+        for binding in verify_archive(archive).adjudication.receipts:
+            receipt = binding.receipt
+            for plane in receipt.execution.model.spec.planes:
+                changed = plane.plane_id == section and binding.candidate_id == names[1]
+                self.assertEqual(plane.tilt_deg, tilt + 3 if changed else tilt)
+            channels = {item.variable: item.samples for item in receipt.readback.series}
+            self.assertEqual(len(channels["E_Grid"]), 8760)
+            excess = sum(grid > output + .001 or output > 20.001 for grid, output in
+                         zip(channels["E_Grid"], channels["EOutInv"], strict=True))
+            self.assertEqual(excess, 0)
+            self.assertGreater(math.fsum(channels["E_Grid"]), 0)
+            print(f"{binding.candidate_id}: {math.fsum(channels['E_Grid']):.6f} kWh, AC excess {excess} h", flush=True)
+        self.replay(archive)
 
     def test_composite_instruments_and_shuffled_registers_replay_from_audit(self):
         scope = "Alder-" + uuid4().hex

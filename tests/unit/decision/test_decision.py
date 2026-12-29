@@ -316,6 +316,27 @@ class CommercialTests(DecisionCase):
         self.assertEqual(result.outcome, domain.Recommended("Dune", "site", 5400, holds=CLEAR))
         self.assertEqual(result.settlement[0].incremental_npv_minor, 5400)
 
+    def test_signed_recurring_delta_and_separate_escalators_start_after_year_one(self):
+        terms = (("incremental_opex", self.dune, -1), ("tariff_escalation", "project", 0.2),
+                 ("opex_escalation", "project", 0.1), ("effective_date", self.dune, "2026-06-30"),
+                 ("quote_id", self.dune, "OC-71"))
+        amend = {("annual_opex", self.dune): None, ("discount_rate", "project"): 0}
+        plan, bindings, prices = self.example(amend=amend, extra=terms)
+        result = adjudicate(plan, bindings[::-1], settlement=prices, uncertainty=0)
+        self.assertEqual([price.amount_minor for price in result.settlement], [12500, 10000])
+        self.assertEqual([price.incremental_npv_minor for price in result.settlement], [210, 0])
+        self.assertEqual(result.outcome, domain.Recommended("Dune", "site", 210, holds=CLEAR))
+
+    def test_invalid_recurring_basis_or_future_effective_date_keeps_verified_settlement(self):
+        for field, column, value in (("incremental_opex", self.marsh, 1), ("incremental_opex", self.dune, -3),
+                                     ("incremental_opex", "project", 0), ("effective_date", self.dune, "2026-07-01")):
+            with self.subTest(field=field, column=column):
+                plan, bindings, prices = self.example(extra=((field, column, value),))
+                result = adjudicate(plan, bindings, settlement=prices, uncertainty=0)
+                self.assertIsInstance(result.outcome, domain.Withheld)
+                self.assertEqual([price.amount_minor for price in result.settlement], [12500, 10000])
+                self.assertIsNone(result.settlement[0].incremental_npv_minor)
+
     def test_subminor_discounted_margin_is_exact_on_both_sides_of_boundary(self):
         amend = {("capital_cost", self.dune): 100, ("incremental_cost", self.dune): 0,
                  ("annual_opex", self.dune): 2, ("discount_rate", "project"): 0.25, ("study_years", "project"): 1}

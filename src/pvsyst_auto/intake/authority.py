@@ -4,7 +4,8 @@ from datetime import date
 import json
 import re
 
-from ..domain import ConflictRecord, fingerprint, require
+from ..domain import require
+from ..domain.evidence import grid_conflicts
 from .offers import amount, commercial, replacements as offer_replacements
 from .sheets import PROJECT, REVISION, column, fraction, identifier, one, reject_unknown, validate_scope
 from .tokens import NUMBER, Token, cited, key, measurement, scaled
@@ -639,41 +640,6 @@ def corrections(permits):
             target = replaced[target]
     for book, entries in decisions:
         book.facts[:] = [fact for fact in book.facts if fact.fact_id not in replaced]
-
-
-def _grid_groups(facts):
-    groups = {}
-    for fact in facts:
-        if fact.field not in {"approved_capacity", "export_limit", "controller_limit"}:
-            continue
-        point, start, end, direction = "", "", "", "export"
-        axis = "project" if fact.model_column == fact.field else fact.model_column
-        if axis.startswith("meter:"):
-            point, start, end, direction = json.loads(axis[6:])
-            axis = "project"
-        quantity = "capacity" if fact.field == "approved_capacity" else "export"
-        group = fact.applicability, axis, quantity, point, direction
-        groups.setdefault(group, []).append((start, end, fact))
-    return groups
-
-
-def grid_conflicts(facts):
-    for group, members in sorted(_grid_groups(facts).items()):
-        project, axis, quantity, point, direction = group
-        periods = sorted({start for start, end, fact in members})
-        conflicts = set()
-        for instant in periods:
-            active = [fact for start, end, fact in members if start <= instant and (not end or instant <= end)]
-            if len({fact.normalized for fact in active}) > 1:
-                conflicts.add(tuple(sorted({fact.fact_id for fact in active})))
-        for ids in sorted(conflicts):
-            if any(set(ids) < set(other) for other in conflicts):
-                continue
-            remedy = "Provide a single applicable utility capacity approval" if quantity == "capacity" else (
-                "Reconcile the utility export approval and all commissioned controller settings at " + (point or "the project meter"))
-            yield ConflictRecord(fingerprint("intake.grid_authority", ids), "grid_authority", ids,
-                                 ("launch", "compare", "recommend", "construct", "quote"),
-                                 remedy + " for " + project + "; cite the effective period and any signed supersession.")
 
 
 def _count(token, suffix):

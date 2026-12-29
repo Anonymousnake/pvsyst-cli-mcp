@@ -11,8 +11,9 @@ from .settlement import year_one_minor
 
 
 _SHARED = ("valuation_date", "discount_rate", "study_years")
-_OFFER = ("capital_cost", "incremental_cost", "annual_opex", "currency", "issue_date", "valid_until",
-          "offer_status", "degradation")
+_OFFER = ("capital_cost", "incremental_cost", "annual_opex", "incremental_opex", "currency", "issue_date",
+          "effective_date", "valid_until", "quote_id", "offer_status", "degradation", "tariff_escalation",
+          "opex_escalation")
 
 
 def _date(value, field):
@@ -36,7 +37,7 @@ def _terms(ledger, candidates):
             target = offers[candidate]
         else:
             require(column in ("project", fact.field), f"unsupported {fact.field} scope: {column}")
-            require(fact.field != "incremental_cost", "identify the option for incremental_cost")
+            require(fact.field not in ("incremental_cost", "incremental_opex"), f"identify the option for {fact.field}")
         require(target.setdefault(fact.field, fact.normalized) == fact.normalized, f"disputed {fact.field}")
     for field in _SHARED:
         require(field in shared, f"supply {field}")
@@ -47,39 +48,53 @@ def _terms(ledger, candidates):
 class Offer:
     capital: Fraction
     annual_opex: Fraction
-    retention: Fraction
+    revenue_factor: Fraction
+    opex_factor: Fraction
 
     def present_value(self, revenue, discount, years):
         value = -self.capital
+        running_cost = self.annual_opex
         for year in range(1, years + 1):
-            value += (revenue - self.annual_opex) / discount ** year
-            revenue *= self.retention
+            value += (revenue - running_cost) / discount ** year
+            revenue *= self.revenue_factor
+            running_cost *= self.opex_factor
         return value
+
+
+def _whole_amount(terms, whole, incremental, scale, baseline):
+    amount = Fraction(str(terms[whole])) * scale if whole in terms else None
+    if incremental in terms:
+        delta = Fraction(str(terms[incremental])) * scale
+        if baseline is None:
+            require(delta == 0, f"reference {incremental} must be zero")
+        else:
+            implied = baseline + delta
+            require(amount is None or amount == implied, f"reconcile {whole} and {incremental}")
+            amount = implied
+    require(amount is not None and amount >= 0, f"supply nonnegative {whole} or a supported delta")
+    return amount
 
 
 def _offer(shared, specific, valuation, schedule, reference):
     for field in shared.keys() & specific.keys():
         require(shared[field] == specific[field], f"disputed {field}")
     terms = shared | specific
-    for field in ("currency", "annual_opex", "degradation", "offer_status", "issue_date", "valid_until"):
+    for field in ("currency", "degradation", "offer_status", "issue_date", "valid_until"):
         require(field in terms, f"supply {field}")
     require(terms["currency"] == schedule.currency, "match offer and tariff currency")
     require(terms["offer_status"] == "firm", f"supply firm offer instead of {terms['offer_status']}")
     issued = _date(terms["issue_date"], "issue_date")
     expires = _date(terms["valid_until"], "valid_until")
     require(issued <= valuation <= expires, "offer expired or not yet issued at valuation_date")
+    if "effective_date" in terms:
+        effective = _date(terms["effective_date"], "effective_date")
+        require(effective <= valuation, "offer not effective at valuation_date")
     scale = 10 ** schedule.minor_digits
-    capital = Fraction(str(terms["capital_cost"])) * scale if "capital_cost" in terms else None
-    if "incremental_cost" in terms:
-        delta = Fraction(str(terms["incremental_cost"])) * scale
-        if reference is None:
-            require(delta == 0, "reference incremental_cost must be zero")
-        else:
-            implied = reference.capital + delta
-            require(capital is None or capital == implied, "reconcile capital_cost and incremental_cost")
-            capital = implied
-    require(capital is not None and capital >= 0, "supply nonnegative capital_cost or a supported delta")
-    return Offer(capital, Fraction(str(terms["annual_opex"])) * scale, 1 - Fraction(str(terms["degradation"])))
+    capital = _whole_amount(terms, "capital_cost", "incremental_cost", scale, reference.capital if reference else None)
+    annual = _whole_amount(terms, "annual_opex", "incremental_opex", scale, reference.annual_opex if reference else None)
+    retention = 1 - Fraction(str(terms["degradation"]))
+    revenue_factor = retention * (1 + Fraction(str(terms.get("tariff_escalation", 0))))
+    return Offer(capital, annual, revenue_factor, 1 + Fraction(str(terms.get("opex_escalation", 0))))
 
 
 def _incremental(plan, feasible, revenue, schedule, reference):

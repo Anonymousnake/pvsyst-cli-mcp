@@ -1,6 +1,6 @@
 [package]
 name = "pvsyst_core_rs"
-version = "0.200.2"
+version = "0.200.3"
 edition = "2021"
 description = "Compiled PV engineering kernels for pvsyst-cli-mcp"
 license = "MIT"

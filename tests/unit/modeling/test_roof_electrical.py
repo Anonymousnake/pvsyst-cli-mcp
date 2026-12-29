@@ -378,6 +378,47 @@ class ElectricalTests(KernelCase):
         self.pan, self.ond = components()
         self.spec = project(topology())
 
+    def certified(self, design, **values):
+        ledger = design.ledger
+        facts = []
+        for field, value in values.items():
+            spec = domain.FIELD_SPECS[field]
+            scope = "mppt" if "mppt" in spec.scopes else spec.scopes[0]
+            model = "Module" if scope == "module" else "Inverter"
+            facts.append(domain.CandidateFact("cert-" + field, f"line:{len(facts) + 1}", "register", "A", field,
+                                              str(value), value, spec.unit, model, spec.conditions[0], "campus", scope))
+        ledger = replace(ledger, facts=ledger.facts + tuple(facts),
+                         resolved_ids=ledger.resolved_ids + tuple(item.fact_id for item in facts))
+        return replace(design, ledger=ledger)
+
+    def test_per_terminal_and_concurrent_limits_are_not_interchangeable(self):
+        for terminal, tracker, excluded in ((11, 22, False), (9, 22, True), (11, 18, True)):
+            with self.subTest(terminal=terminal, tracker=tracker):
+                spec = self.certified(self.spec, terminal_current=terminal, operating_current=tracker)
+                results = validate_electrical(spec, INVERTERS, components=components())
+                failures = [item for item in results if item.status == "hard_infeasible"]
+                self.assertEqual(bool(failures), excluded)
+                for finding in failures:
+                    self.assertIn("cert-terminal_current", finding.evidence_ids)
+                    self.assertIn("cert-operating_current", finding.evidence_ids)
+                    self.assertEqual("terminal" in finding.detail, terminal == 9)
+
+    def test_declared_temperature_endpoints_change_reference_review_to_cited_exclusion(self):
+        design = project(topology(count=21))
+        spec = self.certified(design, cell_min_temperature=0, cell_max_temperature=70,
+                              terminal_short_circuit=10.1, absolute_voltage=990)
+        results = validate_electrical(spec, INVERTERS, components=components())
+        rejected = [item for item in results if item.status == "hard_infeasible"]
+        self.assertTrue(any("Voc" in item.detail and "990 V" in item.detail for item in rejected))
+        self.assertTrue(any("terminal short-circuit" in item.detail for item in rejected))
+        self.assertTrue(all("cert-cell_min_temperature" in item.evidence_ids for item in rejected))
+
+    def test_missing_design_basis_or_contradictory_rating_is_not_a_design_exclusion(self):
+        for values in ({"cell_min_temperature": 5}, {"cell_min_temperature": 39, "cell_max_temperature": 10},
+                       {"mppt_count": 1}, {"open_circuit_voltage": 53}):
+            with self.subTest(values=values), self.assertRaisesRegex(ValueError, "cell temperatures|contradicts"):
+                validate_electrical(self.certified(self.spec, **values), INVERTERS, components=components())
+
     def test_valid_installed_tracker_is_cited_and_unmodified(self):
         before = domain.encode_record(self.spec)
         results = validate_electrical(self.spec, INVERTERS, components=(self.ond, self.pan))

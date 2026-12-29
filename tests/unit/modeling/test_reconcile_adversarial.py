@@ -153,6 +153,32 @@ class ReconciliationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "wrong citation kind"):
             reconcile(batch, replace(intent, physical_intent=swapped), ())
 
+    def test_controller_and_utility_overlap_is_inclusive_and_not_an_authority_choice(self):
+        approval = sheet("grid/power.txt", "Export limit: 8 kW")
+        limit = replace(approval.facts[0], model_column='meter:["A","2026-04-01","2026-06-01","export"]')
+        setting = replace(limit, fact_id="saved", field="controller_limit", condition="installed", normalized=7,
+                          model_column='meter:["A","2026-06-01","","export"]')
+        batch, intent = self.case(replace(approval, facts=(setting, limit)))
+        self.assertNonWaivable(batch, intent, "grid_authority", (limit, setting))
+        for point, start in (("B", "2026-06-01"), ("A", "2026-06-02")):
+            other = replace(setting, model_column="meter:" + json.dumps([point, start, "", "export"]))
+            batch, intent = self.case(replace(approval, facts=(other, limit)))
+            physical = replace(self.physical, export_limit_kw=8, export_fact_id=limit.fact_id)
+            ledger, spec, _ = reconcile(batch, replace(intent, physical_intent=physical), ())
+            self.assertFalse(ledger.conflicts)
+            self.assertIsNone(spec)
+            self.assertIn("export_limit", ledger.gaps)
+            self.assertTrue(any(hold.evidence_ids == (other.fact_id,) for hold in ledger.holds.holds))
+
+    def test_controller_alone_cannot_resolve_a_missing_permit(self):
+        source = sheet("grid/saved.txt", "Export limit: 8 kW")
+        setting = replace(source.facts[0], field="controller_limit", condition="installed")
+        batch, intent = self.case(replace(source, facts=(setting,)))
+        ledger, spec, policy = reconcile(batch, intent, ())
+        self.assertIn("export_limit", ledger.gaps)
+        self.assertTrue(policy.holds.prohibits("launch"))
+        self.assertIsNone(spec)
+
     def test_only_conflicting_export_limits_require_grid_correction(self):
         approval = sheet("grid/connection.txt", "Approved capacity: 8 kW\nExport limit: 8 kW")
         relay = sheet("grid/relay.txt", "Export limit: 0 kW")

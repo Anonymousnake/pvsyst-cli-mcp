@@ -241,7 +241,12 @@ def _section_holds(ledger, plane_id, geometry_id, citation):
         ("construction_restricted", ("construct",)),
         ("quotation_restricted", ("quote",)),
     )
-    return tuple(Hold(code, plane_id, "plane", uses, (geometry.fact_id, fact.fact_id), remedy)
+    evidence = tuple(item.fact_id for item in ledger.facts if item.fact_id in ledger.resolved_ids
+                     and item.field == "geometry" and item.applicability == plane_id and item.revision == fact.revision
+                     and (not fact.model_column.startswith("candidate=") or item.model_column == fact.model_column
+                          or not item.model_column.startswith("candidate=")))
+    require(geometry_id in evidence, "study permission belongs to another candidate")
+    return tuple(Hold(code, plane_id, "plane", uses, (*evidence, fact.fact_id), remedy)
                  for code, uses in restrictions)
 
 
