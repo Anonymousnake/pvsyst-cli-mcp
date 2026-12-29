@@ -7,7 +7,10 @@ import re
 from threading import RLock
 
 from .. import domain
-from ..service import StudyService, cited_restrictions, evidence_policy, grid_energy, parent_charges
+from ..service import (
+    StudyService, approved_owner, cited_restrictions, document_only, document_review, evidence_policy, grid_energy,
+    parent_charges,
+)
 from .registry import REGISTRY
 from .schemas import decode_object
 from .workspace import Workspace, digest
@@ -26,6 +29,29 @@ def _objective(policy):
 def _accounting(plan, used):
     return dict(parent_charges=parent_charges(plan.baseline), budget_used=used,
                 remaining_budget=plan.policy.budget - used)
+
+
+def _documents(packet, *, review=None, problem=None):
+    names, policy = evidence_policy(packet)
+    holds = cited_restrictions(packet)
+    reasons = [hold.code + ": " + hold.remedy for hold in holds.holds]
+    if problem:
+        reasons.append(problem)
+    details = {}
+    status = "blocked" if problem or holds.prohibits("launch") else "ok"
+    if status == "ok" and not review and document_only(packet):
+        review = document_review(packet, approved_owner(packet), 0)
+    if review:
+        status = "withheld"
+        reasons.extend(review.required_evidence[1:])
+        details.update(outcome=review, required_evidence=review.required_evidence, permitted_uses=(),
+                       message="Document-only review; no launch approval issued.",
+                       required_starts=0, budget_used=0, remaining_budget=0, parent_charges=0)
+    objectives = {item.normalized for item in packet.batch.facts if item.field == "objective"}
+    return _reply(status, scope=packet.scope, evidence_id=packet.evidence_id, authority_id=approved_owner(packet),
+                  candidate_ids=names, policy_id=policy, holds=holds, conflicts=packet.conflicts,
+                  objective=next(iter(objectives)) if len(objectives) == 1 else None,
+                  facts=packet.batch.facts, remedy="; ".join(dict.fromkeys(reasons)) or None, **details)
 
 
 def _summary(study):
@@ -107,11 +133,7 @@ class StudyOperations:
     def pv_inspect(self, project=None, variant=None, **binding):
         domain.require(variant is None, "Use an exported study to inspect a saved variant.")
         packet = self.workspace.inspect(scope=project, **binding)
-        issues = packet.batch.diagnostics
-        names, policy = evidence_policy(packet)
-        return _reply("blocked" if issues else "ok", scope=packet.scope, evidence_id=packet.evidence_id,
-                      candidate_ids=names, policy_id=policy, holds=cited_restrictions(packet),
-                      facts=packet.batch.facts, remedy="; ".join(issues) or None)
+        return _documents(packet)
 
     def pv_component(self, action, kind, model, **binding):
         domain.require(action == "qualify", "Supply an existing PAN or OND for qualification.")
@@ -141,11 +163,19 @@ class StudyOperations:
 
     def _inputs(self, case_id, authority_id, sources=None, evidence_id=None, choice_ids=None):
         domain.require(not choice_ids, "Resolve evidence choices in a new source revision before planning.")
-        packet = self.workspace.inspect(sources=sources, evidence_id=evidence_id, scope=case_id)
+        return self.workspace.inspect(sources=sources, evidence_id=evidence_id, scope=case_id)
+
+    @staticmethod
+    def _stop(packet, authority_id, budget):
+        if review := document_review(packet, authority_id, budget):
+            return _documents(packet, review=review)
         owners = {item.fact_id for item in packet.batch.facts if item.field == "authorization"
-                  and item.applicability == case_id and item.condition == "approved"}
-        domain.require(authority_id in owners, "cite the exact approved owner authorization fact ID for this case")
-        return packet
+                  and item.applicability == packet.scope and item.condition == "approved"}
+        if authority_id not in owners:
+            return _documents(packet, problem="cite the exact approved owner authorization fact ID for this case")
+        if cited_restrictions(packet).prohibits("launch"):
+            return _documents(packet)
+        return None
 
     def _preview(self, plan, packet):
         policy = plan.policy
@@ -178,40 +208,56 @@ class StudyOperations:
                       evidence_id=policy.ledger.evidence_id, ledger_id=policy.ledger.ledger_id,
                       required_evidence=policy.required_evidence)
 
+    def _plan_evidence(self, packet, **request):
+        try:
+            plan = self.service.plan_evidence(packet, **request)
+        except ValueError as error:
+            return _documents(packet, problem=str(error))
+        if isinstance(plan, domain.Withheld):
+            return _documents(packet, review=plan)
+        return self._preview(plan, packet)
+
     def pv_plan_design(self, family, purpose, budget, weather_id=None, load_id=None, **binding):
-        domain.require(budget > 0, "one launch is required for a design")
-        domain.require(load_id is None, "apply demand to the physical receipt with price")
         packet = self._inputs(**binding)
+        if stop := self._stop(packet, binding["authority_id"], budget):
+            return stop
+        domain.require(load_id is None, "apply demand to the physical receipt with price")
         if weather_id:
             domain.require(weather_id == domain.fingerprint("weather-series", packet.weather(), packet.site().offset),
                            "weather differs from source packet")
-        plan = self.service.plan_evidence(packet, authority_id=binding["authority_id"], purpose=purpose,
-                                          budget=budget, family=family)
-        return self._preview(plan, packet)
+        return self._plan_evidence(packet, authority_id=binding["authority_id"], purpose=purpose,
+                                   budget=budget, family=family)
 
     def pv_plan_revision(self, project, variant, year, budget, changes=None, baseline_run_id=None, **binding):
-        domain.require(baseline_run_id, "supply a verified parent run ID")
         packet = self._inputs(**binding)
+        if stop := self._stop(packet, binding["authority_id"], budget):
+            return stop
+        if not baseline_run_id:
+            return _documents(packet, problem="supply a verified parent run ID")
         parent = self.workspace.parent(baseline_run_id)
         domain.require(budget > parent_charges(parent), "supply an inclusive budget for parent and child")
         domain.require((project, variant, year) == _variant(parent, self.service.station_offset(parent)),
                        "project, variant or year differs from the receipt")
         supplied = tuple(domain.AuthorizedChange(**item) for item in changes) if changes is not None else None
-        plan = self.service.plan_evidence(packet, authority_id=binding["authority_id"], purpose="revision",
-                                          parent=parent, budget=budget, changes=supplied)
-        return self._preview(plan, packet)
+        return self._plan_evidence(packet, authority_id=binding["authority_id"], purpose="revision",
+                                   parent=parent, budget=budget, changes=supplied)
 
     def pv_plan_comparison(self, candidate_ids, policy_id, budget, baseline_run_id=None, **binding):
         packet = self._inputs(**binding)
         names, signed_policy = evidence_policy(packet)
         authority = binding["authority_id"]
+        existing = not names and baseline_run_id and all(re.fullmatch("[0-9a-f]{64}", name) for name in candidate_ids)
+        if not existing or budget:
+            if stop := self._stop(packet, authority, budget):
+                return stop
         if names:
-            domain.require(tuple(sorted(candidate_ids)) == names, "compare the complete signed option set")
-            domain.require(signed_policy == policy_id, "stale signed comparison policy")
+            if tuple(sorted(candidate_ids)) != names:
+                return _documents(packet, problem="compare the complete signed option set")
+            if signed_policy != policy_id:
+                return _documents(packet, problem="stale signed comparison policy")
             parent = self.workspace.parent(baseline_run_id) if baseline_run_id else None
-            plan = self.service.plan_evidence(packet, authority_id=authority, parent=parent, comparison=True,
-                                              purpose="revision" if parent else "design", budget=budget)
-            return self._preview(plan, packet)
+            return self._plan_evidence(packet, authority_id=authority, parent=parent, comparison=True,
+                                       purpose="revision" if parent else "design", budget=budget)
         domain.require(len(candidate_ids) >= 2 and all(re.fullmatch("[0-9a-f]{64}", name) for name in candidate_ids),
                        "supply signed option names or distinct approved plan hashes, never a mixture")
         plans = tuple(self.workspace.plan(identity) for identity in candidate_ids)
