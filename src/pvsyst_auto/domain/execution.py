@@ -1,0 +1,232 @@
+"""Compiled native requirements and observed proof; no native I/O."""
+
+from dataclasses import dataclass, field
+import math
+from types import MappingProxyType
+from typing import Literal
+
+from .physical import Inverter, Loss, ModelPlan, Topology, Variable
+from .values import Digest, HoldSet, Value, Version, distinct, fingerprint, logical_name_key, require
+
+
+LossChannel = Literal["IL_Imax", "IL_Pmax"]
+_UNITS = MappingProxyType({
+    "E_Grid": "kWh", "EArray": "kWh", "IL_Imax": "kWh", "IL_Pmax": "kWh",
+    "EGrdLim": "kWh", "WindVel": "m/s", "GlobInc": "W/m2", "T_Amb": "degC",
+})
+
+
+@dataclass(frozen=True, slots=True)
+class OutputContract(Value):
+    source_sha256: Digest
+    required_variables: tuple[Variable, ...]
+    calendar: Literal["gregorian", "no_leap"]
+    start_utc: int
+    cadence_seconds: int
+    interval_count: int
+    mapped_wind: bool
+    output_version: Version = "1.0.0"
+
+    def _check(self):
+        distinct(self.required_variables, "output variables")
+        require(self.interval_count > 0 and self.cadence_seconds > 0, "missing_coverage")
+        require(self.mapped_wind == ("WindVel" in self.required_variables),
+                "WindVel must match the source mapping")
+        if self.loss_channels:
+            require("EArray" in self.required_variables, "required_channel_missing: EArray denominator")
+
+    @property
+    def loss_channels(self):
+        return tuple(key for key in self.required_variables if key in ("IL_Imax", "IL_Pmax"))
+
+    @property
+    def sfi_variables(self) -> tuple[str, ...]:
+        return tuple("vi" + key for key in self.required_variables)
+
+    def validate(self, readback: "IntervalReadback") -> None:
+        require(type(readback) is IntervalReadback, "mandatory_readback")
+        require(readback.source_sha256 == self.source_sha256, "source binding mismatch")
+        require(readback.sfi_variables == self.sfi_variables, "required_channel_missing: SFI mismatch")
+        require(readback.calendar == self.calendar, "calendar mismatch")
+        observed = {series.variable: series for series in readback.series}
+        require(observed.keys() == set(self.required_variables), "required_channel_missing")
+        for series in readback.series:
+            require(series.unit == _UNITS[series.variable], "incompatible_units")
+            require(len(series.samples) == self.interval_count, "missing_coverage")
+            require(all(stamp == self.start_utc + index * self.cadence_seconds
+                        for index, stamp in enumerate(series.timestamps_utc)), "unaligned timestamps")
+        totals = {item.channel: item for item in readback.loss_totals}
+        require(totals.keys() == set(self.loss_channels), "required_channel_missing: loss totals")
+        for key in self.loss_channels:
+            totals[key].reconcile(observed[key], observed["EArray"])
+
+
+@dataclass(frozen=True, slots=True)
+class IntervalSeries(Value):
+    variable: Variable
+    unit: str
+    timestamps_utc: tuple[int, ...]
+    samples: tuple[float, ...]
+
+    def _check(self):
+        require(self.unit == _UNITS[self.variable], "incompatible_units")
+        require(self.samples and len(self.timestamps_utc) == len(self.samples), "missing_coverage")
+        if self.variable in ("WindVel", "IL_Imax", "IL_Pmax", "EArray"):
+            require(min(self.samples) >= 0, "inconsistent_results")
+
+
+@dataclass(frozen=True, slots=True)
+class LossObservation(Value):
+    channel: LossChannel
+    loss_kwh: float
+    denominator_kwh: float
+
+    def _check(self):
+        require(0 <= self.loss_kwh <= self.denominator_kwh and self.denominator_kwh > 0,
+                "inconsistent_results")
+
+    def reconcile(self, losses: IntervalSeries, denominator: IntervalSeries) -> None:
+        require(losses.variable == self.channel and denominator.variable == "EArray",
+                "required_channel_missing")
+        for series, expected in ((losses, self.loss_kwh), (denominator, self.denominator_kwh)):
+            try:
+                total = math.fsum(series.samples)
+            except OverflowError as error:
+                raise ValueError("inconsistent_results") from error
+            require(math.isclose(total, expected, rel_tol=1e-9), "inconsistent_results")
+
+    @property
+    def observed_zero(self) -> bool:
+        return self.loss_kwh == 0
+
+
+@dataclass(frozen=True, slots=True)
+class IntervalReadback(Value):
+    source_sha256: Digest
+    sfi_variables: tuple[str, ...]
+    calendar: Literal["gregorian", "no_leap"]
+    series: tuple[IntervalSeries, ...]
+    loss_totals: tuple[LossObservation, ...]
+
+    def _check(self):
+        require(self.sfi_variables and self.series, "required_channel_missing")
+        distinct(self.sfi_variables, "SFI variables")
+        distinct((item.variable for item in self.series), "observed variables")
+        distinct((item.channel for item in self.loss_totals), "loss totals", required=False)
+
+
+@dataclass(frozen=True, slots=True)
+class Runtime(Value):
+    build_sha256: Digest
+    kernel_abi: Literal[1]
+    execution_version: Version = "1.0.0"
+
+
+@dataclass(frozen=True, slots=True)
+class Dependency(Value):
+    role: Literal["PRJ", "variant", "PAN", "OND", "SIT", "MET", "scene", "SFI", "transitive"]
+    name: str
+    sha256: Digest
+    redistributable: bool
+
+
+@dataclass(frozen=True, slots=True)
+class NativeExecutionPlan(Value):
+    model: ModelPlan
+    dependencies: tuple[Dependency, ...]
+    materialization_sha256: Digest
+    runtime: Runtime
+    output: OutputContract
+    compiler_version: Version = "1.0.0"
+
+    def _check(self):
+        require(self.model.feasible and not self.model.holds.prohibits("launch"), "launch prohibited")
+        distinct((logical_name_key(item.name) for item in self.dependencies), "dependency names")
+        require(set(self.model.required_observations) <= set(self.output.required_variables),
+                "required_channel_missing")
+        weather = self.model.spec.intent.weather_sha256
+        require(self.output.mapped_wind == self.model.spec.intent.mapped_wind, "WindVel mapping mismatch")
+        require(self.output.source_sha256 == weather, "unbound output source")
+        for role in ("PRJ", "variant", "SIT", "MET", "scene", "SFI"):
+            matches = [item for item in self.dependencies if item.role == role]
+            require(len(matches) == 1, f"missing or ambiguous {role} dependency")
+            if role == "MET":
+                require(matches[0].sha256 == weather, "stale weather dependency")
+        for kind, role in (("module", "PAN"), ("inverter", "OND")):
+            required = {item.sha256 for item in self.model.spec.equipment if item.kind == kind}
+            actual = {item.sha256 for item in self.dependencies if item.role == role}
+            require(required == actual, "missing or stale component dependency")
+
+    @property
+    def execution_id(self) -> str:
+        return fingerprint("native-execution", self.model.model_id, self.dependencies,
+                           self.materialization_sha256, self.runtime, self.output, self.compiler_version)
+
+
+@dataclass(frozen=True, slots=True)
+class Attempt(Value):
+    launch_id: str
+    status: Literal["pre_start_failure", "post_start_failure", "timeout", "success"]
+    journal_sha256: Digest
+
+    @property
+    def charged(self) -> bool:
+        return self.status != "pre_start_failure"
+
+
+@dataclass(frozen=True, slots=True)
+class SavedModel(Value):
+    topology: Topology
+    inverters: tuple[Inverter, ...]
+    losses: tuple[Loss, ...]
+    model_id: Digest
+    saved_sha256: Digest
+
+    def validate(self, model: ModelPlan):
+        require(self.model_id == model.model_id and self.topology == model.spec.wiring.topology
+                and self.inverters == model.inverters and self.losses == model.losses,
+                "mandatory_readback: saved model mismatch")
+
+
+@dataclass(frozen=True, slots=True)
+class VerificationFinding(Value):
+    check: Literal["dependencies", "saved_model", "intervals"]
+    evidence_sha256: Digest
+    status: Literal["verified", "review"]
+
+
+@dataclass(frozen=True, slots=True)
+class NativeReceipt(Value):
+    execution: NativeExecutionPlan
+    original_request_sha256: Digest
+    effective_request_sha256: Digest
+    attempts: tuple[Attempt, ...]
+    result_sha256: Digest
+    saved_model: SavedModel
+    readback: IntervalReadback
+    findings: tuple[VerificationFinding, ...]
+    holds: HoldSet
+    schema_version: Literal[1] = field(default=1, kw_only=True)
+
+    def _check(self):
+        self.holds.includes(self.execution.model.holds)
+        distinct((item.launch_id for item in self.attempts), "attempt journal")
+        require(self.attempts[-1].status == "success" and all(item.status != "success"
+                for item in self.attempts[:-1]), "receipt requires one final success")
+        distinct((item.check for item in self.findings), "verification findings")
+        require({item.check for item in self.findings} == {"dependencies", "saved_model", "intervals"},
+                "missing verification evidence")
+        self.saved_model.validate(self.execution.model)
+        self.execution.output.validate(self.readback)
+
+    @property
+    def run_id(self) -> str:
+        return fingerprint("native-run", self.schema_version, self.execution.execution_id,
+                           self.original_request_sha256, self.effective_request_sha256, self.attempts,
+                           self.result_sha256, self.saved_model, self.readback, self.findings)
+
+    def observed_loss(self, channel: LossChannel) -> LossObservation:
+        for observation in self.readback.loss_totals:
+            if observation.channel == channel:
+                return observation
+        raise ValueError("required_channel_missing")

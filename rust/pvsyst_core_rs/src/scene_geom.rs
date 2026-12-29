@@ -1,15 +1,3 @@
-//! Rust 3D Scene, CAD/GIS Geometry & Vector Rendering Kernels (v0.38.0).
-//!
-//! Accelerates the remaining pure-Python geometry, CAD `.PVC`, exclusion-polygon,
-//! and 3D table-corner hot loops across `scene/` and `workflows/`:
-//! - `triangulate_polygon_2d_rs`: CCW ear-clipping 2D polygon triangulation
-//! - `batch_rect_overlaps_polygons_rs`: `rayon`-parallel AABB-pruned Sutherland-Hodgman overlap
-//! - `check_polygons_self_intersecting_rs`: `rayon`-parallel O(V^2) self-intersection & fold-back check
-//! - `batch_table_corners_3d_rs`: `rayon`-parallel 3D world corners (fixed / tracker / dome / DXF)
-//! - `convex_hull_2d_rs`: Andrew's monotone chain 2D convex hull
-//! - `extract_pvc_top_quads_rs`: `rayon`-parallel Collada `.PVC` affine transform + top-quad pose extraction
-//!
-//! Zero new crates: pure Rust + `rayon` + `pyo3`. Exact 1:1 parity with pure-Python fallback.
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -380,12 +368,11 @@ fn rotate_local_to_world(ox: f64, oy: f64, du: f64, dv: f64, azim_deg: f64) -> (
 }
 
 /// Table spec tuple:
-/// `(kind [0=fixed, 1=tracker, 2=dome, 3=dxf_center], ox, oy, oz, long_s, larg_s,
-///   tilt_or_axis_tilt_deg, az_deg, base_slope_deg, type_origine, top_spacing_m, is_dome_back)`
+/// `(kind [0=fixed, 2=dome, 3=dxf_center], ox, oy, oz, long_s, larg_s,
+///   tilt_deg, az_deg, base_slope_deg, type_origine, top_spacing_m, is_dome_back)`
 #[allow(clippy::type_complexity)]
 pub type TableCornerSpec = (u8, f64, f64, f64, f64, f64, f64, f64, f64, i32, f64, bool);
 
-/// `rayon`-parallel 3D world-corner quad builder for Fixed, Tracker, Dome, and DXF tables.
 #[pyfunction]
 #[allow(clippy::type_complexity)]
 pub fn batch_table_corners_3d_rs(
@@ -393,7 +380,7 @@ pub fn batch_table_corners_3d_rs(
     tables: Vec<TableCornerSpec>,
 ) -> PyResult<Vec<[(f64, f64, f64); 4]>> {
     for (i, &(kind, ox, oy, oz, long_s, larg_s, tilt, az, slope, _torig, top_sp, _back)) in tables.iter().enumerate() {
-        if kind > 3
+        if !matches!(kind, 0 | 2 | 3)
             || !(ox.is_finite() && oy.is_finite() && oz.is_finite()
                 && long_s.is_finite() && long_s > 0.0
                 && larg_s.is_finite() && larg_s > 0.0
@@ -409,18 +396,6 @@ pub fn batch_table_corners_3d_rs(
             .par_iter()
             .map(|&(kind, ox, oy, oz, long_s, larg_s, tilt, az, slope, type_orig, top_sp, is_back)| {
                 match kind {
-                    1 => {
-                        // Single-axis tracker (report_layout._table_corners_3d)
-                        let (sa, ca) = (tilt * DEG2RAD).sin_cos();
-                        let (v0, v1) = if type_orig == 7 { (-0.5 * larg_s, 0.5 * larg_s) } else { (0.0, larg_s) };
-                        let local = [(-0.5 * long_s, v0), (0.5 * long_s, v0), (0.5 * long_s, v1), (-0.5 * long_s, v1)];
-                        let mut out = [(0.0, 0.0, 0.0); 4];
-                        for (k, &(du, dv)) in local.iter().enumerate() {
-                            let (wx, wy) = rotate_local_to_world(ox, oy, du, dv * ca, az);
-                            out[k] = (wx, wy, oz + dv * sa);
-                        }
-                        out
-                    }
                     2 => {
                         // East-West Dome (report_layout._table_corners_3d)
                         let (ss, cs) = (slope * DEG2RAD).sin_cos();

@@ -45,7 +45,7 @@ fn validate_rp_exp(v: f64) -> PyResult<()> {
 /// Solve implicit single-diode equation I = Iph - I0*(exp((V+I*Rs)/a) - 1) - (V+I*Rs)/Rsh
 /// via damped Newton-Raphson (matches `_physics_calib.py:_eval_iv_current` to < 1e-11 A).
 #[inline]
-pub(crate) fn eval_iv_current_inner(v: f64, i_ph: f64, i_0: f64, a_mod: f64, rs: f64, r_sh: f64) -> f64 {
+fn eval_iv_current_inner(v: f64, i_ph: f64, i_0: f64, a_mod: f64, rs: f64, r_sh: f64) -> f64 {
     if !i_ph.is_finite() {
         return 0.0;
     }
@@ -83,7 +83,7 @@ pub(crate) fn eval_iv_current_inner(v: f64, i_ph: f64, i_0: f64, a_mod: f64, rs:
 /// Exact PVsyst 8.1.7 single-diode MPP evaluator at `(g_wm2, temp_c)`.
 /// Matches `_physics_calib.py:simulate_single_diode_pmp` to < 1e-9.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn simulate_single_diode_pmp_inner(
+fn simulate_single_diode_pmp_inner(
     g_wm2: f64,
     temp_c: f64,
     voc_stc: f64,

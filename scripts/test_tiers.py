@@ -1,174 +1,135 @@
-"""Offline suite membership and change-impact selection for run_tests.py."""
+"""Inventory test modules without importing them, including the licensed tier.
+
+Each tests/<tier>/.../test_*.py belongs to exactly one tier. Use __init__.py
+at every package level so stdlib discovery and the inventory agree. Put
+reusable Python helpers in tests/support, not alongside test modules.
+"""
+
 from __future__ import annotations
 
-from collections import deque
-from collections.abc import Callable
+from collections.abc import Iterator
+from dataclasses import dataclass
+from fnmatch import fnmatchcase
+import os
 from pathlib import Path
+import stat
+import sys
 
 
-ACCEPTANCE = "tests/unit/acceptance"
-REQUIRED_ACCEPTANCE = frozenset({"test_physics.py", "test_sources.py", "test_delivery.py"})
-SUITES: dict[str, list[str]] = {
-    "core": ["tests/unit/core"],
-    "energy": ["tests/unit/energy"],
-    "weather": ["tests/unit/weather"],
-    "workflows": ["tests/unit/workflows"],
-    "unit": ["tests/unit"],
-    "numeric": [
-        "tests/unit/core/test_v080_roof_gable_geom.py",
-        "tests/unit/workflows/test_v087_calendar_economics_guards.py",
-    ],
-    "platform": [
-        "tests/unit/core/test_native_profile.py",
-        "tests/unit/core/test_rust_parity.py",
-        "tests/unit/core/test_windows_shortpath.py",
-        "tests/unit/workflows/test_v096_source_paths.py",
-    ],
-    "acceptance": [ACCEPTANCE],
-    "fast": [
-        ACCEPTANCE,
-        "tests/unit/core/test_native_profile.py",
-        "tests/unit/core/test_v077_voltage_catalog.py",
-        "tests/unit/core/test_v0862_project_validation_guards.py",
-    ],
-    "related": [
-        "tests/unit/energy/test_v096_meter_coverage.py",
-        "tests/unit/workflows/test_v096_decision_consistency.py",
-        "tests/unit/workflows/test_v096_grid_export.py",
-        "tests/unit/workflows/test_v097_geometry_area.py",
-        "tests/unit/workflows/test_v098_scope.py",
-        "tests/unit/workflows/test_v098_handover.py",
-        "tests/unit/workflows/test_v098_revision.py",
-        "tests/unit/workflows/test_v098_tables.py",
-    ],
-    "mcp": [
-        "tests/integration/test_mcp_tools.py",
-        "tests/integration/test_meter_comparison.py",
-        "tests/integration/test_native_outputs.py",
-        "tests/integration/test_source_design.py",
-    ],
-    "integration": ["tests/integration"],
-    "e2e": ["tests/e2e"],
-    "all": ["tests/unit", "tests/integration"],
-}
-
-TIERS = {
-    "small": ("fast",),
-    "medium": ("fast", "related"),
-    "offline": ("all",),
-}
-
-ALWAYS_GUARD_MODULES = (
-    "tests.unit.core.test_architecture_guards",
-    "tests.unit.core.test_mcp_schema_budget",
-)
-LIVE_MODULE = "tests.integration.test_live_btr_and_pan_cli"
-DEPENDENCY_HUB_MODULES = frozenset({
-    "pvsyst_auto",
-    "pvsyst_auto.api",
-    "pvsyst_auto.api.context",
-    "pvsyst_auto.project.variants",
-})
-
-DependencyIndex = tuple[dict[str, set[str]], dict[str, set[str]]]
+TIERS = ("unit", "integration", "live")
+SUITES = {tier: (tier,) for tier in TIERS}
+SUITES["all"] = ("unit", "integration")
 
 
-def suite_targets(suite: str, tier: str | None) -> list[str]:
-    names = TIERS[tier] if tier else (suite,)
-    return list(dict.fromkeys(target for name in names for target in SUITES[name]))
+@dataclass(frozen=True, slots=True)
+class TestModule:
+    tier: str
+    name: str
+    path: Path
 
 
-def discover_test_modules(repo: Path, targets: list[str]) -> list[str]:
-    modules: dict[str, None] = {}
-    for target in targets:
-        path = repo / target
-        if path.suffix == ".py":
-            if not path.is_file():
-                raise SystemExit(f"Missing test target: {target}")
-            files = [path]
-        else:
-            files = sorted(path.rglob("test_*.py"))
-            if target == ACCEPTANCE:
-                missing = REQUIRED_ACCEPTANCE.difference(file.name for file in files if file.parent == path)
-                if missing:
-                    raise SystemExit(f"Missing engineering checks: {', '.join(sorted(missing))}")
-        for file_path in files:
-            module = ".".join(file_path.relative_to(repo).with_suffix("").parts)
-            if module != LIVE_MODULE:
-                modules[module] = None
-    return list(modules)
-
-
-def _impacted_tests(source: str, changed: set[str], index: DependencyIndex) -> set[str]:
-    reverse_src, src_to_tests = index
-    pending = deque([source])
-    visited: set[str] = set()
-    hits: set[str] = set()
-    while pending:
-        module = pending.popleft()
-        if module in visited:
+def _python_files(directory: Path) -> Iterator[Path]:
+    with os.scandir(directory) as entries:
+        children = sorted(entries, key=lambda child: child.name)
+    for child in children:
+        if child.name == "__pycache__":
             continue
-        visited.add(module)
-        hits.update(src_to_tests.get(module, ()))
-        for dependent in reverse_src.get(module, ()):
-            hub = dependent in DEPENDENCY_HUB_MODULES or dependent.startswith("pvsyst_auto.api.")
-            if not hub or dependent in changed:
-                pending.append(dependent)
-    hits.discard(LIVE_MODULE)
-    return hits
+        if child.is_symlink():
+            raise ValueError(f"Linked path in test inventory: {child.path}")
+        if os.name == "nt" and child.stat(follow_symlinks=False).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError(f"Reparse point in test inventory: {child.path}")
+        if child.is_dir(follow_symlinks=False):
+            yield from _python_files(Path(child.path))
+        elif child.name.lower().endswith(".py") and child.name != "__init__.py":
+            yield Path(child.path)
 
 
-def select_changed_modules(
-    repo: Path, changed_paths: list[str], build_index: Callable[[], DependencyIndex],
-) -> tuple[list[str], str]:
-    mandatory = set(ALWAYS_GUARD_MODULES)
-    mandatory.update(discover_test_modules(repo, SUITES["acceptance"]))
-    selected = mandatory.copy()
-    sources: set[str] = set()
-    fallback = "no changed paths" if not changed_paths else ""
-    for relative in changed_paths:
-        path = relative.replace("\\", "/")
-        file_path = repo / path
-        if path in ("tests/_fixtures.py", "pyproject.toml"):
-            fallback = f"shared file changed ({path})"
-        elif path in ("scripts/run_tests.py", "scripts/test_tiers.py", "scripts/ci_checks.py"):
-            selected.update((
-                "tests.unit.core.test_test_runner",
-                "tests.unit.core.test_test_tiers",
-                "tests.integration.test_mcp_entrypoint",
-            ))
-        elif path.startswith("rust/pvsyst_core_rs/"):
-            selected.update(discover_test_modules(repo, SUITES["core"]))
-        elif path == "docs/tool-reference.md":
-            selected.add("tests.integration.test_mcp_entrypoint")
-        elif path.startswith("tests/evals/"):
-            selected.add("tests.unit.core.test_tool_routing_eval")
-        elif path.startswith(("tests/unit/", "tests/integration/")) and file_path.match("test_*.py"):
-            if file_path.is_file():
-                selected.update(discover_test_modules(repo, [path]))
-            else:
-                fallback = f"deleted test module ({path})"
-        elif path.startswith("src/pvsyst_auto/") and path.endswith(".py"):
-            if not file_path.is_file():
-                fallback = f"deleted source module ({path})"
+def _check_packages(root: Path, modules: list[TestModule]) -> None:
+    packages = {root, *(root / tier for tier in TIERS)}
+    if (root / "support").is_dir():
+        packages.add(root / "support")
+    for module in modules:
+        directory = module.path.parent
+        while directory not in packages:
+            packages.add(directory)
+            directory = directory.parent
+    for package in sorted(packages):
+        marker = package / "__init__.py"
+        if not marker.is_file():
+            raise ValueError(f"Missing package marker: {marker.relative_to(root.parent).as_posix()}")
+
+
+def inventory(repo: Path) -> tuple[TestModule, ...]:
+    """Fail on orphan files, invalid module names and aliases before filtering."""
+    root = repo.resolve() / "tests"
+    if root.resolve(strict=True) != root:
+        raise ValueError("Linked tests root")
+    for tier in TIERS:
+        if not (root / tier).is_dir():
+            raise ValueError(f"Missing test tier: tests/{tier}")
+
+    modules = []
+    names = set()
+    files = set()
+    for path in _python_files(root):
+        relative = path.relative_to(root)
+        tier = relative.parts[0]
+        if tier == "support" and not path.name.startswith("test"):
+            continue
+        if tier not in TIERS or not fnmatchcase(path.name, "test_?*.py"):
+            raise ValueError(f"Unclassified test file: tests/{relative.as_posix()}")
+        parts = relative.with_suffix("").parts
+        if not all(part.isidentifier() for part in parts):
+            raise ValueError(f"Invalid test module path: {relative}")
+        name = ".".join(("tests", *parts))
+        metadata = path.stat()
+        identity = (metadata.st_dev, metadata.st_ino)
+        if name.casefold() in names or identity in files:
+            raise ValueError(f"Duplicate test module: {name}")
+        names.add(name.casefold())
+        files.add(identity)
+        modules.append(TestModule(tier, name, path))
+    _check_packages(root, modules)
+    return tuple(sorted(modules, key=lambda module: (TIERS.index(module.tier), module.name)))
+
+
+def select_modules(
+    modules: tuple[TestModule, ...], suite: str, pattern: str = "test_*.py", focus: str | None = None
+) -> tuple[TestModule, ...]:
+    """Intersect filters with the suite; never import a user-supplied target."""
+    if suite not in SUITES:
+        raise ValueError(f"Unknown test suite: {suite!r}")
+    if focus is not None and not focus.strip():
+        raise ValueError("--focus must not be blank")
+    tiers = SUITES[suite]
+    selected = []
+    for module in modules:
+        if module.tier not in TIERS:
+            raise ValueError(f"Unassigned test module: {module.name}")
+        if module.tier not in tiers or not fnmatchcase(module.path.name, pattern):
+            continue
+        if focus and not (module.name + ".").startswith(focus + "."):
+            if not focus.startswith(module.name + "."):
                 continue
-            parts = Path(path).relative_to("src").with_suffix("").parts
-            module = ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
-            if parts[-1] == "__init__" or module in DEPENDENCY_HUB_MODULES:
-                fallback = f"shared source module ({path})"
-            sources.add(module)
-        else:
-            fallback = f"unmapped change ({path})"
+        selected.append(module)
+    if not selected:
+        raise ValueError(f"No test modules selected for {suite} ({pattern=}, {focus=})")
+    return tuple(selected)
 
-    if sources:
-        index = build_index()
-        for source in sorted(sources):
-            hits = _impacted_tests(source, sources, index)
-            if hits <= mandatory and not fallback:
-                fallback = f"{source} had no non-hub test edges beyond mandatory checks"
-            selected.update(hits)
 
-    if fallback:
-        selected.update(discover_test_modules(repo, SUITES["unit"]))
-        return sorted(selected), f"{fallback} -> unit suite plus impacted tests"
-    return sorted(selected), f"{len(changed_paths)} changed path(s) -> {len(selected)} impacted module(s)"
+def main() -> int:
+    try:
+        modules = inventory(Path(__file__).resolve().parents[1])
+    except (OSError, ValueError) as error:
+        print(f"Inventory error: {error}", file=sys.stderr)
+        return 2
+    for tier in TIERS:
+        names = [module.name for module in modules if module.tier == tier]
+        print(f"{tier}: {len(names)} module(s)")
+        for name in names:
+            print(f"  {name}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

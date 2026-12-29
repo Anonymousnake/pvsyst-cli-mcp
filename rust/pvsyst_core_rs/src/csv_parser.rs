@@ -1,6 +1,5 @@
 //! Byte-level zero-copy columnar parser for PVsyst SFI result CSVs.
 //!
-//! Preserves exact parity with Python's `_csv_cache._parse_text_to_columnar`:
 //! - UTF-8 BOM / UTF-8 / legacy CP1252 decoding for headers & error messages
 //! - Exact ASCII/SFI whitespace stripping (including `\x1c..\x1f` control separators)
 //! - Exact `dd/mm/yy HH:MM` (1969..2068 POSIX two-digit year pivot) civil-date validation
@@ -164,12 +163,7 @@ fn parse_sfi_float(cell: &[u8]) -> Result<f64, ()> {
     if trimmed.is_empty() {
         return Ok(f64::NAN);
     }
-    // fast_float2 handles exact IEEE-754 floats, inf/-inf/+inf/nan with full consumption.
-    // Note: fast_float2 rejects leading '+' on some forms? No, fast_float2 accepts '+' sign.
-    match fast_float2::parse::<f64, _>(trimmed) {
-        Ok(v) => Ok(v),
-        Err(_) => Err(()),
-    }
+    fast_float2::parse::<f64, _>(trimmed).map_err(|_| ())
 }
 
 /// Detect whether `line` matches `^\s*date[;,]` (case-insensitive) and return the separator byte.
@@ -349,25 +343,19 @@ pub fn parse_sfi_csv_columnar<'py>(
                     return FastOutcome::Fallback;
                 }
                 match parse_sfi_float(part) {
-                    Ok(v) => row_vals[col_idx] = v,
-                    Err(()) => {
-                        if strict_numeric {
-                            let raw_str = decode_utf8_or_cp1252(part);
-                            return FastOutcome::Error(format!(
-                                "Non-numeric value '{}' in column '{}' at timestamp {:04}-{:02}-{:02} {:02}:{:02}:00",
-                                raw_str,
-                                headers[col_idx + 1],
-                                year,
-                                month,
-                                day,
-                                hour,
-                                minute
-                            ));
-                        }
-                        row_vals[col_idx] = f64::NAN;
+                    Ok(value) if !strict_numeric || value.is_finite() => row_vals[col_idx] = value,
+                    _ if strict_numeric => {
+                        return FastOutcome::Error(format!(
+                            "Expected a finite value in column '{}' at timestamp {year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:00",
+                            headers[col_idx + 1]
+                        ));
                     }
+                    _ => row_vals[col_idx] = f64::NAN,
                 }
                 col_idx += 1;
+            }
+            if strict_numeric && col_idx < n_val_cols {
+                return FastOutcome::Error(format!("Missing value in column '{}'", headers[col_idx + 1]));
             }
             while col_idx < n_val_cols {
                 row_vals[col_idx] = f64::NAN;
@@ -443,4 +431,20 @@ pub fn parse_sfi_csv_columnar<'py>(
         if py_ts.is_none() { step_sec } else { None },
         py_ts,
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_sfi_timestamp_sec;
+
+    #[test]
+    fn timestamp_validates_leap_days_and_the_two_digit_year_boundary() {
+        let before = parse_sfi_timestamp_sec(b"28/02/00 23:45").unwrap();
+        let leap = parse_sfi_timestamp_sec(b"29/2/00 0:00").unwrap();
+        assert_eq!(leap.0 - before.0, 900);
+        assert_eq!(parse_sfi_timestamp_sec(b"31/12/68 23:59").unwrap().1, 2068);
+        assert_eq!(parse_sfi_timestamp_sec(b"01/01/69 00:00").unwrap().1, 1969);
+        assert!(parse_sfi_timestamp_sec(b"29/02/23 12:00").is_none());
+        assert!(parse_sfi_timestamp_sec(b"01/01/24 24:00").is_none());
+    }
 }

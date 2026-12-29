@@ -270,7 +270,7 @@ struct TriGeom {
 }
 
 /// Spatial-grid indexed 3D terrain mesh for O(1) barycentric elevation and normal sampling.
-#[pyclass]
+#[pyclass(module = "pvsyst_auto._core_rs")]
 pub struct TerrainGridIndex {
     tris: Vec<TriGeom>,
     grid: Vec<Vec<usize>>,
@@ -295,9 +295,6 @@ impl TerrainGridIndex {
                 let t = &self.tris[ti];
                 if x < t.min_x - 1e-6 || x > t.max_x + 1e-6 || y < t.min_y - 1e-6 || y > t.max_y + 1e-6
                 {
-                    continue;
-                }
-                if t.denom.abs() <= 1e-12 {
                     continue;
                 }
                 let w1 = ((t.vb.1 - t.vc.1) * (x - t.vc.0) + (t.vc.0 - t.vb.0) * (y - t.vc.1)) / t.denom;
@@ -326,27 +323,6 @@ impl TerrainGridIndex {
         }
         (best_z, best_normal)
     }
-
-    #[inline]
-    pub(crate) fn slope_deg_along_direction_inner(
-        &self,
-        x: f64,
-        y: f64,
-        dx: f64,
-        dy: f64,
-        span_m: f64,
-    ) -> f64 {
-        let mag = dx.hypot(dy);
-        if mag <= 1e-9 {
-            return 0.0;
-        }
-        let ux = dx / mag;
-        let uy = dy / mag;
-        let half = (0.5 * span_m).max(0.5);
-        let z0 = self.sample_inner(x - ux * half, y - uy * half).0;
-        let z1 = self.sample_inner(x + ux * half, y + uy * half).0;
-        (z1 - z0).atan2(2.0 * half).to_degrees()
-    }
 }
 
 #[pymethods]
@@ -356,6 +332,9 @@ impl TerrainGridIndex {
         vertices: Vec<(f64, f64, f64)>,
         triangles: Vec<(usize, usize, usize)>,
     ) -> PyResult<Self> {
+        if triangles.is_empty() {
+            return Err(PyValueError::new_err("Terrain requires at least one triangle"));
+        }
         let n_verts = vertices.len();
         if vertices.iter().any(|&(x, y, z)| !x.is_finite() || !y.is_finite() || !z.is_finite()) {
             return Err(PyValueError::new_err("Terrain vertices must have finite coordinates"));
@@ -406,24 +385,19 @@ impl TerrainGridIndex {
             let vx = vc.0 - va.0;
             let vy = vc.1 - va.1;
             let vz = vc.2 - va.2;
-            let mut nx = uy * vz - uz * vy;
-            let mut ny = uz * vx - ux * vz;
-            let mut nz = ux * vy - uy * vx;
-            let norm = (nx * nx + ny * ny + nz * nz).sqrt();
-            let inv_n = if norm > 0.0 { 1.0 / norm } else { 1.0 };
-            nx *= inv_n;
-            ny *= inv_n;
-            nz *= inv_n;
-            if nz < 0.0 {
-                nx = -nx;
-                ny = -ny;
-                nz = -nz;
+            let nx = uy * vz - uz * vy;
+            let ny = uz * vx - ux * vz;
+            let nz = ux * vy - uy * vx;
+            let norm = nx.hypot(ny).hypot(nz);
+            let denom = (vb.1 - vc.1) * (va.0 - vc.0) + (vc.0 - vb.0) * (va.1 - vc.1);
+            if !norm.is_finite() || nz == 0.0 || !denom.is_finite() || denom.abs() <= 1e-12 {
+                return Err(PyValueError::new_err(format!("Invalid terrain triangle at index {ti}")));
             }
+            let scale = nz.signum() / norm;
             let tmin_x = va.0.min(vb.0).min(vc.0);
             let tmax_x = va.0.max(vb.0).max(vc.0);
             let tmin_y = va.1.min(vb.1).min(vc.1);
             let tmax_y = va.1.max(vb.1).max(vc.1);
-            let denom = (vb.1 - vc.1) * (va.0 - vc.0) + (vc.0 - vb.0) * (va.1 - vc.1);
             tris.push(TriGeom {
                 va,
                 vb,
@@ -433,7 +407,7 @@ impl TerrainGridIndex {
                 min_y: tmin_y,
                 max_y: tmax_y,
                 denom,
-                normal: (nx, ny, nz),
+                normal: (nx * scale, ny * scale, nz * scale),
                 cent_x: (va.0 + vb.0 + vc.0) / 3.0,
                 cent_y: (va.1 + vb.1 + vc.1) / 3.0,
                 cent_z: (va.2 + vb.2 + vc.2) / 3.0,

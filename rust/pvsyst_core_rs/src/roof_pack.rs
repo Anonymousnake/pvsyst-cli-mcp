@@ -1,35 +1,14 @@
-//! High-throughput Rust (`rayon`) complex roof/dome/ground packing, multi-azimuth + grid-offset
-//! optimizer, exclusion-aware usable-rectangle solver, and zero-copy streaming ASCII DXF & PVsyst
-//! `.SHD` serializers (v0.27.0).
-//!
-//! Designed for exact 1:1 parity with `scene/roof_layout.py`, `scene/exclusions.py`,
-//! `scene/dxf_export.py`, and `scene/reader.py`, with zero new crate dependencies.
-
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fmt::Write as FmtWrite;
 
 const EPS: f64 = 1e-9;
 const PACK_EPS: f64 = 1e-6;
 const MAX_GRID_CELLS: usize = 250_000;
-const MAX_TOTAL_OPT_CELLS: usize = 4_000_000;
-const MODEL_SPACE_OWNER: &str = "1F";
 
 type Pt2 = (f64, f64);
-type Pt3 = (f64, f64, f64);
 type Block5 = (f64, f64, usize, usize, usize);
-type DxfEntityTuple = (u8, String, Vec<Pt3>, f64, i32, String);
-type ShdTableTuple = (
-    String,
-    Pt3,
-    Pt3,
-    (usize, usize, usize),
-    String,
-    Pt2,
-    Option<Pt2>,
-);
 
 #[inline]
 fn polygon_area(pts: &[Pt2]) -> f64 {
@@ -43,44 +22,6 @@ fn polygon_area(pts: &[Pt2]) -> f64 {
         sum += pts[i].0 * pts[j].1 - pts[j].0 * pts[i].1;
     }
     0.5 * sum.abs()
-}
-
-#[inline]
-fn signed_area(pts: &[Pt2]) -> f64 {
-    let n = pts.len();
-    if n < 3 {
-        return 0.0;
-    }
-    let mut sum = 0.0;
-    for i in 0..n {
-        let j = (i + 1) % n;
-        sum += pts[i].0 * pts[j].1 - pts[j].0 * pts[i].1;
-    }
-    0.5 * sum
-}
-
-#[inline]
-fn ensure_ccw(pts: &[Pt2]) -> Vec<Pt2> {
-    let mut clean: Vec<Pt2> = Vec::with_capacity(pts.len());
-    for &(x, y) in pts {
-        if let Some(&(lx, ly)) = clean.last() {
-            if (x - lx).hypot(y - ly) <= 1e-7 {
-                continue;
-            }
-        }
-        clean.push((x, y));
-    }
-    if clean.len() > 1 {
-        let (x0, y0) = clean[0];
-        let (xl, yl) = *clean.last().unwrap();
-        if (x0 - xl).hypot(y0 - yl) <= 1e-7 {
-            clean.pop();
-        }
-    }
-    if signed_area(&clean) < 0.0 {
-        clean.reverse();
-    }
-    clean
 }
 
 #[inline]
@@ -364,20 +305,16 @@ fn pack_roof_grid_inner(
     max_tables: usize,
     u_offset: f64,
     v_offset: f64,
-    use_parallel: bool,
 ) -> Result<Vec<Block5>, String> {
-    if poly_2d.len() < 3 {
-        return Ok(Vec::new());
-    }
-    if ![setback_m, cell_w, cell_along, column_spacing_m, row_pitch_m, u_offset, v_offset]
+    validate_parcel(poly_2d, setback_m, cutouts)?;
+    if ![cell_w, cell_along, column_spacing_m, row_pitch_m, u_offset, v_offset]
         .iter()
         .all(|v| v.is_finite())
-        || poly_2d.iter().any(|&(x, y)| !x.is_finite() || !y.is_finite())
-        || cutouts
-            .iter()
-            .any(|c| c.iter().any(|&(x, y)| !x.is_finite() || !y.is_finite()))
     {
-        return Err("Roof packing parameters and polygon coordinates must be finite".to_string());
+        return Err("Roof packing parameters must be finite".to_string());
+    }
+    if poly_2d.len() < 3 {
+        return Ok(Vec::new());
     }
     let (min_u, max_u, min_v, max_v) = poly_bbox(poly_2d);
     let u_min = min_u + setback_m + u_offset;
@@ -433,7 +370,7 @@ fn pack_roof_grid_inner(
         row_ok
     };
 
-    let grid: Vec<Vec<bool>> = if use_parallel && n_rows >= 8 && n_rows * n_cols >= 256 {
+    let grid: Vec<Vec<bool>> = if n_rows >= 8 && n_rows * n_cols >= 256 {
         (0..n_rows).into_par_iter().map(eval_row).collect()
     } else {
         (0..n_rows).map(eval_row).collect()
@@ -537,41 +474,6 @@ fn pack_roof_grid_inner(
     Ok(out)
 }
 
-#[inline]
-fn wrap_180(mut deg: f64) -> f64 {
-    deg = (deg + 180.0).rem_euclid(360.0) - 180.0;
-    if (deg + 180.0).abs() < 1e-9 {
-        180.0
-    } else if deg.abs() < 1e-9 {
-        0.0
-    } else {
-        deg
-    }
-}
-
-#[inline]
-fn fold_dome_anchor(deg: f64) -> f64 {
-    let mut d = wrap_180(deg);
-    if d > 90.0 {
-        d -= 180.0;
-    } else if d <= -90.0 {
-        d += 180.0;
-    }
-    if d.abs() < 1e-9 {
-        0.0
-    } else {
-        d
-    }
-}
-
-#[inline]
-fn rotate_xy_deg(x: f64, y: f64, deg: f64) -> Pt2 {
-    let rad = deg.to_radians();
-    let (s, c) = rad.sin_cos();
-    (x * c - y * s, x * s + y * c)
-}
-
-/// Rust-accelerated complex rooftop grid packing with exact 1:1 parity with `roof_layout._pack_roof_grid`.
 #[pyfunction]
 #[pyo3(signature = (poly_2d, cutouts, setback_m, cell_w, cell_along, column_spacing_m, row_pitch_m, merge_rows, max_table_columns, max_tables, u_offset=0.0, v_offset=0.0))]
 pub fn pack_roof_grid_rs(
@@ -603,193 +505,9 @@ pub fn pack_roof_grid_rs(
             max_tables,
             u_offset,
             v_offset,
-            true,
         )
     })
     .map_err(PyValueError::new_err)
-}
-
-/// Rayon-parallel multi-azimuth & (u, v) grid-offset roof packing optimizer.
-///
-/// Returns `(best_azimuth_deg, best_u_offset_m, best_v_offset_m, best_total_modules, blocks, evaluated_candidates)`.
-#[pyfunction]
-#[pyo3(signature = (poly_world, cutouts_world, roof_azim, setback_m, cell_w, cell_along, column_spacing_m, row_pitch_m, merge_rows, max_table_columns, max_tables, candidate_azimuths=None, azimuth_offset_deg=0.0, offset_steps=3, symmetric_180=false))]
-pub fn optimize_roof_packing_rs(
-    py: Python<'_>,
-    poly_world: Vec<Pt2>,
-    cutouts_world: Vec<Vec<Pt2>>,
-    roof_azim: f64,
-    setback_m: f64,
-    cell_w: f64,
-    cell_along: f64,
-    column_spacing_m: f64,
-    row_pitch_m: f64,
-    merge_rows: bool,
-    max_table_columns: Option<usize>,
-    max_tables: usize,
-    candidate_azimuths: Option<Vec<f64>>,
-    azimuth_offset_deg: f64,
-    offset_steps: usize,
-    symmetric_180: bool,
-) -> PyResult<(f64, f64, f64, usize, Vec<Block5>, usize)> {
-    if poly_world.len() < 3 {
-        return Ok((roof_azim, 0.0, 0.0, 0, Vec::new(), 0));
-    }
-    if ![roof_azim, setback_m, cell_w, cell_along, column_spacing_m, row_pitch_m, azimuth_offset_deg]
-        .iter()
-        .all(|v| v.is_finite())
-        || poly_world.iter().any(|&(x, y)| !x.is_finite() || !y.is_finite())
-        || cutouts_world
-            .iter()
-            .any(|c| c.iter().any(|&(x, y)| !x.is_finite() || !y.is_finite()))
-    {
-        return Err(PyValueError::new_err(
-            "Roof optimization parameters and polygon coordinates must be finite",
-        ));
-    }
-    let norm_az = |a: f64| -> f64 {
-        let base = if symmetric_180 {
-            fold_dome_anchor(a)
-        } else {
-            wrap_180(a)
-        };
-        let r = (base * 1e4).round() / 1e4;
-        if r.abs() < 1e-9 { 0.0 } else { r }
-    };
-    let mut az_list: Vec<f64> = Vec::new();
-    let push_unique = |list: &mut Vec<f64>, val: f64| {
-        let v = norm_az(val);
-        if !v.is_finite() {
-            return;
-        }
-        if !list.iter().any(|&ex| (ex - v).abs() < 0.25) {
-            list.push(v);
-        }
-    };
-
-    if let Some(cands) = candidate_azimuths {
-        for a in cands.into_iter().take(72) {
-            push_unique(&mut az_list, a);
-        }
-    }
-    if az_list.is_empty() {
-        let base_az = if symmetric_180 { 0.0 } else { roof_azim };
-        push_unique(&mut az_list, base_az);
-        let n = poly_world.len();
-        for i in 0..n {
-            let (x0, y0) = poly_world[i];
-            let (x1, y1) = poly_world[(i + 1) % n];
-            let len = (x1 - x0).hypot(y1 - y0);
-            if len >= cell_w {
-                let edge_deg = (y1 - y0).atan2(x1 - x0).to_degrees();
-                for rot_need in [-edge_deg, -edge_deg + 90.0, -edge_deg - 90.0, -edge_deg + 180.0] {
-                    let eff_az = roof_azim + rot_need;
-                    let az_cand = eff_az - azimuth_offset_deg;
-                    push_unique(&mut az_list, az_cand);
-                }
-            }
-        }
-        for delta in [-15.0, -10.0, -5.0, 5.0, 10.0, 15.0] {
-            push_unique(&mut az_list, base_az + delta);
-        }
-        if az_list.len() > 36 {
-            az_list.truncate(36);
-        }
-    }
-
-    let steps = offset_steps.clamp(1, 6);
-    let col_step = cell_w + column_spacing_m;
-    if col_step <= EPS || row_pitch_m <= EPS {
-        return Err(PyValueError::new_err("cell_w + column_spacing_m and row_pitch_m must be positive"));
-    }
-    // Enforce request-wide total grid-cell budget across all (azimuth x u_off x v_off) candidates
-    let (bx0, bx1, by0, by1) = poly_bbox(&poly_world);
-    let diag = (bx1 - bx0).hypot(by1 - by0).max(0.0);
-    let est_cols = ((diag / col_step).ceil() as usize).max(1);
-    let est_rows = ((diag / row_pitch_m).ceil() as usize).max(1);
-    let est_per_cand = est_cols.saturating_mul(est_rows);
-    let evaluated_total = az_list.len().saturating_mul(steps).saturating_mul(steps);
-    if est_per_cand > MAX_GRID_CELLS || est_per_cand.saturating_mul(evaluated_total) > MAX_TOTAL_OPT_CELLS {
-        return Err(PyValueError::new_err(format!(
-            "Roof auto_optimize_azimuth total cell budget exceeded (~{} cells across {} candidates > {}); reduce offset_search_steps or roof span",
-            est_per_cand.saturating_mul(evaluated_total),
-            evaluated_total,
-            MAX_TOTAL_OPT_CELLS
-        )));
-    }
-
-    let cx = poly_world.iter().map(|p| p.0).sum::<f64>() / (poly_world.len() as f64);
-    let cy = poly_world.iter().map(|p| p.1).sum::<f64>() / (poly_world.len() as f64);
-    let base_ref = if symmetric_180 { 0.0 } else { roof_azim };
-
-    let mut tasks: Vec<(f64, usize, usize)> = Vec::with_capacity(evaluated_total);
-    for &az in &az_list {
-        for iu in 0..steps {
-            for iv in 0..steps {
-                tasks.push((az, iu, iv));
-            }
-        }
-    }
-    let evaluated = tasks.len();
-
-    let results: Result<Vec<_>, String> = py.allow_threads(|| {
-        tasks
-            .par_iter()
-            .enumerate()
-            .map(|(t_idx, &(az, iu, iv))| {
-                let eff_az = wrap_180(az + azimuth_offset_deg);
-                let rot_delta = eff_az - roof_azim;
-                let rot_pt = |pt: Pt2| -> Pt2 {
-                    if rot_delta.abs() <= 1e-6 {
-                        pt
-                    } else {
-                        let (rx, ry) = rotate_xy_deg(pt.0 - cx, pt.1 - cy, rot_delta);
-                        (cx + rx, cy + ry)
-                    }
-                };
-                let poly_rot = ensure_ccw(&poly_world.iter().map(|&p| rot_pt(p)).collect::<Vec<_>>());
-                let cuts_rot: Vec<Vec<Pt2>> = cutouts_world
-                    .iter()
-                    .map(|c| c.iter().map(|&p| rot_pt(p)).collect())
-                    .collect();
-                let du = (iu as f64 / steps as f64) * col_step;
-                let dv = (iv as f64 / steps as f64) * row_pitch_m;
-                let blocks = pack_roof_grid_inner(
-                    &poly_rot,
-                    &cuts_rot,
-                    setback_m,
-                    cell_w,
-                    cell_along,
-                    column_spacing_m,
-                    row_pitch_m,
-                    merge_rows,
-                    max_table_columns,
-                    max_tables,
-                    du,
-                    dv,
-                    false,
-                )?;
-                let total_mods: usize = blocks.iter().map(|b| b.4).sum();
-                Ok((az, du, dv, total_mods, blocks, iu, iv, t_idx))
-            })
-            .collect()
-    });
-    let results = results.map_err(PyValueError::new_err)?;
-    let best = results.into_iter().max_by(|a, b| {
-        a.3.cmp(&b.3)
-            .then_with(|| b.4.len().cmp(&a.4.len()))
-            .then_with(|| (b.0 - base_ref).abs().total_cmp(&(a.0 - base_ref).abs()))
-            .then_with(|| b.0.total_cmp(&a.0))
-            .then_with(|| b.5.cmp(&a.5))
-            .then_with(|| b.6.cmp(&a.6))
-            .then_with(|| b.7.cmp(&a.7))
-    });
-
-    if let Some((az, du, dv, mods, blocks, _, _, _)) = best {
-        Ok((az, du, dv, mods, blocks, evaluated))
-    } else {
-        Ok((base_ref, 0.0, 0.0, 0, Vec::new(), evaluated))
-    }
 }
 
 fn rect_clear_parcel(
@@ -880,7 +598,17 @@ fn is_axis_aligned_rect(poly: &[Pt2]) -> bool {
     xs.len() == 2 && ys.len() == 2
 }
 
-/// Rust-accelerated exclusion-free buildable rectangle extraction matching `exclusions.usable_rects_for_parcel`.
+fn validate_parcel(poly: &[Pt2], setback: f64, exclusions: &[Vec<Pt2>]) -> Result<(), String> {
+    if !setback.is_finite() || setback < 0.0 {
+        return Err("Parcel setback must be finite and non-negative".to_string());
+    }
+    let mut vertices = poly.iter().chain(exclusions.iter().flatten());
+    if vertices.any(|point| !point.0.is_finite() || !point.1.is_finite()) {
+        return Err("Parcel and exclusion coordinates must be finite".to_string());
+    }
+    Ok(())
+}
+
 #[pyfunction]
 pub fn usable_rects_for_parcel_rs(
     poly: Vec<Pt2>,
@@ -888,6 +616,7 @@ pub fn usable_rects_for_parcel_rs(
     exclusions: Vec<Vec<Pt2>>,
     is_rect: bool,
 ) -> PyResult<Vec<(f64, f64, f64, f64)>> {
+    validate_parcel(&poly, setback_m, &exclusions).map_err(PyValueError::new_err)?;
     if poly.len() < 3 {
         return Ok(Vec::new());
     }
@@ -1118,233 +847,4 @@ pub fn usable_rects_for_parcel_rs(
         }
     }
     Ok(verified)
-}
-
-#[inline]
-fn fmt_dxf_float(buf: &mut String, code: i32, val: f64) {
-    let v = if val.abs() < 5e-7 { 0.0 } else { val };
-    let s = format!("{v:.6}");
-    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-    let out = if trimmed.is_empty() || trimmed == "-0" {
-        "0"
-    } else {
-        trimmed
-    };
-    let _ = writeln!(buf, "{code}\n{out}");
-}
-
-#[inline]
-fn track_bounds(
-    x: f64,
-    y: f64,
-    z: f64,
-    min_x: &mut f64,
-    min_y: &mut f64,
-    min_z: &mut f64,
-    max_x: &mut f64,
-    max_y: &mut f64,
-    max_z: &mut f64,
-) {
-    if x.is_finite() && y.is_finite() && z.is_finite() {
-        if x < *min_x {
-            *min_x = x;
-        }
-        if y < *min_y {
-            *min_y = y;
-        }
-        if z < *min_z {
-            *min_z = z;
-        }
-        if x > *max_x {
-            *max_x = x;
-        }
-        if y > *max_y {
-            *max_y = y;
-        }
-        if z > *max_z {
-            *max_z = z;
-        }
-    }
-}
-
-/// Zero-copy streaming AC1015 ASCII DXF entity formatter in Rust.
-///
-/// Entity `kind`: 0=LWPOLYLINE, 1=LINE, 2=POINT, 3=CIRCLE, 4=3DFACE, 5=TEXT.
-/// Returns `(entities_text, next_handle, min_x, min_y, min_z, max_x, max_y, max_z)`.
-#[pyfunction]
-pub fn serialize_dxf_entities_rs(
-    entities: Vec<DxfEntityTuple>,
-    start_handle: usize,
-) -> PyResult<(String, usize, f64, f64, f64, f64, f64, f64)> {
-    let mut buf = String::with_capacity(entities.len().saturating_mul(220));
-    let mut handle = start_handle;
-    let (mut min_x, mut min_y, mut min_z) = (f64::INFINITY, f64::INFINITY, f64::INFINITY);
-    let (mut max_x, mut max_y, mut max_z) = (f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-
-    for (kind, layer, pts, scalar, flag, text) in entities {
-        match kind {
-            0 => {
-                // LWPOLYLINE (caller already trimmed closing duplicate before bounds tracking)
-                let end = pts.len();
-                if end < 2 {
-                    continue;
-                }
-                let closed = flag != 0;
-                handle += 1;
-                let _ = write!(
-                    buf,
-                    "0\nLWPOLYLINE\n5\n{handle:X}\n330\n{MODEL_SPACE_OWNER}\n100\nAcDbEntity\n8\n{layer}\n100\nAcDbPolyline\n90\n{end}\n70\n{}\n",
-                    if closed { 1 } else { 0 }
-                );
-                if scalar.abs() > 1e-9 {
-                    fmt_dxf_float(&mut buf, 38, scalar);
-                }
-                for &(x, y, _) in &pts[..end] {
-                    track_bounds(x, y, scalar, &mut min_x, &mut min_y, &mut min_z, &mut max_x, &mut max_y, &mut max_z);
-                    fmt_dxf_float(&mut buf, 10, x);
-                    fmt_dxf_float(&mut buf, 20, y);
-                }
-            }
-            1 => {
-                // LINE
-                if pts.len() < 2 {
-                    continue;
-                }
-                let (x0, y0, z0) = pts[0];
-                let (x1, y1, z1) = pts[1];
-                track_bounds(x0, y0, z0, &mut min_x, &mut min_y, &mut min_z, &mut max_x, &mut max_y, &mut max_z);
-                track_bounds(x1, y1, z1, &mut min_x, &mut min_y, &mut min_z, &mut max_x, &mut max_y, &mut max_z);
-                handle += 1;
-                let _ = write!(
-                    buf,
-                    "0\nLINE\n5\n{handle:X}\n330\n{MODEL_SPACE_OWNER}\n100\nAcDbEntity\n8\n{layer}\n100\nAcDbLine\n"
-                );
-                fmt_dxf_float(&mut buf, 10, x0);
-                fmt_dxf_float(&mut buf, 20, y0);
-                fmt_dxf_float(&mut buf, 30, z0);
-                fmt_dxf_float(&mut buf, 11, x1);
-                fmt_dxf_float(&mut buf, 21, y1);
-                fmt_dxf_float(&mut buf, 31, z1);
-            }
-            2 => {
-                // POINT
-                if pts.is_empty() {
-                    continue;
-                }
-                let (x, y, z) = pts[0];
-                track_bounds(x, y, z, &mut min_x, &mut min_y, &mut min_z, &mut max_x, &mut max_y, &mut max_z);
-                handle += 1;
-                let _ = write!(
-                    buf,
-                    "0\nPOINT\n5\n{handle:X}\n330\n{MODEL_SPACE_OWNER}\n100\nAcDbEntity\n8\n{layer}\n100\nAcDbPoint\n"
-                );
-                fmt_dxf_float(&mut buf, 10, x);
-                fmt_dxf_float(&mut buf, 20, y);
-                fmt_dxf_float(&mut buf, 30, z);
-            }
-            3 => {
-                // CIRCLE
-                if pts.is_empty() {
-                    continue;
-                }
-                let (cx, cy, cz) = pts[0];
-                track_bounds(cx - scalar, cy - scalar, cz, &mut min_x, &mut min_y, &mut min_z, &mut max_x, &mut max_y, &mut max_z);
-                track_bounds(cx + scalar, cy + scalar, cz, &mut min_x, &mut min_y, &mut min_z, &mut max_x, &mut max_y, &mut max_z);
-                handle += 1;
-                let _ = write!(
-                    buf,
-                    "0\nCIRCLE\n5\n{handle:X}\n330\n{MODEL_SPACE_OWNER}\n100\nAcDbEntity\n8\n{layer}\n100\nAcDbCircle\n"
-                );
-                fmt_dxf_float(&mut buf, 10, cx);
-                fmt_dxf_float(&mut buf, 20, cy);
-                fmt_dxf_float(&mut buf, 30, cz);
-                fmt_dxf_float(&mut buf, 40, scalar);
-            }
-            4 => {
-                // 3DFACE
-                if pts.len() < 3 {
-                    continue;
-                }
-                let c4 = [
-                    pts[0],
-                    pts[1],
-                    pts[2],
-                    if pts.len() >= 4 { pts[3] } else { pts[2] },
-                ];
-                for &(x, y, z) in &c4 {
-                    track_bounds(x, y, z, &mut min_x, &mut min_y, &mut min_z, &mut max_x, &mut max_y, &mut max_z);
-                }
-                handle += 1;
-                let _ = write!(
-                    buf,
-                    "0\n3DFACE\n5\n{handle:X}\n330\n{MODEL_SPACE_OWNER}\n100\nAcDbEntity\n8\n{layer}\n100\nAcDbFace\n"
-                );
-                for (idx, &(x, y, z)) in c4.iter().enumerate() {
-                    let i = idx as i32;
-                    fmt_dxf_float(&mut buf, 10 + i, x);
-                    fmt_dxf_float(&mut buf, 20 + i, y);
-                    fmt_dxf_float(&mut buf, 30 + i, z);
-                }
-            }
-            5 => {
-                // TEXT
-                if pts.is_empty() || text.is_empty() {
-                    continue;
-                }
-                let (x, y, z) = pts[0];
-                track_bounds(x, y, z, &mut min_x, &mut min_y, &mut min_z, &mut max_x, &mut max_y, &mut max_z);
-                handle += 1;
-                let _ = write!(
-                    buf,
-                    "0\nTEXT\n5\n{handle:X}\n330\n{MODEL_SPACE_OWNER}\n100\nAcDbEntity\n8\n{layer}\n100\nAcDbText\n"
-                );
-                fmt_dxf_float(&mut buf, 10, x);
-                fmt_dxf_float(&mut buf, 20, y);
-                fmt_dxf_float(&mut buf, 30, z);
-                fmt_dxf_float(&mut buf, 40, scalar.max(0.1));
-                let _ = write!(buf, "1\n{text}\n7\nSTANDARD\n");
-            }
-            _ => {}
-        }
-    }
-    Ok((buf, handle, min_x, min_y, min_z, max_x, max_y, max_z))
-}
-
-/// Zero-copy streaming PVsyst `pvShdArrayTable` block serializer for large multi-thousand-table scenes.
-#[pyfunction]
-pub fn serialize_shd_tables_rs(
-    tables: Vec<ShdTableTuple>,
-    module_name: &str,
-    module_width_m: f64,
-    module_length_m: f64,
-    spacing_x_m: f64,
-    spacing_y_m: f64,
-    start_obj_idx: usize,
-    version: &str,
-) -> PyResult<String> {
-    let mut out = String::with_capacity(tables.len().saturating_mul(640));
-    for (offset, tbl) in tables.into_iter().enumerate() {
-        let obj_idx = start_obj_idx + offset;
-        let (
-            name,
-            (ox, oy, oz),
-            (tilt, base_slope, azim),
-            (orient_id, n_rows, n_cols),
-            mod_orient,
-            (long_shed, larg_shed),
-            part_dims,
-        ) = tbl;
-        let _ = write!(
-            out,
-            "      PVObject_{obj_idx}=pvShdArrayTable\n        Comment={name}\n        Version={version}\n        Flags=$02200074\n        NoObjCreated={obj_idx}\n        NPElemRes=1\n        ColorTechn=$00FF0000\n        ColorSurf=$00FF9999\n        ColorBord=$00505050\n        DOrigine={ox:.6},{oy:.6},{oz:.6}\n        DInclin={tilt:.6}\n        BaseSlope={base_slope:.6}\n        DAzimut={azim:.6}\n        Source=osPVCollada\n      NElemChamps=1\n      NoOrient={orient_id}\n      PanneauPVName={module_name};{module_width_m:.3};{module_length_m:.3}\n      ModSpacingX={spacing_x_m:.3}\n      ModSpacingY={spacing_y_m:.3}\n      NModInHeight={n_rows}\n      NModInWidth={n_cols}\n      ModuleOrient={mod_orient}\n"
-        );
-        if let Some((dx, dy)) = part_dims {
-            let _ = write!(out, "      DXModule={dx:.3}\n      DYModule={dy:.3}\n");
-        }
-        let _ = write!(
-            out,
-            "        LongShed={long_shed:.6}\n        LargShed={larg_shed:.6}\n        Cadre=0.000,0.000,0.000,0.000,\n      TypeOrigine=2\n      End of PVObject pvShdArrayTable\n"
-        );
-    }
-    Ok(out)
 }
