@@ -11,27 +11,27 @@ import re
 
 from .. import domain
 from ..domain.values import Value
-from .sheets import CAPTION, PROJECT, degrees, labels, metres, number, one, reject_unknown, unit_value, validate_scope
+from .sheets import PROJECT, degrees, labels, metres, number, one, reject_unknown, validate_scope
 from .tokens import Evidence, cited
-from .weather import WeatherLegend, extract_weather, extract_weather_legend, legend_channels
+from .weather import (OFFSETS, OPTIONAL_CHANNELS, STATION_IDS, WeatherLegend, channel_declarations, declared_channels,
+                      extract_weather, extract_weather_legend, fixed_offset)
 
 
 TITLES = {"station", "station metadata", "weather station", "station information", "site metadata", "site data",
           "weather station metadata", "weather metadata", "site and station metadata", "site and weather station"}
 SITE = {"site", "site name", "project site"}
-IDENTITY = {"station", "station id", "weather station", "weather station id", "station code", "station identifier"}
+IDENTITY = STATION_IDS
 LATITUDE = {"latitude", "lat", "site latitude", "station latitude"}
 LONGITUDE = {"longitude", "lon", "lng", "site longitude", "station longitude"}
 ALTITUDE = {"altitude", "elevation", "site elevation", "site altitude", "station elevation", "station altitude"}
-OFFSET = {"utc offset", "utc offset minutes", "timezone offset", "time zone offset", "fixed utc offset",
-          "fixed offset", "time zone", "timezone"}
+OFFSET = OFFSETS
 YEAR = {"year", "calendar year", "weather year", "observation year", "data year"}
 CADENCE = {"cadence", "interval", "interval length", "time step", "timestep", "sampling interval", "weather cadence"}
 CONVENTION = {"interval convention", "timestamp convention", "timestamps", "timestamp", "time convention"}
 LEGEND = {"channel legend", "weather channels", "weather legend"}
 WEATHER_FILE = {"weather file", "weather filename", "weather csv", "weather data file", "observations file"}
 FIELDS = (SITE | IDENTITY | OFFSET | YEAR | CADENCE | CONVENTION | LEGEND | LATITUDE | LONGITUDE | ALTITUDE |
-          WEATHER_FILE | {"country", "nation", "calendar"})
+          WEATHER_FILE | OPTIONAL_CHANNELS.keys() | {"country", "nation", "calendar", "time basis", "station zone"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,21 +44,14 @@ class Station(Value):
     offset: int
 
 
-def _offset(token):
-    match = re.fullmatch(r"(UTC\s*)?([+-]?)([0-9]{1,2})(?::([0-9]{2}))?", token.value, re.I)
-    if match:
-        domain.require(match[4] or match[1] and match[2], "missing_unit for UTC offset")
-        minutes = int(match[4] or 0)
-        domain.require(minutes < 60, "invalid UTC offset")
-        value = (-1 if match[2] == "-" else 1) * (int(match[3]) * 60 + minutes)
-    elif token.key == "utc":
-        value = 0
-    else:
-        value = number(token, {"min": "1", "mins": "1", "minute": "1", "minutes": "1", "h": "60", "hr": "60",
-                               "hour": "60", "hours": "60"})
-    domain.require(value or "-" not in token.value, "invalid UTC offset")
-    domain.require(-720 <= value <= 840 and int(value) == value, "invalid UTC offset")
-    return int(value)
+def _coordinate(token, directions):
+    match = re.fullmatch(r"(\d+(?:\.\d+)?|\.\d+)\s*(?:°|deg(?:rees?)?)?\s*([NSEW])", token.value, re.I)
+    if not match:
+        return degrees(token)
+    direction = match[2].upper()
+    domain.require(direction in directions, "invalid coordinate hemisphere")
+    value = degrees(token.part(match[1] + " deg"))
+    return -value if direction in "SW" else value
 
 
 def _cadence(token):
@@ -71,16 +64,17 @@ def _cadence(token):
 
 
 def _reading(entries, names, parse, *, required=True):
-    values = {parse(token) for name, token in entries if name in names}
+    values = set()
+    hits = [token for name, token in entries if name in names]
+    for token in hits:
+        try:
+            values.add(parse(token))
+        except ValueError as error:
+            raise ValueError(f"{error} at {token.locator}") from error
     label = sorted(names)[0]
     domain.require(not required or values, "missing " + label)
-    domain.require(len(values) <= 1, "conflicting " + label)
+    domain.require(len(values) <= 1, "conflicting " + label + " at " + ", ".join(token.locator for token in hits))
     return next(iter(values), None)
-
-
-def _fixed_offset(entries):
-    offsets = ((name, unit_value(token, "min") if name == "utc offset minutes" else token) for name, token in entries)
-    return _reading(offsets, OFFSET, _offset)
 
 
 def _file(entries):
@@ -96,23 +90,23 @@ def _file(entries):
         names.add(path.name.casefold())
         if len(path.parts) > 1:
             paths.add(path)
-    domain.require(len(names) <= 1 and len(paths) <= 1, "conflicting weather file")
+    locations = ", ".join(token.locator for name, token in entries if name in WEATHER_FILE)
+    domain.require(len(names) <= 1 and len(paths) <= 1, "conflicting weather file at " + locations)
     return next(iter(names), None)
 
 
 def metadata(book, entries):
     reject_unknown(book, entries, FIELDS, TITLES)
     site = one(entries, SITE, required=True)
-    latitude = _reading(entries, LATITUDE, degrees)
-    longitude = _reading(entries, LONGITUDE, degrees)
+    latitude = _reading(entries, LATITUDE, lambda token: _coordinate(token, "NS"))
+    longitude = _reading(entries, LONGITUDE, lambda token: _coordinate(token, "EW"))
     domain.require(abs(latitude) <= 90 and abs(longitude) <= 180, "invalid station coordinates")
     altitude = _reading(entries, ALTITUDE, metres)
     country = one(entries, {"country", "nation"}, required=True)
-    offset = _fixed_offset(entries)
+    offset = fixed_offset(entries)
     _clock(entries, None, required=False)
     _file(entries)
-    if channels := one(entries, LEGEND):
-        legend_channels(channels.value)
+    declared_channels(entries)
     for name, token in entries:
         if name in SITE | WEATHER_FILE:
             field = "site" if name in SITE else "weather_file"
@@ -139,31 +133,9 @@ def site(item, scope, *, entries=None):
 
 
 def legend(item, scope):
-    text = item.data.decode("utf-8-sig")
-    fields = []
-    mappings = []
-    declarations = []
-    for line in text.splitlines():
-        if re.match(r"\s*[^;|:=]+\s*=\s*" + CAPTION, line, re.I):
-            mappings.append(line)
-            continue
-        if re.fullmatch(r"\s*station ID\s+[\w.-]+[;, .]+UTC offset\s+[+-]?\d+ minutes\.?\s*", line, re.I):
-            declarations.append(line)
-            continue
-        if line.strip().casefold() not in {"weather legend", "channel legend", "weather instructions"}:
-            fields.append(line)
-    entries = tuple(labels("\n".join(fields)))
+    entries = tuple(labels(item.data.decode("utf-8-sig")))
     validate_scope(entries, scope)
-    if declarations:
-        domain.require(all(name in PROJECT for name, token in entries), "unknown weather legend clause")
-        domain.require(len(declarations) == len(mappings) == 1, "missing or ambiguous weather legend")
-        return extract_weather_legend(item.data)
-    domain.require(all(name in PROJECT | IDENTITY | OFFSET | LEGEND for name, token in entries),
-                   "unknown weather legend clause")
-    identity = one(entries, IDENTITY, required=True)
-    mappings.extend(token.value for name, token in entries if name in LEGEND)
-    domain.require(len(mappings) == 1, "missing or ambiguous channel legend")
-    return WeatherLegend(item.source(scope).sha256, identity.value, _fixed_offset(entries), legend_channels(mappings[0]))
+    return extract_weather_legend(item.data)
 
 
 def _calendar(entries, required):
@@ -185,10 +157,11 @@ def _clock(entries, binding, *, required=True):
     station_id = identity.value if identity else getattr(binding, "station_id", None)
     year = _calendar(entries, required)
     cadence = _reading(entries, CADENCE, _cadence, required=required)
-    convention = one(entries, CONVENTION, required=required)
-    if convention:
-        domain.require(convention.key in {"start", "interval start", "start of interval", "interval starts"},
-                       "unsupported interval convention")
+    conventions = [token for name, token in entries if name in CONVENTION]
+    domain.require(not required or conventions, "missing interval convention")
+    for convention in conventions:
+        domain.require(re.fullmatch(r"(?:the )?(?:interval starts?|start(?: of (?:the |each )?interval)?)", convention.key),
+                       "unsupported interval convention at " + convention.locator)
     return station_id, year, cadence
 
 
@@ -229,12 +202,18 @@ def observations(item, location, scope, legends, *, entries=None):
     domain.require(len(bindings) <= 1, "ambiguous weather legends")
     binding = next(iter(bindings), None)
     station_id, year, cadence = _clock(entries, binding)
-    if channels := one(entries, LEGEND):
+    if channels := declared_channels(entries):
         domain.require(not binding, "ambiguous weather legends")
-        binding = WeatherLegend(location.source(scope).sha256, station_id, station.offset, legend_channels(channels.value))
+        binding = WeatherLegend(location.source(scope).sha256, station_id, station.offset, channels)
     series = extract_weather(item.data, utc_offset_minutes=station.offset, cadence_seconds=cadence,
                              station_id=station_id, channel_legend=binding)
     _check_location(item.data, station)
+    measurements = {"wind": series.wind_m_s, "dhi": series.dhi_w_m2}
+    for role, token in channel_declarations(entries):
+        if token.key == "present":
+            domain.require(measurements[role] is not None, f"{role} declared present but missing from weather at {token.locator}")
+        else:
+            domain.require(measurements[role] is None, f"{role} observed but declared absent at {token.locator}")
     start = datetime(1970, 1, 1) + timedelta(seconds=series.timestamps_utc[0], minutes=station.offset)
     domain.require(start.year == year, "weather year differs from station metadata")
     domain.require(start == datetime(year, 1, 1) and len(series.timestamps_utc) * cadence == (365 + isleap(year)) * 86400,
