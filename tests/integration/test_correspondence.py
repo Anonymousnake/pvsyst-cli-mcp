@@ -48,7 +48,7 @@ class CorrespondenceTests(unittest.TestCase):
                     candidate_ids=packet["candidate_ids"], evidence_id=packet["evidence_id"], budget=budget)
 
     def test_two_transports_and_reopened_evidence_preserve_local_geometry_and_restrictions(self):
-        for seed, roof, delimiter in ((971, False, " | "), (537, True, " / ")):
+        for seed, roof, delimiter in ((971, False, " | "), (537, True, " / "), (18761, False, " — ")):
             with self.subTest(seed=seed):
                 scope = f"Basin-{seed}"
                 files, names, section, tilt = project_files(scope, seed=seed, roof=roof, delimiter=delimiter)

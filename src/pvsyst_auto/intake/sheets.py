@@ -44,7 +44,7 @@ CAPTION = (r"(?:(?:local |utc )?interval start|timestamp|station (?:id|identifie
 DATE_TEXT = (r"\b(?:(?:[a-z]+day|mon|tue|wed|thu|fri|sat|sun)\.?,\s+)?"
              r"(?:[a-z]{3,}\.?\s+\d{1,2}|\d{1,2}\s+[a-z]{3,}\.?)(?:,\s*|\s+)\d{4}\b")
 SEPARATORS = re.compile(r'"(?:[^"]|"")*"|\([^()]*\)|\[[^\[\]]*\]|(?P<date>' + DATE_TEXT + r')|'
-                        r'[;|\t]|,(?:\s+and\s+)?|\s+/\s+|\.(?=\s|$)|'
+                        r'[;|\t]|,(?:\s+and\s+)?|\s+[/–—]\s+|\.(?=\s|$)|'
                         r'\s+(?:and|with|at)\s+', re.I)
 LABEL = re.compile(r"([^:=;,|]+?)\s*[:=]\s*(.*)")
 DST_NAMES = {"dst", "daylight saving", "daylight savings", "daylight saving time", "daylight savings time"}
@@ -260,6 +260,9 @@ def _starts_clause(mark, fragment, following):
 def _boundary(mark, fragment, rest):
     if mark == ".":
         return not _abbreviation(fragment, rest)
+    if mark.strip() in ("–", "—"):
+        following = _label(rest)
+        return bool(_label(fragment) and following and key(following[1]) in BANNER_NAMES)
     axes = {axis.lower() for axis in AXIS.findall(fragment)}
     if len(axes) == 1 and (other := AXIS.match(rest)) and other[1].lower() not in axes:
         return False

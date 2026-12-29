@@ -27,6 +27,17 @@ class GeneralClauses(unittest.TestCase):
         self.assertEqual(book.diagnostics, [])
         return {(fact.field, fact.model_column): fact.normalized for fact in book.facts}
 
+    def test_dash_separates_labelled_banner_fields_but_not_names_or_ranges(self):
+        for dash in (" – ", " — "):
+            with self.subTest(dash=dash):
+                site = f"West{dash}Annex"
+                period = f"08:00{dash}17:00"
+                banner = dash.join((f"Project reference: {self.scope}", "Revision: L", f"Site: {site}"))
+                entries = list(labels(f"{banner}\nWindow: {period}"))
+                self.assertEqual([(name, token.value) for name, token in entries],
+                                 [("project", self.scope), ("revision", "L"), ("site", site), ("window", period)])
+                self.assertIn(f"line:1:char:{banner.index('Revision') + 1}", entries[1][1].locator)
+
     def test_multi_clause_source_positions_restrictions_and_named_candidates(self):
         parts = [("", "Owner mandate"), ("project", self.scope), ("signed by", "Morgan Ferrin"),
                  ("", "Compare options Fir-3 and Slate_6"), ("", "Retain all wiring"),
