@@ -112,6 +112,7 @@ class Settlement(Value):
     amount_minor: int
     currency: str
     settlement_version: Version = "1.0.0"
+    incremental_npv_minor: int | None = None
 
     def _check(self):
         require(len(self.currency) == 3 and self.currency.isascii() and self.currency.isalpha()
@@ -205,6 +206,10 @@ class Adjudication(Value):
         distinct((item.run_id for item in self.settlement), "settlements", required=False)
         priced = {item.run_id for item in self.settlement}
         require(priced <= {item.receipt.run_id for item in self.receipts}, "unknown settlement run")
+        if "incremental_npv" in self.required_evidence:
+            priced = {item.run_id for item in self.settlement if item.incremental_npv_minor is not None}
+        else:
+            require(all(item.incremental_npv_minor is None for item in self.settlement), "unapproved NPV")
         require(len({(item.currency, item.tariff_sha256, item.settlement_version)
                      for item in self.settlement}) <= 1, "mixed settlement terms")
         launches = []

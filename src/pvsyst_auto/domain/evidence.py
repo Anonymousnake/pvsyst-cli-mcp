@@ -56,10 +56,39 @@ class FieldSpec(Value):
             require(fact.normalized <= self.maximum, "above field maximum")
 
 
+def _study_fields():
+    project = ("project",)
+    commercial = ("commercial",)
+    declared = ("declared",)
+    approved = ("approved",)
+    return (
+        FieldSpec("candidate", "text", "id", None, None, (), project, approved, 0, "owner"),
+        FieldSpec("start_limit", "count", "count", 0, None, (), project, approved, 0, "owner"),
+        FieldSpec("objective", "text", "id", None, None, (), project, approved, 0, "owner"),
+        FieldSpec("reference_candidate", "text", "id", None, None, (), project, approved, 0, "owner"),
+        FieldSpec("absolute_tolerance", "number", "objective", 0, None, (), project, approved, 0, "owner"),
+        FieldSpec("relative_tolerance", "number", "fraction", 0, 1, (), project, approved, 0, "owner"),
+        FieldSpec("plane_origin", "text", "m", None, None, (), ("plane",),
+                  ("declared", "installed"), 0, "surveyor"),
+        FieldSpec("capital_cost", "number", "currency", 0, None, (), commercial, declared, 0, "commercial"),
+        FieldSpec("incremental_cost", "number", "currency", None, None, (), commercial, declared, 0, "commercial"),
+        FieldSpec("annual_opex", "number", "currency/year", 0, None, (), commercial, declared, 0, "commercial"),
+        FieldSpec("currency", "text", "ISO4217", None, None, (), commercial, declared, 0, "commercial"),
+        FieldSpec("offer_status", "text", "state", None, None, (), commercial, declared, 0, "commercial"),
+        FieldSpec("issue_date", "text", "date", None, None, (), commercial, declared, 0, "commercial"),
+        FieldSpec("valid_until", "text", "date", None, None, (), commercial, declared, 0, "commercial"),
+        FieldSpec("valuation_date", "text", "date", None, None, (), commercial, declared, 0, "owner"),
+        FieldSpec("discount_rate", "number", "fraction", 0, None, (), commercial, declared, 0, "owner"),
+        FieldSpec("study_years", "count", "year", 1, 100, (), commercial, declared, 0, "owner"),
+        FieldSpec("degradation", "number", "fraction", 0, 1, (), commercial, declared, 0, "commercial"),
+    )
+
+
 def _registry():
     declared = ("declared", "installed")
     project = ("project",)
     specs = (
+        *_study_fields(),
         FieldSpec("rated_power", "number", "W", 0, None, ("Pmax", "Pmpp"), ("module",),
                   ("STC",), 0.01, "manufacturer"),
         FieldSpec("module_width", "number", "m", 0, None, ("width",), ("module",),
@@ -192,6 +221,12 @@ class CandidateFact(Value):
             _settlement_axes(self.model_column)
         if self.field == "settlement_boundary":
             require(self.normalized in ("E_Grid", "EOutInv"), "invalid settlement boundary")
+        if self.field == "objective":
+            require(self.normalized in ("E_Grid", "year1_revenue", "incremental_npv"), "unknown objective")
+        if self.field == "currency":
+            require(re.fullmatch("[A-Z]{3}", self.normalized), "expected three-letter currency")
+        if self.field == "offer_status":
+            require(self.normalized in ("firm", "indicative", "expired", "disputed"), "unknown offer status")
         if self.field == "string_state":
             require(self.normalized in ("energized", "disconnected"), "invalid string state")
         if self.field == "installed_wiring" and self.normalized.lstrip().startswith("["):

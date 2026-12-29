@@ -9,7 +9,7 @@ from .values import Digest, HoldSet, Value, Version, distinct, fingerprint, requ
 
 Variable = Literal["E_Grid", "EOutInv", "EArray", "IL_Imax", "IL_Pmax", "EGrdLim", "WindVel", "GlobInc", "T_Amb"]
 ChangeField = Literal["equipment", "geometry", "wiring", "weather", "losses", "capacity", "export_limit"]
-Requirement = Literal["native_readback", "IL_Imax", "IL_Pmax", "settlement"]
+Requirement = Literal["native_readback", "IL_Imax", "IL_Pmax", "settlement", "incremental_npv"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,6 +247,8 @@ class ConstraintPolicy(Value):
         distinct(self.required_evidence, "required evidence")
         distinct(self.allowed_candidates, "allowed candidates")
         require("native_readback" in self.required_evidence, "mandatory_readback")
+        if "incremental_npv" in self.required_evidence:
+            require("settlement" in self.required_evidence, "incremental NPV requires settlement")
         require(self.budget >= 0, "negative budget")
         for change in self.changes:
             require(change.key not in self.locked_fields and self.ledger.purpose != "as_built", "locked change")

@@ -179,13 +179,14 @@ class PlanRevision(Plan):
     project: Reference
     variant: Reference
     year: int
-    changes: Annotated[tuple[Change, ...], DistinctItems, BeforeValidator(_sequence), AfterValidator(_distinct)]
+    changes: Annotated[tuple[Change, ...], DistinctItems, BeforeValidator(_sequence), AfterValidator(_distinct)] | None = None
     baseline_run_id: Digest | None = None
 
 
 class PlanComparison(Plan):
     candidate_ids: References
     policy_id: Digest
+    baseline_run_id: Digest | None = None
 
 
 class Run(Request):
@@ -300,6 +301,12 @@ class CatalogEntry(WireModel):
     name: Text
 
 
+class VerifiedResult(WireModel):
+    candidate_id: Text
+    run_id: Digest
+    grid_kwh: float
+
+
 Disposition = Literal["ok", "pending", "planned", "blocked", "withheld", "conflict", "error"]
 
 
@@ -338,6 +345,11 @@ class Reply(WireModel):
     required_evidence: tuple[Text, ...] | None = None
     permitted_uses: tuple[Use, ...] | None = None
     budget_used: Budget | None = None
+    remaining_budget: Budget | None = None
+    parent_charges: Budget | None = None
+    quantities: tuple[VerifiedResult, ...] | None = None
+    objective: Text | None = None
+    uncertainty: float | None = None
     job_id: Text | None = None
     run_id: Digest | None = None
     study_id: Digest | None = None
