@@ -84,12 +84,16 @@ def _package(views: ReportViews, digests: dict[str, str]) -> bytes:
     manifest = {
         "schema_version": 1, "study_id": decision.study_id, "plan_sha256": decision.plan_sha256,
         "evidence_id": views.evidence.evidence_id, "scope": decision.scope,
+        **decision.metrics(), "required_evidence": decision.required_evidence,
         "outcome": json.loads(canonical_bytes(decision.outcome)), "permitted_uses": decision.permitted_uses,
         "holds": json.loads(canonical_bytes(decision.holds)), "study": STUDY,
         "candidates": [dict(candidate_id=item.candidate_id, model_id=item.model_id, feasible=item.feasible,
                             run_id=item.run_id, holds=json.loads(canonical_bytes(item.holds)))
                        for item in views.candidates],
-        "runs": [dict(candidate_id=run.candidate_id, run_id=run.run_id,
+        "runs": [dict(candidate_id=run.candidate_id, run_id=run.run_id, grid_kwh=run.grid_kwh,
+                      settlement=json.loads(canonical_bytes(run.settlement)) if run.settlement else None,
+                      holds=json.loads(canonical_bytes(run.receipt.holds)),
+                      loss_totals=json.loads(canonical_bytes(run.receipt.readback.loss_totals)),
                       receipt=f"runs/{run.run_id}/receipt.json") for run in views.runs],
         "files": digests,
     }

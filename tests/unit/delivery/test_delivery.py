@@ -11,6 +11,7 @@ import unittest
 from zipfile import ZIP_STORED, ZipFile, ZipInfo
 
 import pvsyst_auto.domain as domain
+from pvsyst_auto.decision import adjudicate, bound_schedule, settle_columnar_year1
 from pvsyst_auto.delivery.archive import build_archive
 from pvsyst_auto.delivery.integrity import verify_archive
 from pvsyst_auto.delivery.manifest import build_manifest
@@ -134,9 +135,10 @@ def decision_example(*, study_only=False, pending=False, tied=False):
     return domain.Adjudication(plan, bindings, settlement, outcome, 1, uses, east.model.holds)
 
 
-def seal(decision):
+def seal(decision, *, schedule=None, offer=None):
     plan = decision.plan
-    request = domain.SealedRequest(plan.physical_request_sha256, plan.policy.ledger.evidence_id, "a" * 64, None)
+    tariff = schedule.terms_sha256(None) if schedule else "a" * 64
+    request = domain.SealedRequest(plan.physical_request_sha256, plan.policy.ledger.evidence_id, tariff, None)
     assets = {SOURCE: REGISTER}
     runs = [binding.receipt for binding in decision.receipts]
     if plan.baseline:
@@ -149,7 +151,58 @@ def seal(decision):
                 assets[prefix + dependency.name] = NATIVE.get(dependency.role, dependency.role.encode())
     inventory = tuple(domain.Asset(name, digest(data), "evidence" if name == SOURCE else "native")
                       for name, data in assets.items())
+    if schedule:
+        assets["evidence/terms.json"] = domain.canonical_bytes(schedule)
+        assets["evidence/offer.txt"] = offer
+        inventory += (domain.Asset("evidence/terms.json", digest(assets["evidence/terms.json"]), "settlement"),
+                      domain.Asset("evidence/offer.txt", digest(offer), "evidence"))
     return domain.StudyArtifact(request, plan.plan_sha256, decision, inventory), assets
+
+
+def investment_ledger(ledger, status):
+    meter = "account=Mill|period=1970"
+    rows = (("objective", "project", "incremental_npv"), ("reference_candidate", "project", "Juniper"),
+            ("candidate", "candidate=Aster", "Aster"), ("candidate", "candidate=Juniper", "Juniper"),
+            ("tariff", "tariff:import:EUR", 0.18), ("tariff", "tariff:export:EUR", 0.1),
+            ("settlement_boundary", meter, "E_Grid"), ("settlement_deduction", meter, "included"),
+            ("capital_cost", "candidate=Aster", 100.165), ("capital_cost", "candidate=Juniper", 100),
+            ("degradation", "project", 0), ("annual_opex", "project", 0), ("discount_rate", "project", 0.25),
+            ("study_years", "project", 1), ("offer_status", "project", status), ("currency", "project", "EUR"),
+            ("valuation_date", "project", "2026-12-01"), ("issue_date", "project", "2026-11-10"),
+            ("valid_until", "project", "2027-01-10"))
+    content = "".join(f"{field} ({column}): {value}\n" for field, column, value in rows).encode()
+    source = domain.Source("proposal", "issued", digest(content), "3" * 64)
+    terms = []
+    for index, (field, column, value) in enumerate(rows, 1):
+        spec = domain.FIELD_SPECS[field]
+        terms.append(domain.CandidateFact(f"offer-{index}", f"line:{index}", source.source_id, source.revision,
+                                          field, str(value), value, spec.unit, column, spec.conditions[0], "test",
+                                          spec.scopes[0]))
+    return replace(ledger, sources=(*ledger.sources, source), facts=ledger.facts + tuple(terms),
+                   resolved_ids=ledger.resolved_ids + tuple(item.fact_id for item in terms)), content
+
+
+def investment(*, restricted=False, pending=False, uncertainty=0.25, status="firm"):
+    execution = roof_execution(restricted)
+    ledger, offer = investment_ledger(execution.model.spec.ledger, status)
+    model = replace(execution.model, spec=replace(execution.model.spec, ledger=ledger))
+    first = replace(execution, model=model)
+    second = replace(first, model=replace(model, losses=(domain.Loss("soiling", 0.02),)))
+    candidates = (domain.CandidatePlan("Aster", first), domain.CandidatePlan("Juniper", second))
+    policy = domain.ConstraintPolicy(ledger, (), (), ("native_readback", "settlement", "incremental_npv"), 4,
+                                     ("Aster", "Juniper"), None, CLEAR)
+    plan = domain.StudyPlan("8" * 64, policy, candidates, "permit", native_receipt(first, "prior"))
+    receipt = native_receipt(first, "Aster", 7.0)
+    if restricted:
+        hold = domain.Hold("quotation_restricted", "supplier", "commercial", ("quote",), ("offer-15",), "Renew")
+        receipt = replace(receipt, holds=receipt.holds | domain.HoldSet((hold,)))
+    bindings = (domain.ReceiptBinding("Aster", receipt),)
+    if not pending:
+        bindings += (domain.ReceiptBinding("Juniper", native_receipt(second, "Juniper", 5.0)),)
+    schedule = bound_schedule(ledger, utc_offset_minutes=0)
+    prices = tuple(settle_columnar_year1(item.receipt, schedule=schedule, load=None) for item in bindings)
+    decision = adjudicate(plan, bindings, settlement=prices, uncertainty=uncertainty)
+    return seal(decision, schedule=schedule, offer=offer)
 
 
 def unpack(data):
@@ -210,6 +263,81 @@ class DeliveryTests(unittest.TestCase):
         values = {(row["field"], row["value"]) for row in rows}
         self.assertTrue({("status", "timeout"), ("loss_kwh", "0.0"), ("amount_minor", "-37"),
                          ("remedy", "Resize the layout"), ("remedy", "Keep both"), ("selected_id", "east")} <= values)
+
+    def test_restricted_investment_preserves_exact_hold_union_and_verified_quantities_in_every_projection(self):
+        artifact, assets = investment(restricted=True)
+        decision = artifact.adjudication
+        self.assertIsInstance(decision.outcome, domain.Withheld)
+        expected = decision.plan.baseline.holds | decision.receipts[0].receipt.holds
+        self.assertEqual(len(expected.holds), 5)
+        data = build_archive(artifact, assets=assets)
+        self.assertEqual(verify_archive(data), artifact)
+        members = unpack(data)
+        self.assertEqual(members["evidence/offer.txt"], assets["evidence/offer.txt"])
+        self.assertEqual(domain.decode_record(members["decision.json"]), decision)
+        views = build_views(artifact)
+        self.assertEqual(views.decision.holds, expected)
+        self.assertEqual([run.grid_kwh for run in views.runs], [7, 7, 5])
+        package = json.loads(members["package.json"])
+        self.assertEqual(domain.decode_value(domain.HoldSet, package["holds"]), expected)
+        self.assertEqual(package["objective"], "incremental_npv")
+        self.assertEqual(package["reference_candidate"], "Juniper")
+        self.assertEqual((package["uncertainty"], package["parent_charges"], package["remaining_budget"]), (0.25, 1, 1))
+        self.assertEqual([(row["candidate_id"], row["grid_kwh"], row["settlement"]["amount_minor"],
+                           row["settlement"]["incremental_npv_minor"]) for row in package["runs"][1:]],
+                         [("Aster", 7, 70, -1), ("Juniper", 5, 50, 0)])
+        for name in ("decision.json", "decision.csv", "decision.md", "package.json", "evidence/study.json"):
+            with self.subTest(name=name):
+                for token in ("Aster", "Juniper", "incremental_npv_minor", "amount_minor", "0.25", "-1", "Withheld"):
+                    self.assertIn(token.encode(), members[name])
+                for hold in expected.holds:
+                    self.assertIn(hold.code.encode(), members[name])
+                    self.assertIn(hold.remedy.encode(), members[name])
+                self.assertNotIn(b"selected_id", members[name])
+        rows = list(csv.DictReader(StringIO(members["decision.csv"].decode(), newline="")))
+        self.assertEqual([row["value"] for row in rows if row["field"] == "grid_kwh"], ["7.0", "7.0", "5.0"])
+        self.assertEqual([row["value"] for row in rows if row["field"] == "incremental_npv_minor"], ["-1", "0"])
+        self.assertIn(b"| grid_kwh |", members["decision.md"])
+        self.assertIn(b"objective: incremental_npv", members["decision.md"])
+
+    def test_rounded_financial_disclosures_do_not_create_a_new_verdict_during_handover(self):
+        cases = (({}, domain.Recommended), ({"uncertainty": 0.5}, domain.Tie),
+                 ({"pending": True}, domain.NeedsVerification), ({"status": "indicative"}, domain.Withheld))
+        for options, expected in cases:
+            with self.subTest(options=options):
+                artifact, assets = investment(**options)
+                data = build_archive(artifact, assets=assets)
+                self.assertEqual(verify_archive(data), artifact)
+                members = unpack(data)
+                decision = artifact.adjudication
+                self.assertIsInstance(decision.outcome, expected)
+                if expected is domain.Recommended:
+                    self.assertEqual(decision.outcome.selected_id, "Juniper")
+                    self.assertEqual(decision.outcome.margin, 0.5)
+                else:
+                    for member in members.values():
+                        self.assertNotIn(b"selected_id", member)
+                if expected is domain.Withheld:
+                    self.assertEqual([item.amount_minor for item in decision.settlement], [70, 50])
+                    self.assertTrue(all(item.incremental_npv_minor is None for item in decision.settlement))
+                    self.assertIn(b"indicative", members["decision.md"])
+
+    def test_archive_rejects_stripped_restrictions_wrong_disclosures_and_impossible_margins(self):
+        artifact, assets = investment(restricted=True)
+        members = unpack(build_archive(artifact, assets=assets))
+        package = json.loads(members["package.json"])
+        package["holds"]["holds"].pop()
+        with self.assertRaisesRegex(ValueError, "projection mismatch"):
+            verify_archive(reindexed(members | {"package.json": json.dumps(package).encode()}))
+        forged = members["decision.csv"].replace(b"incremental_npv_minor,-1", b"incremental_npv_minor,11")
+        with self.assertRaisesRegex(ValueError, "projection mismatch"):
+            verify_archive(reindexed(members | {"decision.csv": forged}))
+        artifact, assets = investment()
+        decision = artifact.adjudication
+        wrong = replace(decision, outcome=replace(decision.outcome, margin=20))
+        data = build_archive(replace(artifact, adjudication=wrong), assets=assets)
+        with self.assertRaisesRegex(ValueError, "inconsistent disclosed"):
+            verify_archive(data)
 
     def test_held_roof_keeps_restrictions_remedies_and_numbers(self):
         artifact, assets = seal(decision_example(study_only=True))

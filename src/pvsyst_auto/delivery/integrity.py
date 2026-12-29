@@ -92,7 +92,11 @@ def _check_roof_claims(spec):
 
 def _comparison_values(decision):
     if "settlement" in decision.required_evidence:
-        amounts = {item.run_id: item.amount_minor for item in decision.settlement}
+        if "incremental_npv" in decision.required_evidence:
+            amounts = {item.run_id: item.incremental_npv_minor for item in decision.settlement
+                       if item.incremental_npv_minor is not None}
+        else:
+            amounts = {item.run_id: item.amount_minor for item in decision.settlement}
         return {item.candidate_id: amounts[identifier] for item in decision.receipts
                 if (identifier := item.receipt.run_id) in amounts}
     totals = {item.candidate_id: sum(Decimal(str(value)) for value in series.samples)
@@ -122,16 +126,50 @@ def _withholding_reasons(decision, feasible, missing):
     priority = {"required_channel_missing": 0, "inconsistent_results": 1, "baseline_loss_not_observed": 2}
     reasons.sort(key=lambda reason: priority.get(reason.partition(":")[0], 3))
     reasons.extend(f"{hold.code}: {hold.remedy}" for hold in decision.holds.holds if "recommend" in hold.prohibited_uses)
-    if missing and decision.budget_used == decision.plan.policy.budget:
+    recorded = ()
+    if type(decision.outcome) is Withheld:
+        recorded = decision.outcome.required_evidence
+    prefixes = ("comparison_terms: ", "comparison_precision: ")
+    if "settlement" in decision.required_evidence:
+        prefixes += ("commercial_terms: ",)
+    evidence = [reason for reason in recorded if reason.startswith(prefixes)]
+    reasons.extend(evidence)
+    if missing and not evidence and decision.budget_used == decision.plan.policy.budget:
         reasons.append("budget_exhausted")
     if not reasons and not missing and len(feasible) < 2:
         reasons.append("comparison_reference_required: no verified margin")
     return tuple(dict.fromkeys(reasons))
 
 
+def _check_disclosure(outcome, values, threshold):
+    """Two rounded disclosures bound a gap to within one minor unit. Audit proves the exact margin."""
+    if type(outcome) is Tie:
+        tied = outcome.candidate_ids
+        amounts = [values[key] for key in tied]
+        require(amounts[0] == max(values.values()) and amounts == sorted(amounts, reverse=True),
+                "inconsistent disclosed tie order")
+        for key, amount in values.items():
+            gap = amounts[0] - amount
+            if key in tied:
+                require(gap <= threshold + 1, "inconsistent disclosed tie")
+            else:
+                require(gap + 1 > threshold, "omitted tied disclosure")
+        return
+    require(type(outcome) is Recommended, "expected a recorded financial comparison")
+    others = (value for key, value in values.items() if key != outcome.selected_id)
+    gap = values[outcome.selected_id] - max(others)
+    require(gap >= 0 and abs(float(gap) - outcome.margin) <= 1, "inconsistent disclosed recommendation or margin")
+
+
 def _check_margin(decision, values):
     outcome = decision.outcome
     threshold = Decimal(str(decision.uncertainty))
+    ledger = decision.plan.policy.ledger
+    if "settlement" in decision.required_evidence and any(
+            fact.field == "objective" and fact.applicability == ledger.scope and fact.fact_id in ledger.resolved_ids
+            for fact in ledger.facts):
+        _check_disclosure(outcome, values, threshold)
+        return
     if type(outcome) is Tie:
         best = max(values.values())
         tied = (name for name, value in values.items() if best - value <= threshold)

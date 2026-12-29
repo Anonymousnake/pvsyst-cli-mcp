@@ -186,9 +186,8 @@ def compile_pricing(schedule, load, stamps, cadence, calendar, *, exact: bool) -
     return PricingColumns(cadence, intervals, peaks, rate, cap)
 
 
-def settle_columnar_year1(receipt: NativeReceipt, *, schedule: TariffSchedule,
-                          load: LoadSeries | None) -> Settlement:
-    """Price only W1-validated signed E_Grid intervals; round once, half up."""
+def year_one_minor(receipt: NativeReceipt, schedule: TariffSchedule, load: LoadSeries | None) -> Decimal:
+    """Keep sub-minor precision for comparisons and discounted cash flows."""
     require(type(receipt) is NativeReceipt, "mandatory_readback: expected native receipt")
     output = receipt.execution.output
     grid = next((item for item in receipt.readback.series if item.variable == "E_Grid"), None)
@@ -197,5 +196,11 @@ def settle_columnar_year1(receipt: NativeReceipt, *, schedule: TariffSchedule,
         columns = compile_pricing(schedule, load, grid.timestamps_utc, output.cadence_seconds,
                                   output.calendar, exact=True)
         benefit = columns.value(tuple(map(_decimal, grid.samples)))
-        minor = (benefit * 10 ** schedule.minor_digits).to_integral_value(rounding=ROUND_HALF_UP)
+        return benefit * 10 ** schedule.minor_digits
+
+
+def settle_columnar_year1(receipt: NativeReceipt, *, schedule: TariffSchedule,
+                          load: LoadSeries | None) -> Settlement:
+    """Price only W1-validated signed E_Grid intervals; round once, half up."""
+    minor = year_one_minor(receipt, schedule, load).to_integral_value(rounding=ROUND_HALF_UP)
     return Settlement(receipt.run_id, schedule.terms_sha256(load), int(minor), schedule.currency)

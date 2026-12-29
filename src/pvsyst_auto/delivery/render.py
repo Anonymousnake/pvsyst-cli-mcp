@@ -13,8 +13,8 @@ def _summary(views: ReportViews):
     outcome = decision.outcome
     fields = {
         "outcome": type(outcome).__name__, "scope": decision.scope, "purpose": decision.purpose,
+        **decision.metrics(),
         "permitted_uses": decision.permitted_uses, "required_evidence": decision.required_evidence,
-        "uncertainty": decision.uncertainty, "budget_used": decision.budget_used, "budget": decision.budget,
         "study_id": decision.study_id,
     }
     if isinstance(outcome, Recommended):
@@ -22,7 +22,7 @@ def _summary(views: ReportViews):
     elif isinstance(outcome, Tie):
         fields.update(tied_candidates=outcome.candidate_ids)
     elif isinstance(outcome, NeedsVerification):
-        fields.update(missing=outcome.missing, remaining_budget=outcome.remaining_budget)
+        fields.update(missing=outcome.missing)
     elif isinstance(outcome, Withheld):
         fields.update(withheld_for=outcome.required_evidence)
     return fields
@@ -55,7 +55,7 @@ def _sections(views: ReportViews):
     yield "Runs", [
         dict(role="baseline" if run.candidate_id is None else "candidate", candidate_id=run.candidate_id,
              run_id=run.run_id, result_sha256=run.receipt.result_sha256,
-             interval_count=run.receipt.execution.output.interval_count)
+             interval_count=run.receipt.execution.output.interval_count, grid_kwh=run.grid_kwh)
         for run in views.runs
     ]
     yield "Attempts", [
@@ -68,8 +68,9 @@ def _sections(views: ReportViews):
         for run in views.runs for loss in run.receipt.readback.loss_totals
     ]
     yield "Settlement", [
-        dict(run_id=run.run_id, amount_minor=run.settlement.amount_minor, currency=run.settlement.currency,
-             tariff_sha256=run.settlement.tariff_sha256)
+        dict(candidate_id=run.candidate_id, run_id=run.run_id, amount_minor=run.settlement.amount_minor,
+             incremental_npv_minor=run.settlement.incremental_npv_minor, currency=run.settlement.currency,
+             tariff_sha256=run.settlement.tariff_sha256, settlement_version=run.settlement.settlement_version)
         for run in views.runs if run.settlement is not None
     ]
     yield "Sources", [
