@@ -3,20 +3,19 @@
 from dataclasses import replace
 import json
 import random
-import unittest
 
 from pvsyst_auto import domain
 from pvsyst_auto.modeling.project import Field, field_geometry, placement, solve
-from pvsyst_auto.native.session import decode_component
-from tests.support.plant import INVERTER, PANEL
+from tests.support.electrical import SurveyCase
+from tests.support.plant import inverter_sample, panel_sample
 
 
-class ProjectOptionsTests(unittest.TestCase):
+class ProjectOptionsTests(SurveyCase):
     def setUp(self):
+        super().setUp()
         self.source = domain.Source("survey-notes", "C2", "7" * 64, "8" * 64)
         self.facts = []
-        self.components = (decode_component(PANEL.replace(b"Mono361", b"Sable"), kind="PAN"),
-                           decode_component(INVERTER.replace(b"Grid20", b"Oak-20"), kind="OND"))
+        self.components = panel_sample("Sable").snapshot, inverter_sample("Oak-20").snapshot
         self.add("issuer", "authorization", "Signed design comparison of Jet-9 and ElmBlue", condition="approved")
         self.add("ceiling", "start_limit", 3, condition="approved")
         self.add("permit", "approved_capacity", 20, condition="approved")

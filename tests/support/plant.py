@@ -1,9 +1,11 @@
 """Synthetic source documents. These values are not measurements or production forecasts."""
 
 from datetime import datetime, timedelta
+from hashlib import sha256
 import math
+from typing import NamedTuple
 
-from pvsyst_auto.domain import canonical_bytes
+from pvsyst_auto.domain import NativeComponentSnapshot, NativeField, canonical_bytes
 from pvsyst_auto.intake.packet import Document, Station
 from pvsyst_auto.modeling.project import Field
 
@@ -129,6 +131,41 @@ INVERTER = b"""PVObject_=pvGInverter
   Night_Loss=3.0
 End of PVObject pvGInverter
 """
+
+
+class ComponentSample(NamedTuple):
+    data: bytes
+    snapshot: NativeComponentSnapshot
+
+
+def panel_sample(model, width="1.000", length="1.800", *, omit_length=False):
+    data = PANEL.replace(b"Mono361", model.encode()).replace(b"=1.000\n", f"={width}\n".encode())
+    data = data.replace(b"=1.800\n", f"={length}\n".encode())
+    ratings = dict(Technol="mtSiMono", NCelS="60", LargApp=width, GRef="1000", TRef="25.0", PNom="361",
+                   VMaxIEC="1500", ISC="10.000", Voc="45.00", Imp="9.500", Vmp="38.00", MuISC="5.000",
+                   RShunt="500.0", Rp_0="2000.0", Rp_Exp="5.5", RSerie="0.200", Gamma="1.04977", muGamma="-0.0004")
+    if omit_length:
+        data = data.replace(f"  LongApp={length}\n".encode(), b"")
+    else:
+        ratings["LongApp"] = length
+    fields = tuple(NativeField(("pvModule",), key, raw) for key, raw in ratings.items())
+    snapshot = NativeComponentSnapshot("PAN", sha256(data).hexdigest(), fields, model,
+                                       operating_current_a=9.5, short_circuit_current_a=10)
+    return ComponentSample(data, snapshot)
+
+
+def inverter_sample(model, *, roof=False):
+    data = INVERTER.replace(b"Grid20", model.encode())
+    trackers, terminals = (3, 2) if roof else (1, 3)
+    if roof:
+        data = data.replace(b"NbInputs=3", b"NbInputs=6").replace(b"NbMPPT=1", b"NbMPPT=3")
+    converter = dict(PNomConv="20.000", PMaxOUT="20.000", VMppMin="200", VMPPMax="950", VAbsMax="1100",
+                     ModeOper="MPPT", IDCMax="40.000")
+    root = dict(NbInputs=str(trackers * terminals), NbMPPT=str(trackers), IscMax="48.0")
+    fields = tuple(NativeField(("pvGInverter", "Converter"), key, raw) for key, raw in converter.items())
+    fields += tuple(NativeField(("pvGInverter",), key, raw) for key, raw in root.items())
+    snapshot = NativeComponentSnapshot("OND", sha256(data).hexdigest(), fields, model, trackers, terminals, 40, 48)
+    return ComponentSample(data, snapshot)
 
 
 def station():

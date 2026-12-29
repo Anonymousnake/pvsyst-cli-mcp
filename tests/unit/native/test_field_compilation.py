@@ -3,22 +3,23 @@
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timezone
+from functools import lru_cache
 from hashlib import sha256
 import json
 from types import SimpleNamespace
-import unittest
 
 from pvsyst_auto import domain
 from pvsyst_auto.intake.packet import Station
 from pvsyst_auto.modeling.project import Field, approval, field_geometry, placement, solve
 from pvsyst_auto.native.compiler import compile_field, verify_scene
 from pvsyst_auto.native.materialize import check_inventory
-from pvsyst_auto.native.session import NativeWorkspaceSession, compile_native_plan, decode_component
+from pvsyst_auto.native.session import NativeWorkspaceSession, compile_native_plan
 from pvsyst_auto.native.variant import blocks, lines, own_fields, saved_model, single, value
-from tests.support.plant import INVERTER, PANEL
+from tests.support.electrical import SurveyCase
+from tests.support.plant import inverter_sample, panel_sample
 
 
-class FieldCompilationTests(unittest.TestCase):
+class FieldCompilationTests(SurveyCase):
     @classmethod
     def setUpClass(cls):
         cls.station = Station("Harbor Mill", 51.7, -2.2, 19, "GB", 0)
@@ -32,8 +33,9 @@ class FieldCompilationTests(unittest.TestCase):
         cls.weather = domain.WeatherSeries("8" * 64, stamps, 3600, (415.,) * 8760, (17.,) * 8760)
 
     def setUp(self):
-        self.panel = PANEL.replace(b"Mono361", b"Larch-36")
-        self.inverter = INVERTER.replace(b"Grid20", b"DeltaPort")
+        super().setUp()
+        self.panel = panel_sample("Larch-36")
+        self.inverter = inverter_sample("DeltaPort")
         self.fields = {"Yard": Field("fixed_ground", 24, 0, 12.1, 10, 0.6, 6, 1, 1.8, 12, 2, 0.014, 0.008)}
         self.starts = {}
         self.runs = [(f"line-{index}", "Yard", 12, "K1" if index < 2 else "K2", 1) for index in range(4)]
@@ -45,7 +47,7 @@ class FieldCompilationTests(unittest.TestCase):
         self.option = None
 
     def roof(self):
-        self.inverter = self.inverter.replace(b"NbInputs=3", b"NbInputs=6").replace(b"NbMPPT=1", b"NbMPPT=3")
+        self.inverter = inverter_sample("DeltaPort", roof=True)
         self.fields = {"Loft": Field("ci_roof", 11, 93, 14.1, 5.5, 8, 0, 1, 1.8, 14, 3, 0.012, 0.008),
                        "Canal": Field("ci_roof", 13, -77, 12.1, 8.9, 7, 0, 1, 1.8, 12, 5, 0.012, 0.008)}
         self.starts = {"Canal": (12, 5), "Loft": (40, 13)}
@@ -56,7 +58,7 @@ class FieldCompilationTests(unittest.TestCase):
         self.runs.extend([("K3-a", "Loft", 14, "K3", 1), ("K3-b", "Canal", 12, "K3", 2)])
 
     def evidence(self, installed):
-        components = decode_component(self.panel, kind="PAN"), decode_component(self.inverter, kind="OND")
+        components = self.panel.snapshot, self.inverter.snapshot
         strings = tuple(domain.StringAssignment(run, plane, components[0].model, quantity, device, tracker)
                         for run, plane, quantity, device, tracker in self.runs)
         topology = domain.Topology("Harbor bus", strings)
@@ -105,7 +107,7 @@ class FieldCompilationTests(unittest.TestCase):
         self.assertEqual(field_geometry(batch, model=model), field)
         origins = placement(model, field)
         compiled = compile_field(model, field, origins, self.station, self.weather, self.met, self.sit,
-                                 self.panel, self.inverter, parent_variant=previous)
+                                 self.panel.data, self.inverter.data, parent_variant=previous)
         plan = compile_native_plan(model, dependencies=compiled.dependencies, output=compiled.output,
                                    runtime=domain.Runtime("2" * 64, 1), materialization_sha256=compiled.materialization_sha256)
         inputs = dict(compiled.inputs)
@@ -120,13 +122,17 @@ class FieldCompilationTests(unittest.TestCase):
         study = approval(model, policy, owner, plan, parent)
         return SimpleNamespace(study=study, plan=plan, inputs=inputs, variant=variant, observed=observed, origins=origins)
 
-    def receipt(self, compiled, grid=3.):
-        contract = compiled.plan.output
-        stamps = self.weather.timestamps_utc
+    @classmethod
+    @lru_cache(maxsize=4)
+    def readback(cls, contract, grid):
+        stamps = cls.weather.timestamps_utc
         series = tuple(domain.IntervalSeries(key, "W/m2" if key == "GlobInc" else "kWh", stamps, (amount,) * 8760)
                        for key, amount in zip(contract.required_variables, (grid, 4., 5., 0., 0., 415.), strict=True))
         totals = tuple(domain.LossObservation(key, 0, 43800) for key in contract.loss_channels)
-        readback = domain.IntervalReadback(contract.source_sha256, contract.sfi_variables, "gregorian", series, totals)
+        return domain.IntervalReadback(contract.source_sha256, contract.sfi_variables, "gregorian", series, totals)
+
+    def receipt(self, compiled, grid=3.):
+        readback = self.readback(compiled.plan.output, grid)
         proofs = (domain.VerificationFinding("saved_model", compiled.observed.saved_sha256, "verified"),
                   domain.VerificationFinding("dependencies", domain.fingerprint("native-inventory", compiled.plan.dependencies), "verified"),
                   domain.VerificationFinding("intervals", domain.fingerprint("native-intervals", "6" * 64, readback), "verified"))
@@ -244,16 +250,16 @@ class FieldCompilationTests(unittest.TestCase):
         self.fields["Yard"] = updated
         with self.assertRaisesRegex(ValueError, "unapproved survey change"):
             self.compile(parent, original.variant)
-        self.panel = self.panel.replace(b"Larch-36", b"Cedar-41")
+        self.panel = panel_sample("Cedar-41")
         with self.assertRaisesRegex(ValueError, "PAN dimensions disagree"):
             self.compile(parent, original.variant)
-        self.panel = self.panel.replace(b"=1.000\n", b"=1.005\n").replace(b"=1.800\n", b"=1.790\n")
+        self.panel = panel_sample("Cedar-41", "1.005", "1.790")
         child = self.compile(parent, original.variant)
         self.assertEqual({item.key for item in child.study.policy.changes}, {"equipment", "geometry", "wiring"})
         self.assertIn(b"PanneauPVName=Cedar-41;1.005;1.79", child.inputs["Field.SHD"])
         self.assertIn(b"LongShed=12.060000", child.variant)
         panel = self.panel
-        self.panel = panel.replace(b"  LongApp=1.790\n", b"")
+        self.panel = panel_sample("Cedar-41", "1.005", "1.790", omit_length=True)
         with self.assertRaisesRegex(ValueError, "PAN dimensions disagree"):
             self.compile(parent, original.variant)
         self.panel = panel
@@ -271,8 +277,7 @@ class FieldCompilationTests(unittest.TestCase):
         parent = self.receipt(original)
         self.revision = "R5"
         self.instruction = "Signed baseline revision; replace module with Dune-42; columns to 8; rows to 3"
-        self.panel = self.panel.replace(b"Larch-36", b"Dune-42").replace(b"=1.000\n", b"=1.500\n")
-        self.panel = self.panel.replace(b"=1.800\n", b"=1.400\n")
+        self.panel = panel_sample("Dune-42", "1.500", "1.400")
         self.fields["Yard"] = replace(self.fields["Yard"], module_width_m=1.5, module_length_m=1.4, columns=8, rows=3)
         child = self.compile(parent, original.variant)
         self.assertIn(b"NModInWidth=8", child.variant)
@@ -330,8 +335,8 @@ class FieldCompilationTests(unittest.TestCase):
         self.revision = "R5"
         self.instruction = (f"Signed revision of {prior.spec_id}; replace module with Spruce-36; swap inverter to Annex3; "
                             "Canal tilt to 15 degrees; change DC wiring loss to 0.9%; retain circuits")
-        self.panel = self.panel.replace(b"Larch-36", b"Spruce-36")
-        self.inverter = self.inverter.replace(b"DeltaPort", b"Annex3")
+        self.panel = panel_sample("Spruce-36")
+        self.inverter = inverter_sample("Annex3", roof=True)
         self.fields = {key: replace(field, wiring_loss=0.009) for key, field in self.fields.items()}
         self.fields["Canal"] = replace(self.fields["Canal"], tilt_deg=15)
         revised = self.compile(parent, original.variant)
@@ -447,7 +452,7 @@ class FieldCompilationTests(unittest.TestCase):
         parent = self.receipt(original)
         identity = parent.execution.model.spec.spec_id
         self.revision = "R5"
-        self.inverter = self.inverter.replace(b"DeltaPort", b"Seabird")
+        self.inverter = inverter_sample("Seabird")
         self.instruction = f"Revision {identity}; swap inverter to Seabird; retain equipment"
         with self.assertRaisesRegex(ValueError, "locked or retained"):
             self.compile(parent, original.variant)

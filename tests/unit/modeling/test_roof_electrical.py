@@ -3,7 +3,6 @@
 from dataclasses import FrozenInstanceError, replace
 import math
 import sys
-from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -14,6 +13,7 @@ from pvsyst_auto.modeling.roof import (
 )
 from pvsyst_auto.modeling.wiring import propose_wiring
 from pvsyst_auto.native.codecs import decode_component
+from tests.support.electrical import KernelCase, known_kernel
 
 
 DECK = domain.Plane("deck", 10, 0, 48, "survey", "section")
@@ -80,39 +80,6 @@ def components():
                    for key, value in converter.items())
     ond = domain.NativeComponentSnapshot("OND", "b" * 64, fields, "Inverter", 2, 2, 20, 25)
     return pan, ond
-
-
-def known_kernel():
-    voltage, current = 37.9942176, 9.50144835
-    stc = (voltage * current, voltage, current)
-    samples = [(voltage, current, 45, 10), (35, 1.8, 42, 2), (37, 4.7, 44, 5),
-               (40.8, 9.43, 47.63, 9.88), (35.1, 9.56, 42.3, 10.12), (32.82, 9.59, 40.03, 10.22)]
-    matrix = [(volts * amps, volts, amps, voc, isc) for volts, amps, voc, isc in samples]
-    return SimpleNamespace(
-        solve_pan_stc_mpp_rs=Mock(return_value=(voltage, current, 1.0497700265)),
-        simulate_single_diode_pmp_rs=Mock(return_value=stc),
-        evaluate_single_diode_matrix_rs=Mock(return_value=matrix),
-        check_polygons_self_intersecting_rs=Mock(return_value=[False]),
-        clip_polygon_2d_rs=Mock(),
-        offset_polygon_2d_rs=Mock(),
-        pack_roof_grid_rs=Mock(return_value=[(0, 0, 1, 1, 1)]),
-        cluster_pvc_orientations_rs=Mock(return_value=[([0, 1],), ([2],)]),
-    )
-
-
-class KernelCase(unittest.TestCase):
-    def setUp(self):
-        try:
-            from pvsyst_auto.native import kernel
-        except ModuleNotFoundError as error:
-            if error.name != "pvsyst_auto._core_rs":
-                raise
-            self.fixture = known_kernel()
-            replacement = patch.dict(sys.modules, {"pvsyst_auto.native.kernel": self.fixture})
-            replacement.start()
-            self.addCleanup(replacement.stop)
-        else:
-            self.assertEqual(kernel.KERNEL_ABI, 1)
 
 
 class LayoutTests(KernelCase):

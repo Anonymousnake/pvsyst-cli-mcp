@@ -1,5 +1,6 @@
 """Native byte codecs exercised through the compiled kernel, without a simulator."""
 
+from dataclasses import replace
 from hashlib import sha256
 import unittest
 
@@ -8,10 +9,21 @@ from pvsyst_auto.domain import NativeField
 from pvsyst_auto.modeling.electrical import validate_electrical
 from pvsyst_auto.native.codecs import decode_component, decode_sfi_csv
 from pvsyst_auto.native.pvobject import parse_pvobjects
-from tests.support.plant import INVERTER, PANEL
+from tests.support.plant import INVERTER, PANEL, inverter_sample, panel_sample
 
 
 class ComponentKernelTests(unittest.TestCase):
+    def test_source_samples_match_compiled_component_ratings_and_identity(self):
+        samples = (panel_sample("Sable"), panel_sample("Cedar-41", "1.005", "1.790"),
+                   panel_sample("Cedar-41", "1.005", "1.790", omit_length=True), panel_sample("Dune-42", "1.500", "1.400"),
+                   inverter_sample("Oak-20"), inverter_sample("DeltaPort", roof=True))
+        for data, expected in samples:
+            with self.subTest(model=expected.model, digest=expected.sha256):
+                actual = decode_component(data, kind=expected.kind)
+                self.assertEqual(replace(actual, fields=expected.fields), expected)
+                keys = {field.key for field in expected.fields} | {"LongApp"}
+                self.assertCountEqual([field for field in actual.fields if field.key in keys], expected.fields)
+
     def test_mixed_encoding_cannot_hide_an_assignment_or_replace_an_identity(self):
         for token in (b"\xef\xbb\xbfNbMPPT=2", b"Model=\xef\xbf\xbd", b"Model=\xc3\xa9\xe9"):
             data = b"PVObject_=pvGInverter\nNbMPPT=12\n" + token + b"\nEnd of pvGInverter"
