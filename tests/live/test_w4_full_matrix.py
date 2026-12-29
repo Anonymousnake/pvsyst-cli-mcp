@@ -28,7 +28,7 @@ from pvsyst_auto.native.cli import PVsystCLI
 from pvsyst_auto.native.engine import WindowsEngine
 from pvsyst_auto.surface.cli import main
 from pvsyst_auto.surface.mcp_server import create_server
-from tests.support.plant import components, documents
+from tests.support.plant import comparison_documents, components, documents
 
 
 def record_dispatch(dispatch, launched):
@@ -118,8 +118,7 @@ class W4LiveTests(unittest.TestCase):
         installed_components = components(self.service, installed)
         parent = self.service.plan_design(installed, installed_components, purpose="as_built",
                                           mapped_wind=True)
-        authority = "Signed owner approval to design the proposed field and compare both temperature scenarios"
-        sources = documents(parent=parent.candidates[0].model.spec, authorization=authority)
+        sources = comparison_documents(self.scope, parent.candidates[0].model.spec)
         if settlement:
             terms = (b"Signed owner settlement agreement\nAccount: Yard\nPeriod: 2025\n"
                      b"Settlement boundary: E_Grid\nSettlement deduction: included\n"
@@ -127,14 +126,18 @@ class W4LiveTests(unittest.TestCase):
             sources = tuple(replace(item, kind="settlement", data=terms) if item.kind == "commercial" else item
                             for item in sources)
         proposal = self.service.inspect(self.scope, sources)
-        prepared = components(self.service, proposal)
-        weather = proposal.weather()
+        weather = installed.weather()
         alternate = replace(weather, temperature_c=tuple(value + 8.0 for value in weather.temperature_c))
-        baseline = self.service.plan_design(proposal, prepared, purpose="design", weather=weather,
-                                            mapped_wind=True, budget=2)
-        challenger = self.service.plan_design(proposal, prepared, purpose="design", weather=alternate,
-                                              mapped_wind=True, budget=2)
-        return self.service.plan_comparison((baseline, challenger), budget=2)
+        with self.assertRaisesRegex(ValueError, "weather differs from source packet"):
+            self.service.plan_design(installed, installed_components, purpose="as_built", weather=alternate)
+        authority, = [fact.fact_id for fact in proposal.batch.facts if fact.field == "authorization"]
+        plan = self.service.plan_evidence(proposal, authority_id=authority, purpose="design", budget=2, comparison=True)
+        self.assertEqual([item.candidate_id for item in plan.candidates], ["candidate-1", "candidate-2"])
+        geometry = [item.model.spec.ledger.cite(item.model.spec.planes[0].geometry_fact_id, "geometry")
+                    for item in plan.candidates]
+        self.assertEqual([json.loads(fact.normalized)["wiring_loss"] for fact in geometry], [0.015, 0.04])
+        self.assertEqual(self.launched, [])
+        return plan
 
     def check_replay(self, result, selected_id):
         original = len(self.launched)

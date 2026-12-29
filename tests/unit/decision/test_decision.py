@@ -687,6 +687,21 @@ class ComparisonTests(DecisionCase):
             with self.assertRaises(ValueError):
                 next_candidates(self.plan, (), scores=scores)
 
+    def test_commercial_hold_cannot_hide_an_explicit_launch_prohibition(self):
+        first, second = self.bindings
+        for uses in (("compare", "recommend", "quote"), ("launch", "compare", "recommend", "quote")):
+            hold = domain.Hold("commercial_gap", "a", "commercial", uses, ("offer",), "Supply a firm quote")
+            receipt = replace(first.receipt, holds=domain.HoldSet((hold,)))
+            bindings = (replace(first, receipt=receipt),)
+            if "launch" in uses:
+                with self.assertRaisesRegex(ValueError, "commercial_gap"):
+                    next_candidates(self.plan, bindings, scores=())
+            else:
+                self.assertEqual(next_candidates(self.plan, bindings, scores=()), (second.candidate_id,))
+            result = adjudicate(self.plan, bindings, settlement=(), uncertainty=0)
+            self.assertIsInstance(result.outcome, domain.Withheld)
+            self.assertEqual(result.permitted_uses, ())
+
     def test_missing_roof_authority_stops_before_spending(self):
         hold = domain.Hold("roof_authority_missing", "east", "plane", ("launch",), ("survey",),
                            "document the section or cite study-only authority")

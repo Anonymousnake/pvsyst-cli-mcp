@@ -30,9 +30,12 @@ def _register(random, planes, module, inverter):
     header = ("string_id plane_id module_model modules_per_string inverter_id inverter_model mppt terminal "
               "state azimuth_deg cable_length_m conductor_material area_mm2").split()
     rows = []
+    tracker = 0
     for index, (plane, count, azimuth, strings) in enumerate(planes, 1):
         for terminal in range(1, strings + 1):
-            rows.append((f"F{index}{terminal}", plane, module, count, "PCU7", inverter, index, terminal,
+            tracker += 1
+            port, slot = (tracker, 1) if len(planes) > 1 else (1, terminal)
+            rows.append((f"F{index}{terminal}", plane, module, count, "PCU7", inverter, port, slot,
                          random.choice(("required", "planned", "proposed")), azimuth, 29 + terminal, "Cu", 6))
     random.shuffle(rows)
     order = list(range(len(header)))

@@ -209,5 +209,22 @@ def documents(*, roof=False, parent=None, sensitivity=False, authorization=None)
             Document("Weather.csv", "weather", "A", station()))
 
 
+def comparison_documents(scope, parent):
+    sources = documents(parent=parent)
+    survey = (f"Layout survey\nProject: {scope}\nRevision: B\nFamily: fixed ground\nPlane ID: South\n"
+              "Width: 18.1 m; Depth: 540 m; Elevation: 0.8 m\nRow pitch: 10 m; Tilt: 20 deg; Azimuth: 0 deg\n"
+              "Columns: 18; Rows: 3; Module width: 1 m; Module length: 1.8 m\nWiring loss: 1.5 %; Mismatch: 1 %")
+    owner = (f"Signed owner instruction\nProject: {scope}\nRevision: B\nSigned by: North Estate\n"
+             "Compare proposed designs candidate-1 and candidate-2 and authorize proposed wiring.\n"
+             "Candidates: candidate-1, candidate-2; Reference candidate: candidate-1\n"
+             "Authorized changes: candidate-2 changes wiring loss of South to 4 %.\n"
+             "Maximize annual grid energy. At most 2 native simulations.")
+    permit = next(item for item in sources if item.name == "Permit.txt")
+    terms = b"\n".join(line for line in permit.data.splitlines() if not line.startswith(b"Authorization:"))
+    shared = tuple(item for item in sources if item.name not in ("Permit.txt", "Survey.txt"))
+    return (*shared, Document("Permit.txt", "text", "B", terms), Document("Options.txt", "authority", "B", owner.encode()),
+            Document("Layout.txt", "survey", "B", survey.encode()))
+
+
 def components(service, inspection):
     return tuple(service.prepare_component(inspection.document(kind)) for kind in ("PAN", "OND"))

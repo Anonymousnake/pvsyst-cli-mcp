@@ -27,6 +27,7 @@ class ComparisonState:
     holds: HoldSet
     remaining: int
     blockers: tuple[str, ...]
+    dispatch_blockers: tuple[str, ...]
 
 
 def _journal(plan, receipts, feasible):
@@ -47,9 +48,10 @@ def _journal(plan, receipts, feasible):
     return runs, remaining
 
 
-def _comparison_blockers(plan, feasible, holds):
+def _comparison_blockers(plan, feasible, holds, *, physical):
     reasons = [f"{hold.code}: {hold.remedy}" for hold in holds.holds
-               if "compare" in hold.prohibited_uses or "launch" in hold.prohibited_uses]
+               if "launch" in hold.prohibited_uses or
+               ("compare" in hold.prohibited_uses and (not physical or hold.scope != "commercial"))]
     axes = set()
     outputs = [item.plan.output for item in feasible if type(item.plan) is NativeExecutionPlan]
     if any("E_Grid" not in output.required_variables for output in outputs):
@@ -77,7 +79,8 @@ def comparison_state(plan: StudyPlan, receipts: tuple[ReceiptBinding, ...]) -> C
     restrictions.extend(item.model.holds for item in feasible)
     restrictions.extend(run.holds for run in runs)
     holds = HoldSet(tuple(hold for group in restrictions for hold in group.holds))
-    return ComparisonState(feasible, holds, remaining, _comparison_blockers(plan, feasible, holds))
+    return ComparisonState(feasible, holds, remaining, _comparison_blockers(plan, feasible, holds, physical=False),
+                           _comparison_blockers(plan, feasible, holds, physical=True))
 
 
 def next_candidates(plan: StudyPlan, receipts: tuple[ReceiptBinding, ...], *,
@@ -91,7 +94,7 @@ def next_candidates(plan: StudyPlan, receipts: tuple[ReceiptBinding, ...], *,
     require(estimates.keys() <= set(plan.policy.allowed_candidates), "unauthorized screening candidate")
     if not state.feasible or not state.remaining:
         return ()
-    require(not state.blockers, "; ".join(state.blockers))
+    require(not state.dispatch_blockers, "; ".join(state.dispatch_blockers))
     done = {item.candidate_id for item in receipts}
     pending = [item.candidate_id for item in state.feasible
                if type(item.plan) is NativeExecutionPlan and item.candidate_id not in done]

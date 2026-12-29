@@ -140,6 +140,19 @@ Width: 25 m; Depth: 21 m; Tilt: 12 deg; Azimuth: 25 deg"""
                 mutated = self.measured(self.text.replace(old, new))
                 self.assertIn(reason, " ".join(mutated.diagnostics))
 
+    def test_project_revision_requires_matching_scope_and_one_surveyed_target(self):
+        plane = selected(self.measured(self.text), "geometry")[0]
+        signed = self.authorized("Revise project LakeWorks tilt to 14 deg; retain circuits")[-1]
+        self.assertEqual(list(survey.overrides([plane, signed])), [])
+        for text in ("Revise project Other tilt to 14 deg", "Revise project LakeWorks tilt to 15 deg",
+                     "Revise project LakeWorks tilt to 14 m"):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                list(survey.overrides([plane, self.authorized(text)[-1]]))
+        with self.assertRaises(ValueError):
+            list(survey.overrides([*selected(self.measured(self.text), "geometry"), signed]))
+        with self.assertRaises(ValueError):
+            list(survey.overrides(self.authorized(signed.normalized)))
+
     def test_signed_relative_and_absolute_changes_preserve_every_other_field(self):
         facts = self.authorized("For option CoolB, increase tilt on plane Sunward by 2 deg; "
                                 "CoolB: set plane Sunward row pitch to 430 cm; keep other planes unchanged")

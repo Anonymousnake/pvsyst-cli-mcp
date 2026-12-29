@@ -383,6 +383,20 @@ def _instruction(line, proof):
     return match, identifier(subjects[0])
 
 
+def _project_revision(line, proof, facts):
+    target = re.fullmatch(r"revise project ([\w.-]+) (tilt|pitch) to (.+)", line.strip(), re.I)
+    if not target:
+        return False
+    require(target[1] == proof.applicability, "revision project differs from signed scope")
+    field = CHANGE_FIELDS[target[2].casefold()]
+    value = DIMENSIONS[field][1](Token(target[3], proof.locator))
+    planes = [fact for fact in facts if fact.field == "geometry" and fact.model_column == "project"]
+    require(len({fact.applicability for fact in planes}) == 1 and
+            all(json.loads(fact.normalized)[field] == value for fact in planes),
+            "project revision requires one surveyed plane matching the signed target")
+    return True
+
+
 def _changes(facts):
     candidates = {(fact.source_id, fact.revision, fact.applicability, fact.normalized)
                   for fact in facts if fact.field == "candidate"}
@@ -390,6 +404,8 @@ def _changes(facts):
         if proof.field != "authorization":
             continue
         for line in DIRECTIVES.split(proof.normalized):
+            if not candidates and _project_revision(line, proof, facts):
+                continue
             instruction = _instruction(line, proof)
             if not instruction:
                 continue

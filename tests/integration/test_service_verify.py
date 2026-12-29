@@ -178,6 +178,26 @@ class ServiceVerificationTests(unittest.TestCase):
         self.assertIn("voltage", reply["remedy"])
         self.assertEqual((self.engine.conversions, self.engine.starts), (0, []))
 
+    def test_indicative_offer_preserves_measurements_but_withholds_commercial_comparison(self):
+        root = self.engine.workspace.parent
+        sources = write_originals(root, "Quarry", economics="withheld", year=2025)
+        self.engine.stamps = tuple(row.split(";")[1].replace(" ", "T") for row in
+                                   (root / "base" / "anemometer.csv").read_text().splitlines()[1:])
+        packet = self.request("pv_inspect", sources=sources, project="Quarry")
+        plan = self.request("pv_plan_comparison", authority_id=packet["authority_id"], budget=2, case_id="Quarry",
+                            evidence_id=packet["evidence_id"], policy_id=packet["policy_id"],
+                            candidate_ids=["Willow", "Copper"])
+        self.assertEqual(plan["required_starts"], 2)
+        self.assertEqual(self.engine.starts, [])
+        result = self.request("pv_execute", plan_sha256=plan["plan_sha256"])
+        self.assertEqual(result["status"], "withheld", result.get("remedy"))
+        self.assertEqual(len(self.engine.starts), 2)
+        self.assertEqual(len(result["quantities"]), 2)
+        self.assertEqual(len(result["settlement"]), 2)
+        self.assertNotIn("selected_id", result["outcome"])
+        self.assertNotIn("compare", result["permitted_uses"])
+        self.assertEqual([hold["subject"] for hold in result["holds"] if hold["code"] == "commercial_gap"], ["Willow"])
+
     def test_infeasible_original_option_is_sealed_but_never_dispatched(self):
         root = self.engine.workspace.parent
         sources = write_originals(root, "Quarry", economics="firm", year=2025)
