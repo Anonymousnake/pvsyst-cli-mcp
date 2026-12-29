@@ -219,19 +219,18 @@ def _credible_reference(fact):
     return True
 
 
-def _section_holds(ledger, plane):
-    geometry = ledger.cite(plane.geometry_fact_id, "geometry")
-    require(geometry.applicability == plane.plane_id, "cite geometry for the exact roof plane")
-    citation = plane.roof_authority_id
+def _section_holds(ledger, plane_id, geometry_id, citation):
+    geometry = ledger.cite(geometry_id, "geometry")
+    require(geometry.applicability == plane_id, "cite geometry for the exact roof plane")
     fact = None
     if citation in ledger.resolved_ids:
         fact = ledger.cite(citation, "roof_section", "study_only_authority")
-    remedy = f"Document roof section {plane.plane_id} at geometry revision {geometry.revision}"
-    if (fact is None or fact.applicability != plane.plane_id or fact.revision != geometry.revision
+    remedy = f"Document roof section {plane_id} at geometry revision {geometry.revision}"
+    if (fact is None or fact.applicability != plane_id or fact.revision != geometry.revision
             or not _credible_reference(fact)
             or fact.field == "study_only_authority" and citation not in ledger.authority_ids):
         evidence = (geometry.fact_id,) if fact is None else (geometry.fact_id, fact.fact_id)
-        return (Hold("roof_authority_missing", plane.plane_id, "plane",
+        return (Hold("roof_authority_missing", plane_id, "plane",
                      ("launch", "compare", "recommend", "construct", "quote"), evidence,
                      remedy + " or cite explicit study-only authority for that plane and revision"),)
     if fact.field == "roof_section":
@@ -242,7 +241,7 @@ def _section_holds(ledger, plane):
         ("construction_restricted", ("construct",)),
         ("quotation_restricted", ("quote",)),
     )
-    return tuple(Hold(code, plane.plane_id, "plane", uses, (geometry.fact_id, fact.fact_id), remedy)
+    return tuple(Hold(code, plane_id, "plane", uses, (geometry.fact_id, fact.fact_id), remedy)
                  for code, uses in restrictions)
 
 
@@ -252,7 +251,20 @@ def roof_holds(ledger: EvidenceLedger, planes: tuple[Plane, ...]) -> HoldSet:
     require(type(planes) is tuple and planes and all(type(plane) is Plane for plane in planes),
             "select the roof planes")
     require(len({plane.plane_id for plane in planes}) == len(planes), "duplicate roof plane")
-    return ledger.holds | HoldSet(tuple(hold for plane in planes for hold in _section_holds(ledger, plane)))
+    sections = {(plane.plane_id, plane.geometry_fact_id, plane.roof_authority_id) for plane in planes}
+    resolved = [item for item in ledger.facts if item.fact_id in ledger.resolved_ids]
+    options = {item.model_column for item in resolved if item.field == "candidate"}
+    if options:
+        for study in resolved:
+            if study.field != "study_only_authority" or study.fact_id not in ledger.authority_ids:
+                continue
+            for geometry in resolved:
+                if geometry.field != "geometry" or geometry.applicability != study.applicability:
+                    continue
+                columns = {geometry.model_column, study.model_column}.intersection(options)
+                if len(columns) <= 1 and geometry.revision == study.revision:
+                    sections.add((geometry.applicability, geometry.fact_id, study.fact_id))
+    return ledger.holds | HoldSet(tuple(hold for section in sections for hold in _section_holds(ledger, *section)))
 
 
 def _revised_sections(parent, child):

@@ -17,6 +17,8 @@ def _validate_plan(plan: NativeExecutionPlan) -> None:
             "unsupported native cadence: select hourly or a subdivision of one hour")
     require(plan.compiler_version == plan.runtime.execution_version == plan.output.output_version == "1.0.0",
             "unsupported native semantics: recompile with supported versions")
+    if plan.model.spec.intent.export_limit_kw is not None:
+        require("E_Grid" in plan.output.required_variables, "required_channel_missing: grid export limit")
 
 
 def compile_native_plan(model: ModelPlan, *, dependencies: tuple[Dependency, ...],
@@ -84,4 +86,9 @@ class NativeWorkspaceSession:
                     and receipt.original_request_sha256 == original_request_sha256
                     and receipt.effective_request_sha256 == effective_request_sha256,
                     "receipt binding mismatch")
+            limit = plan.model.spec.intent.export_limit_kw
+            if limit is not None:
+                grid, = (series for series in receipt.readback.series if series.variable == "E_Grid")
+                require(max(grid.samples) <= limit * plan.output.cadence_seconds / 3600 + 0.001,
+                        "inconsistent_results: metered export exceeds grid limit")
             return receipt

@@ -1,14 +1,17 @@
-"""PVsyst 8.1 fixed-plane projects with one homogeneous string group and explicit tables."""
+"""PVsyst 8.1 fixed planes, physical inverter circuits and explicit survey tables."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal
+from itertools import groupby
+import json
 import re
 
-from ..domain import Dependency, OutputContract, require
+from ..domain import Dependency, OutputContract, canonical_bytes, require
 from .materialize import digest, materialization_digest
 from .outputs import emit_sfi
-from .variant import blocks, count, lines, number, single, value
+from .variant import _check_limit, _orientations, blocks, count, lines, number, own_fields, single, value
 
 
 def _encoded(rows):
@@ -17,6 +20,11 @@ def _encoded(rows):
 
 def _nested(rows, indent):
     return [" " * indent + row for row in rows]
+
+
+def _angle(degrees):
+    exact = Decimal(str(degrees))
+    return f"{exact:.6f}" if exact == exact.quantize(Decimal("0.000001")) else f"{exact:f}"
 
 
 def _project(site):
@@ -45,51 +53,97 @@ def _meteo(met, station, weather):
             *_nested(site, 6), "    End of PVObject pvSite", "  End of PVObject pvMeteo"]
 
 
-def _circuit(devices, strings):
+def _layouts(model):
+    assignments = defaultdict(lambda: defaultdict(list))
+    for string in model.spec.wiring.topology.strings:
+        assignments[string.inverter_id][string.mppt].append(string)
+    for device in model.inverters:
+        ports = assignments[device.inverter_id]
+        require(sorted(ports) == list(range(1, len(ports) + 1)), "cannot renumber sparse physical MPPTs")
+        layout = []
+        for index in sorted(ports):
+            group = ports[index]
+            types = {(item.plane_id, item.module_model, item.module_count) for item in group}
+            require(len(types) == 1, "mixed parallel strings on a physical MPPT")
+            layout.append((types.pop(), len(group)))
+        yield device.mppt_count, tuple(layout)
+
+
+def _branch(identifier, parallel, repeat, direct):
+    identity = [f"SubArrayId={identifier}", f"SubArrayName=Field {identifier}"]
+    leaf = ["StringNode Start;", f"  NElements={parallel}", *_nested(identity, 2), "StringNode End;"]
+    if direct:
+        return leaf
+    return ["MPPTNode Start;", f"  NElements={repeat}", *_nested(identity, 2), "  Children=Start",
+            *_nested(leaf, 4), "  Children=End", "MPPTNode End;"]
+
+
+def _circuit(nodes):
     return ["  PVObject_SystemCircuit=pvCircuit", "    Version=8.1.7", "    Flags=$00", "    PaperOrient=poPortrait",
             "    ShowLegend=True", "    BaseNode=Start", "      InjectionPointNode Start;", "        NElements=1",
-            "        Children=Start", "          InverterNode Start;", f"            NElements={devices}",
-            "            SubArrayId=1", "            SubArrayName=Fixed", "            Children=Start",
-            "              StringNode Start;", f"                NElements={strings}", "                SubArrayId=1",
-            "                SubArrayName=Fixed", "              StringNode End;", "            Children=End",
-            "          InverterNode End;", "        Children=End", "      InjectionPointNode End;", "    BaseNode=End",
+            "        Children=Start", *_nested(nodes, 10), "        Children=End",
+            "      InjectionPointNode End;", "    BaseNode=End",
             "  End of PVObject pvCircuit"]
 
 
-def _array(model, field, rating, panel):
-    strings = model.spec.wiring.topology.strings
-    series = {item.module_count for item in strings}
-    parallel = set(Counter(item.inverter_id for item in strings).values())
-    require(len(series) == len(parallel) == 1 and all(item.mppt == 1 for item in strings)
-            and all(item.mppt_count == 1 for item in model.inverters), "require uniform single-tracker circuits")
-    devices = len(model.inverters)
+def _array(model, fields, rating, panel):
+    orientations = {plane.plane_id: index for index, plane in enumerate(model.spec.planes, 1)}
+    nodes, arrays = [], []
+    start = 1
+    iam = single(lines(panel), "pvIAM")
+    for (ports, layout), devices in groupby(_layouts(model)):
+        quantity = sum(1 for _ in devices)
+        trackers = Counter(key for key, parallel in layout)
+        identifiers = {key: index for index, key in enumerate(trackers, start)}
+        shared = len(identifiers) > 1
+        parent = 0 if shared else start
+        nodes.extend(["InverterNode Start;", f"  NElements={quantity}", f"  SubArrayId={parent}",
+                      f"  SubArrayName=Field {parent}", "  Children=Start"])
+        for (key, parallel), repeats in groupby(layout):
+            branch = _branch(identifiers[key], parallel, sum(1 for _ in repeats), ports == 1)
+            nodes.extend(_nested(branch, 4))
+        nodes.extend(["  Children=End", "InverterNode End;"])
+        for key, identifier in identifiers.items():
+            plane, module, series = key
+            orientation = orientations[plane]
+            strings = quantity * sum(size for kind, size in layout if kind == key)
+            channels = 1 if ports == 1 else quantity * trackers[key]
+            arrays.extend(_subarray(identifier, orientation, series, strings, quantity, channels,
+                                    start if shared else -1, rating / ports, fields[orientation - 1], iam))
+        start += len(identifiers)
     return ["  PVObject_PVMainArray=pvMainArray", "    Flags=$00100400", "  Flags2=$082A", "  UFactor=20.0",
             "  Alpha=0.9", "  UFAverEffic=18.4", "  MVNbTransfos=1", "  UseSpectralCorr=False",
-            *_circuit(devices, parallel.pop()), "  SubArrays=Start", "    PVObject_=pvSubArray", "      Comment=Fixed",
-            "      Version=8.1.7", "      Flags=$001A0002", "      Flags2=$0020", "      SubArrayId=1",
-            "      PVModule=Panel.PAN", "      GInverter=Grid.OND", f"      NModSerie={series.pop()}",
-            f"      NStringCh={len(strings)}", f"      NStrOrient1={len(strings)}", "      NoOrientation=1",
-            f"      NInverter={devices}", "      NInvMPPT=1", "      SEIsHeterogeneousString=False,",
-            "      PowerSharingInverterId=-1", f"      PNomAC_InMPPT={rating:.2f}", "      PQualityModU=0.00",
-            "      PQualityModI=0.00", "      PQualityModP=0.00", f"      PMismMPP={field.mismatch * 100:.2f}",
+            *_circuit(nodes), "  SubArrays=Start", *arrays, "  EndTags", "  End of PVObject pvMainArray"]
+
+
+def _subarray(identifier, orientation, series, strings, devices, channels, sharing, rating, field, iam):
+    flags = "$001A0402" if sharing >= 0 else "$001A0002"
+    mismatch = Decimal(str(field.mismatch)) * 100
+    wiring = Decimal(str(field.wiring_loss)) * 100
+    return ["    PVObject_=pvSubArray", f"      Comment=Field {identifier}",
+            "      Version=8.1.7", f"      Flags={flags}", "      Flags2=$0020", f"      SubArrayId={identifier}",
+            "      PVModule=Panel.PAN", "      GInverter=Grid.OND", f"      NModSerie={series}",
+            f"      NStringCh={strings}", f"      NStrOrient1={strings}", f"      NoOrientation={orientation}",
+            f"      NInverter={devices}", f"      NInvMPPT={channels}", "      SEIsHeterogeneousString=False,",
+            f"      PowerSharingInverterId={sharing}", f"      PNomAC_InMPPT={rating:.6f}", "      PQualityModU=0.00",
+            "      PQualityModI=0.00", "      PQualityModP=0.00", f"      PMismMPP={mismatch:f}",
             "      PMismUFixe=2.50", "      LIDLoss=0.00", "      LightSoaking=0.00", "      RSCablageCh=0.000",
-            f"      RSCablagePC={field.wiring_loss * 100:.2f}", "      VDiodeSerie=0.00", "      PVObject_IAM=pvIAM",
-            *_nested(single(lines(panel), "pvIAM"), 8), "      End of PVObject pvIAM",
+            f"      RSCablagePC={wiring:f}", "      VDiodeSerie=0.00", "      PVObject_IAM=pvIAM",
+            *_nested(iam, 8), "      End of PVObject pvIAM",
             "      WiringResistance=TWiringResistance", "        TypeLayout=1", "        TypeMetal=1",
             "        NGroupS=1", "        NGroupP=1", "        NChamp=1", "        Resistivity=18.800",
-            f"        TargetLoss={field.wiring_loss}", "        NoSect=1,1,1,", "      EndTags",
-            "      ACWireNoSect=0", "      ACWireLength=0.0", "    End of PVObject pvSubArray", "  EndTags",
-            "  End of PVObject pvMainArray"]
+            f"        TargetLoss={Decimal(str(field.wiring_loss)):f}", "        NoSect=1,1,1,", "      EndTags",
+            "      ACWireNoSect=0", "      ACWireLength=0.0", "    End of PVObject pvSubArray"]
 
 
-def _table(index, origin, field, panel):
+def _table(index, orientation, origin, field, panel):
     point = ",".join(f"{coordinate:.6f}" for coordinate in origin)
     return [f"      PVObject_{index}=pvShdArrayTable", "        Version=8.1.7", "        Flags=$02200024",
             f"        NoObjCreated={index + 1}", "        NPElemRes=10", "        ColorTechn=$00FF0000",
             "        ColorSurf=$00FF9999", "        ColorBord=$00505050", f"        DOrigine={point}",
-            f"        DInclin={field.tilt_deg:.6f}", "        BaseSlope=0.000000", f"        DAzimut={field.azimuth_deg:.6f}",
-            "        Source=osPVCollada", "      NElemChamps=1", "      NoOrient=1",
-            f"      PanneauPVName={panel};{field.module_width_m:g};{field.module_length_m:g}",
+            f"        DInclin={_angle(field.tilt_deg)}", "        BaseSlope=0.000000", f"        DAzimut={_angle(field.azimuth_deg)}",
+            "        Source=osPVCollada", "      NElemChamps=1", f"      NoOrient={orientation}",
+            f"      PanneauPVName={panel};{field.module_width_m:.15g};{field.module_length_m:.15g}",
             "      ModSpacingX=0.000", "      ModSpacingY=0.000", f"      NModInHeight={field.rows}",
             f"      NModInWidth={field.columns}", "      ModuleOrient=moPortrait",
             f"        LongShed={field.columns * field.module_width_m:.6f}",
@@ -97,45 +151,83 @@ def _table(index, origin, field, panel):
             "      TypeOrigine=1", "      End of PVObject pvShdArrayTable"]
 
 
-def _scene(origins, field, panel):
+def _scene(groups, fields, panel):
     require(re.fullmatch(r"[\w. -]+", panel), "invalid scene component name")
-    tables = [line for index, origin in enumerate(origins, 1) for line in _table(index, origin, field, panel)]
-    objects = ",".join(str(index + 2) for index in range(len(origins)))
+    tables, objects = [], []
+    for orientation, (origins, field) in enumerate(zip(groups, fields, strict=True), 1):
+        for origin in origins:
+            tables.extend(_table(len(objects) + 1, orientation, origin, field, panel))
+            objects.append(str(len(objects) + 2))
     return ["  PVObject_Ombrage=pvShading", "    Comment=Survey", "    Flags=$20000100", "    Precision=1",
             "    FracOmbreMod=1.000", "    FracOmbreThin=0.400", "    DisplayedRef=refGeographical",
-            f"    ListeObjets, list of={len(origins)} TShdObject", *tables, "    End of ListeObjets",
+            f"    ListeObjets, list of={len(objects)} TShdObject", *tables, "    End of ListeObjets",
             "    ObjectsGroups, list of=1 TGroupeObjetsOmbrage", "      ObjectsGroup=1",
             "        PVObject_=pvShdObjectGroup", "          Comment=Survey", "          Version=8.1.7",
-            "          Flags=$00", f"          Objects={objects},", "        End of PVObject pvShdObjectGroup",
+            "          Flags=$00", f"          Objects={','.join(objects)},", "        End of PVObject pvShdObjectGroup",
             "    End of List ObjectsGroups", "  End of PVObject pvShading"]
 
 
-def _variant(site, meteo, field, array, scene):
+def _orientation(index, field):
+    return ["    PVObject_=pvOrient", f"      Comment=Field {index}", "      Version=8.1.7", "      Flags=$00",
+            f"    NoOrient={index}", "    FieldType=FixedPlane", f"    FieldTilt={_angle(field.tilt_deg)}",
+            f"    FieldAzim={_angle(field.azimuth_deg)}", "    BaseSlope=0.0", "    UsesTiltAver=False",
+            "    UsesAzimAver=False", "    UsesSlopeAver=False", "    BTNoTrackers=-1,-1,", "    End of TOrientGroup"]
+
+
+def _variant(site, meteo, fields, array, scene, limit):
+    orientations = [row for index, field in enumerate(fields, 1) for row in _orientation(index, field)]
+    control = ["    Flags=$00"] if limit is None else ["    Flags=$05000000", f"    PLimGrid={Decimal(str(limit)):f}"]
     return _encoded(["PVObject_=pvVCalcul", "  Comment=Fixed field", "  Version=8.1.7", "  Flags=$00100001",
                      "  SystemKindCustom=False", "  PRCorrTemp=False", "  PVObject_SiteSimul=pvSite",
-                     *_nested(site, 4), "  End of PVObject pvSite", *meteo, "  Orientations, list of=1 TOrientGroup",
-                     "    PVObject_=pvOrient", "      Comment=Fixed", "      Version=8.1.7", "      Flags=$00",
-                     "    NoOrient=1", "    FieldType=FixedPlane", f"    FieldTilt={field.tilt_deg:.2f}",
-                     f"    FieldAzim={field.azimuth_deg:.2f}", "    BaseSlope=0.0", "    UsesTiltAver=False",
-                     "    UsesAzimAver=False", "    UsesSlopeAver=False", "    BTNoTrackers=-1,-1,",
-                     "    End of TOrientGroup", "  End of Orientations", "  PerezUsedInSimul=True",
+                     *_nested(site, 4), "  End of PVObject pvSite", *meteo,
+                     f"  Orientations, list of={len(fields)} TOrientGroup", *orientations,
+                     "  End of Orientations", "  PerezUsedInSimul=True",
                      "  TranspositionAlgorithm=CircSolSeparate", "  ACLossesRef=STC", *array,
-                     "  PVObject_System=pvSystem", "    Flags=$00", "    SystemType=Grid", "  End of PVObject pvSystem",
+                     "  PVObject_System=pvSystem", *control, "    SystemType=Grid", "  End of PVObject pvSystem",
                      *scene, "End of PVObject pvVCalcul"])
 
 
+def _verify_table(table, point, index, plane, survey, module):
+    require(count(table, "NoOrient") == index and number(table, "DInclin") == Decimal(str(plane.tilt_deg))
+            and number(table, "DAzimut") == Decimal(str(plane.azimuth_deg)), "saved table orientation mismatch")
+    require(value(table, "DOrigine") == ",".join(f"{coordinate:.6f}" for coordinate in point), "table moved")
+    width, length = survey["module_width_m"], survey["module_length_m"]
+    require(value(table, "PanneauPVName") == f"{module};{width:.15g};{length:.15g}"
+            and value(table, "ModuleOrient") == "moPortrait", "saved table module mismatch")
+    require(count(table, "NModInHeight") == survey["rows"] and count(table, "NModInWidth") == survey["columns"]
+            and value(table, "LongShed") == f"{survey['columns'] * width:.6f}"
+            and value(table, "LargShed") == f"{survey['rows'] * length:.6f}", "saved table dimensions mismatch")
+    require(count(table, "NElemChamps") == count(table, "TypeOrigine") == 1
+            and all(number(table, key) == 0 for key in ("ModSpacingX", "ModSpacingY", "BaseSlope")),
+            "unexpected table placement or spacing")
+
+
 def verify_scene(variant, scene, model, origins):
-    rows = single(lines(variant), "pvShading")
+    body = lines(variant)
+    _orientations(model, body)
+    _check_limit(own_fields(single(body, "pvSystem")), model.spec.intent.export_limit_kw)
+    rows = single(body, "pvShading")
     require(rows == single(lines(scene), "pvShading"), "saved scene differs from bound SHD")
     tables = blocks(rows, "pvShdArrayTable")
-    plane, = model.spec.planes
-    total = 0
-    for table, point in zip(tables, origins, strict=True):
-        require(count(table, "NoOrient") == 1 and float(number(table, "DInclin")) == plane.tilt_deg
-                and float(number(table, "DAzimut")) == plane.azimuth_deg, "saved table orientation mismatch")
-        require(value(table, "DOrigine") == ",".join(f"{coordinate:.6f}" for coordinate in point), "table moved")
-        total += count(table, "NModInHeight") * count(table, "NModInWidth")
-    require(total == model.spec.intent.module_count, "saved scene module count mismatch")
+    planes = model.spec.planes
+    groups = (origins,) if len(planes) == 1 else origins
+    require(sum(map(len, groups)) == len(tables) and value(rows, "ListeObjets, list of") == f"{len(tables)} TShdObject",
+            "saved scene table count mismatch")
+    inventory = Counter()
+    for string in model.spec.wiring.topology.strings:
+        inventory[string.plane_id] += string.module_count
+    module, = {item.module_model for item in model.spec.wiring.topology.strings}
+    cursor = 0
+    for index, (plane, points) in enumerate(zip(planes, groups, strict=True), 1):
+        survey = json.loads(model.spec.ledger.cite(plane.geometry_fact_id, "geometry").normalized)
+        require(len(points) * survey["columns"] * survey["rows"] == inventory[plane.plane_id],
+                "saved scene module count mismatch")
+        for point in points:
+            require(count(tables[cursor], "NoObjCreated") == cursor + 2, "saved table identity mismatch")
+            _verify_table(tables[cursor], point, index, plane, survey, module)
+            cursor += 1
+    objects = ",".join(str(index + 2) for index in range(cursor)) + ","
+    require(value(single(rows, "pvShdObjectGroup"), "Objects") == objects, "saved scene group mismatch")
 
 
 @dataclass(frozen=True)
@@ -151,13 +243,26 @@ class Compilation:
 
 def compile_field(model, field, origins, station, weather, met, sit, panel, inverter, *, parent_variant=None):
     site = single(lines(sit), "pvSite")
+    require(bool(parent_variant) == (model.spec.parent is not None), "missing or unexpected parent variant")
+    require(digest(met) == model.spec.intent.weather_sha256, "weather changed after solving")
     require(value(site, "Site") == model.spec.intent.site == station.site, "unrelated site")
     require(len(weather.timestamps_utc) == 8760 and weather.cadence_seconds == 3600, "annual hourly inputs required")
     output = OutputContract(digest(met), model.required_observations, "gregorian", weather.timestamps_utc[0],
                             weather.cadence_seconds, len(weather.timestamps_utc), weather.wind_m_s is not None)
     rating = number(lines(inverter), "PNomConv")
-    scene = _scene(origins, field, model.spec.wiring.topology.strings[0].module_model)
-    variant = _variant(site, _meteo(met, station, weather), field, _array(model, field, rating, panel), scene)
+    require(rating > 0, "invalid nominal inverter power")
+    require({device.mppt_count for device in model.inverters} == {count(lines(inverter), "NbMPPT")},
+            "physical MPPT count differs from OND")
+    fields = (field,) if len(model.spec.planes) == 1 else field
+    groups = (origins,) if len(model.spec.planes) == 1 else origins
+    for plane, survey in zip(model.spec.planes, fields, strict=True):
+        citation = model.spec.ledger.cite(plane.geometry_fact_id, "geometry")
+        require(canonical_bytes(survey).decode() == citation.normalized, "survey changed after solving")
+    require({item.kind: item.sha256 for item in model.spec.equipment} ==
+            {"module": digest(panel), "inverter": digest(inverter)}, "component changed after solving")
+    limit = model.spec.intent.export_limit_kw
+    scene = _scene(groups, fields, model.spec.wiring.topology.strings[0].module_model)
+    variant = _variant(site, _meteo(met, station, weather), fields, _array(model, fields, rating, panel), scene, limit)
     verify_scene(variant, _encoded(scene), model, origins)
     assets = [("PRJ", "Field.PRJ", _project(site)), ("variant", "Field.VC1" if parent_variant else "Field.VC0", variant),
               ("PAN", "Panel.PAN", panel), ("OND", "Grid.OND", inverter), ("MET", "Station.MET", met),

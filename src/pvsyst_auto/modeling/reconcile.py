@@ -88,10 +88,11 @@ def _provenance(batch, active, intent):
 
 def _applicable(facts, intent):
     planes = {plane.plane_id for plane in intent.planes}
+    named = any(fact.field == "candidate" and fact.applicability == intent.scope for fact in facts)
     for fact in facts:
         if fact.scope in ("project", "commercial") and fact.applicability != intent.scope:
             continue
-        if fact.scope == "plane" and planes and fact.applicability not in planes:
+        if not named and fact.scope == "plane" and planes and fact.applicability not in planes:
             require(fact.fact_id not in intent.authority_ids, "roof authority does not cover plane")
             continue
         yield fact
@@ -120,7 +121,7 @@ def _wiring_disputes(facts):
             yield group
 
 
-def _groups(facts):
+def _groups(facts, purpose):
     disputed = set()
     emitted = set()
     for group in _wiring_disputes(facts):
@@ -131,11 +132,16 @@ def _groups(facts):
             yield group
     groups = defaultdict(list)
     singletons = defaultdict(list)
+    candidates = {(fact.applicability, fact.model_column) for fact in facts if fact.field == "candidate"
+                  and fact.model_column == "candidate=" + fact.normalized}
+    common_totals = {fact.applicability for fact in facts if fact.field == "total_quantity"
+                     and (fact.condition != "declared" or (fact.applicability, fact.model_column) not in candidates)}
     for fact in facts:
         if fact.fact_id in disputed:
             continue
-        installed_plane = fact.field in ("geometry", "roof_section") and fact.condition == "installed"
-        if fact.field in _SINGLETONS or installed_plane:
+        installed_plane = fact.field in ("geometry", "roof_section", "plane_origin") and fact.condition == "installed"
+        proposed_total = purpose != "as_built" and fact.field == "total_quantity" and fact.applicability not in common_totals
+        if (fact.field in _SINGLETONS and not proposed_total) or installed_plane:
             singletons[fact.field, fact.applicability].append(fact)
         else:
             groups[fact.context].append(fact)
@@ -174,12 +180,12 @@ def _conflict(group: list[CandidateFact], basis: str) -> ConflictRecord:
     return ConflictRecord(identity, code, ids, actions, remedy)
 
 
-def _resolve(facts, basis, choices):
+def _resolve(facts, basis, choices, purpose):
     latest = {choice.conflict_id: choice.candidate_id for choice in choices}
     resolved = {}
     conflicts = []
     holds = []
-    for group in _groups(facts):
+    for group in _groups(facts, purpose):
         if len(group) == 1:
             resolved[group[0].fact_id] = group[0]
             continue
@@ -295,7 +301,7 @@ def reconcile(batch: ExtractionBatch, intent: ReconciliationIntent, choices: tup
     facts = tuple(_applicable(active.facts, intent))
     ordered = tuple(sorted(facts, key=lambda fact: fact.fact_id))
     basis = fingerprint("choice-basis", active.sources, ordered, active.diagnostics, intent.purpose, intent.scope)
-    resolved, conflicts, restrictions = _resolve(facts, basis, choices)
+    resolved, conflicts, restrictions = _resolve(facts, basis, choices, intent.purpose)
     authority_ids = _authorities(intent, facts, resolved, conflicts)
     gaps = set(_missing_fields(intent, resolved, authority_ids))
     restrictions.extend(_gap_hold(field, intent, facts, active.sources) for field in gaps)
