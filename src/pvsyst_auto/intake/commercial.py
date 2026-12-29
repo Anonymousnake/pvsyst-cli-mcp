@@ -9,36 +9,75 @@ from .tokens import NUMBER, Token, cited, scaled
 
 
 PRICE_UNIT = re.compile(r'(currency|[A-Z]{3}|[$€£¢]|cents?)/(Wh|kWh|MWh)')
+CONTRACT = re.compile(r'signed (?:owner )?settlement (?:contract|agreement)\b', re.I)
+ACCOUNT_YEAR = re.compile(r'\bexclusive account\s*[:=]?\s*([\w.-]+),\s*effective\s+(\d{4})-01-01,\s*'
+                          r'full calendar year(?:\.|$)', re.I)
+
+
+def boundary(text):
+    if re.fullmatch(r'(?:(?:net )?(?:grid injection|grid export|revenue meter|metered injection) )?'
+                    r'\(?e grid\)?(?: only| at (?:the )?revenue meter)?', text):
+        return 'E_Grid'
+    if re.fullmatch(r'(?:(?:gross )?inverter (?:output|terminals) )?\(?eoutinv\)?(?: only)?', text):
+        return 'EOutInv'
+    raise ValueError('invalid settlement boundary')
+
+
+def deduction(text):
+    if re.fullmatch(r'(?:(?:service and )?losses (?:are )?)?(?:already )?included|deduct nothing|'
+                    r'no (?:further |additional )?deductions?|(?:service and losses|losses and service) included', text):
+        return 'included'
+    if re.fullmatch(r'(?:service is external to the native model[;,] )?deduct (?:external )?service(?: once (?:each|per) hour)?|'
+                    r'service is external to the native model[;,] deduct once each hour', text):
+        return 'deduct_external_service'
+    raise ValueError('clarify settlement deductions and inclusions')
 
 
 def settlement_terms(book, text):
     lines = [Token(line, f'line:{index}') for index, line in enumerate(text.splitlines(), 1)]
-    contracts = [line for line in lines if line.value.startswith('Signed owner settlement contract ')]
+    contracts = [line for line in lines if CONTRACT.match(line.value)]
     if len(contracts) != 1:
         return
     contract = contracts[0]
-    accounts = re.findall(r'Exclusive account ([\w.-]+), effective (\d{4})-01-01, full calendar year\.', contract.value)
+    accounts = ACCOUNT_YEAR.findall(contract.value)
     if len(accounts) != 1:
         book.issue(contract, 'missing_or_ambiguous_settlement_scope')
         return
     account, period = accounts[0]
     column = f'account={account}|period={period}'
     for line in lines:
-        for field, value, clause in _instructions(line.value):
-            book.add(cited(line.part(clause), contract), field, value, 'declared', 'commercial', book.project, column)
+        try:
+            for field, value, clause in _instructions(line.value):
+                book.add(cited(line.part(clause), contract), field, value, 'declared', 'commercial', book.project, column)
+        except ValueError as error:
+            book.issue(line, str(error))
 
 
 def _instructions(text):
-    boundaries = {'inverter output (EOutInv)': 'EOutInv', 'grid injection (E_Grid)': 'E_Grid'}
-    for description, channel in boundaries.items():
-        clause = f'Settlement boundary: {description}. Use {channel} only'
-        if text.startswith(clause):
-            yield 'settlement_boundary', channel, clause
-    terms = {'Service and losses are already included; deduct nothing.': 'included',
-             'Service is external to the native model; deduct once each hour.': 'deduct_external_service'}
-    for clause, value in terms.items():
-        if clause in text:
-            yield 'settlement_deduction', value, clause
+    instruction = re.match(r'settlement boundary\s*[:=]\s*([^.]+)\.\s*use (E_Grid|EOutInv) only(?=\.|$)', text, re.I)
+    if instruction:
+        channel = boundary(Token(instruction[1], 'boundary').key)
+        require(channel.casefold() == instruction[2].casefold(), 'contradictory settlement boundary')
+        yield 'settlement_boundary', channel, instruction[0]
+    for sentence in re.split(r'(?<=\.)\s+', text):
+        clause = sentence.removesuffix('.')
+        if re.match(r'(?:service (?:and losses|is external)|deduct |no (?:further )?deductions?)\b', clause, re.I):
+            phrasing = Token(clause, 'deduction').key
+            if phrasing.endswith('; deduct nothing'):
+                phrasing = phrasing.removesuffix('; deduct nothing')
+            yield 'settlement_deduction', deduction(phrasing), sentence
+
+
+def energy_price(number, unit, currency=None):
+    price = re.fullmatch(r'(?:(?P<iso>[A-Z]{3})\s*)?(?P<cents>cents?|¢)?/(?P<energy>Wh|kWh|MWh)', unit)
+    require(price, 'incompatible_units: require ISO currency per unit energy')
+    iso = price['iso'] or currency
+    require(iso and re.fullmatch(r'[A-Z]{3}', iso), 'missing ISO currency for energy price')
+    require(not currency or currency == iso, 'conflicting invoice currency')
+    exponent = {'Wh': 3, 'kWh': 0, 'MWh': -3}[price['energy']] - (2 if price['cents'] else 0)
+    value = scaled(number, f'1e{exponent}')
+    require(value >= 0, 'negative tariff not supported')
+    return value, iso
 
 
 def tariff(raw, units, heading, period):
