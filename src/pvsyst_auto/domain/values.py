@@ -72,6 +72,8 @@ def _shape(expected):
 
 def _variant(args, value, decoding):
     for option in args:
+        if get_origin(option) is tuple and type(value) is (list if decoding else tuple):
+            return _convert(option, value, decoding)
         if decoding and type(value) is dict and getattr(option, "__name__", None) == value.get("type"):
             return _convert(option, value, True)
         if type(value) is option or (get_origin(option) in (Annotated, Literal) and value is not None):

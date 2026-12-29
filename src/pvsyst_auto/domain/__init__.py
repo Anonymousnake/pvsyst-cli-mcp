@@ -4,12 +4,13 @@ import json
 
 from .evidence import (
     FIELD_SPECS, CandidateFact, ConflictRecord, Derivation, EvidenceChoice, EvidenceInput,
-    EvidenceLedger, FieldSpec, Source,
+    EvidenceLedger, ExtractionBatch, FieldSpec, Source,
 )
 from .execution import (
     Attempt, Dependency, IntervalReadback, IntervalSeries, LossObservation, NativeExecutionPlan,
     NativeReceipt, OutputContract, Runtime, SavedModel, VerificationFinding,
 )
+from .observations import LoadSeries, NativeComponentSnapshot, NativeField, WeatherSeries
 from .physical import (
     AuthorizedChange, ConstraintPolicy, Equipment, Finding, InstalledWiring, Inverter, Loss,
     ModelPlan, ParentLineage, PhysicalIntent, Plane, ProjectSpec, ProposedWiring, StringAssignment,
@@ -58,4 +59,5 @@ __all__ = (
     "PhysicalIntent", "Plane", "ProposedWiring", "StringAssignment", "Topology", "ZeroLossBasis",
     "Asset", "CandidatePlan", "NeedsVerification", "ReceiptBinding", "Recommended", "SealedRequest",
     "Settlement", "StudyPlan", "Tie", "Withheld", "Hold", "HoldSet", "Use",
+    "ExtractionBatch", "LoadSeries", "NativeComponentSnapshot", "NativeField", "WeatherSeries",
 )

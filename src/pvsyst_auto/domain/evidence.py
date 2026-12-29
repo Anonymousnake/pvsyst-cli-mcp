@@ -53,6 +53,12 @@ def _registry():
     declared = ("declared", "installed")
     project = ("project",)
     specs = (
+        FieldSpec("rated_power", "number", "W", 0, None, ("Pmax", "Pmpp"), ("module",),
+                  ("STC",), 0.01, "manufacturer"),
+        FieldSpec("operating_voltage", "number", "V", 0, None, ("Vmp", "Vmpp"), ("module",),
+                  ("STC", "operating"), 0.01, "manufacturer"),
+        FieldSpec("open_circuit_voltage", "number", "V", 0, None, ("Voc",), ("module",),
+                  ("STC",), 0.01, "manufacturer"),
         FieldSpec("operating_current", "number", "A", 0, None, ("Imp",), ("module", "mppt"),
                   ("STC", "operating"), 0.01, "manufacturer"),
         FieldSpec("short_circuit_current", "number", "A", 0, None, ("Isc",), ("module", "mppt"),
@@ -148,6 +154,20 @@ class CandidateFact(Value):
         spec.validate(self)
         if spec.value_type == "number":
             object.__setattr__(self, "normalized", finite_number(self.normalized))
+
+
+@dataclass(frozen=True, slots=True)
+class ExtractionBatch(Value):
+    sources: tuple[Source, ...]
+    facts: tuple[CandidateFact, ...]
+    diagnostics: tuple[str, ...] = ()
+
+    def _check(self):
+        require(self.sources, "missing sources")
+        object.__setattr__(self, "sources", _manifest(self.sources))
+        distinct((fact.fact_id for fact in self.facts), "facts", required=False)
+        revisions = {(source.source_id, source.revision) for source in self.sources}
+        require(all((fact.source_id, fact.revision) in revisions for fact in self.facts), "stale source")
 
 
 @dataclass(frozen=True, slots=True)
