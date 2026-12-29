@@ -73,6 +73,9 @@ def _study_fields():
         FieldSpec("capital_cost", "number", "currency", 0, None, (), commercial, declared, 0, "commercial"),
         FieldSpec("incremental_cost", "number", "currency", None, None, (), commercial, declared, 0, "commercial"),
         FieldSpec("annual_opex", "number", "currency/year", 0, None, (), commercial, declared, 0, "commercial"),
+        FieldSpec("incremental_opex", "number", "currency/year", None, None, (), commercial, declared, 0, "commercial"),
+        FieldSpec("quote_id", "text", "id", None, None, (), commercial, declared, 0, "commercial"),
+        FieldSpec("effective_date", "text", "date", None, None, (), commercial, declared, 0, "commercial"),
         FieldSpec("currency", "text", "ISO4217", None, None, (), commercial, declared, 0, "commercial"),
         FieldSpec("offer_status", "text", "state", None, None, (), commercial, declared, 0, "commercial"),
         FieldSpec("issue_date", "text", "date", None, None, (), commercial, declared, 0, "commercial"),
@@ -81,6 +84,23 @@ def _study_fields():
         FieldSpec("discount_rate", "number", "fraction", 0, None, (), commercial, declared, 0, "owner"),
         FieldSpec("study_years", "count", "year", 1, 100, (), commercial, declared, 0, "owner"),
         FieldSpec("degradation", "number", "fraction", 0, 1, (), commercial, declared, 0, "commercial"),
+        FieldSpec("tariff_escalation", "number", "fraction", -1, None, (), commercial, declared, 0, "owner"),
+        FieldSpec("opex_escalation", "number", "fraction", -1, None, (), commercial, declared, 0, "owner"),
+        FieldSpec("controller_limit", "number", "kW", 0, None, (), project, ("installed",), 0, "installer"),
+    )
+
+
+def _certificate_fields():
+    declared = ("declared",)
+    inverter = ("inverter",)
+    return (
+        FieldSpec("terminal_current", "number", "A", 0, None, (), inverter, declared, 0, "manufacturer"),
+        FieldSpec("terminal_short_circuit", "number", "A", 0, None, (), inverter, declared, 0, "manufacturer"),
+        FieldSpec("mppt_min_voltage", "number", "V", 0, None, (), inverter, declared, 0, "manufacturer"),
+        FieldSpec("mppt_max_voltage", "number", "V", 0, None, (), inverter, declared, 0, "manufacturer"),
+        FieldSpec("absolute_voltage", "number", "V", 0, None, (), inverter, declared, 0, "manufacturer"),
+        FieldSpec("cell_min_temperature", "number", "degC", -273.15, None, (), ("module",), declared, 0, "manufacturer"),
+        FieldSpec("cell_max_temperature", "number", "degC", -273.15, None, (), ("module",), declared, 0, "manufacturer"),
     )
 
 
@@ -89,6 +109,7 @@ def _registry():
     project = ("project",)
     specs = (
         *_study_fields(),
+        *_certificate_fields(),
         FieldSpec("rated_power", "number", "W", 0, None, ("Pmax", "Pmpp"), ("module",),
                   ("STC",), 0.01, "manufacturer"),
         FieldSpec("module_width", "number", "m", 0, None, ("width",), ("module",),
