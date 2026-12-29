@@ -35,6 +35,10 @@ pdf = ["pypdf>=5.0"]
 [project.scripts]
 pvsyst = "pvsyst_auto.bootstrap:main"
 pvsyst-mcp = "pvsyst_auto.bootstrap:mcp_main"
+pvsyst-cli-mcp = "pvsyst_auto.bootstrap:mcp_main"
+
+[project.entry-points."pvsyst_auto.native"]
+windows = "pvsyst_auto.native.engine:WindowsEngine"
 
 [project.urls]
 Homepage = "https://github.com/Anonymousnake/pvsyst-cli-mcp"

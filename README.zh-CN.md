@@ -1,142 +1,87 @@
 # PVsyst CLI MCP
 
-> **V2 开发分支（0.200.0），尚未发布。** 不兼容的变更见 [V2 设计约定](docs/v2/v2-contracts.md)。以下指南介绍已发布的 V1，不代表 V2 已实现的功能。
+[English](README.md) · **简体中文** · [从 v0.109.0 迁移](docs/v2/migration-guide.md) · [MIT 许可证](LICENSE)
 
-[![PyPI version](https://img.shields.io/pypi/v/pvsyst-cli-mcp.svg)](https://pypi.org/project/pvsyst-cli-mcp/)
-[![Python versions](https://img.shields.io/pypi/pyversions/pvsyst-cli-mcp.svg)](https://pypi.org/project/pvsyst-cli-mcp/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+**V2（0.200.0）仍在开发，尚未发布。** CLI 和 MCP 共用同一个研究服务。[V2 工程约定](docs/v2/v2-contracts.md)说明目标行为。已验证的功能与仍需验收的项目请查阅[能力清单](docs/v2/capability-ledger.json)。
 
-[English](README.md) | **简体中文** | [更新日志](CHANGELOG.md)
+PVsyst CLI MCP 将项目原始资料、物理模型、仿真回读和工程交付对应起来，便于另一位工程师独立复核。适用对象为 **固定倾角大型地面电站**和**常规工商业（C&I）屋顶光伏**。仅面向 Windows x64，直接调用 `PVsystCLI.exe`，不操作图形界面。原生仿真需要自行安装并授权使用 PVsyst 8；每次启动须获明确许可，同一 Windows 用户配置下同时只运行一个进程。
 
-Windows 下配合本地 PVsyst 8 使用的 **100% 纯无头化（Headless）** MCP 服务端与 Python 工程封装库（彻底移除 Win32 GUI 自动化）。一方面封装官方 `PVsystCLI.exe` 的仿真、气象转换与许可查询；另一方面内置**必选原生 Rust（`PyO3`/`abi3`/`rayon`）计算内核**（27 个核心引擎：流式 CSV 解析、8,760h 现货/分时储能 DP/LP、蒙特卡洛财务、3D SAH-BVH 阴影、DEM 地形场平与水文、中压潮流、AutoCAD R2000 `.DXF`/一次单线图、IEC 60076-7/61724-1/60287 与 ASCE 7-22）。
+## 从图纸到工程结论
 
-运行本项目需要本机已安装 PVsyst 并配置有效许可证。
+1. **竣工复原。** 记录图纸版次、设备表和逆变器台账出处，锁定实际组串和 MPPT 接线。接线记录缺失时应向现场核实，不能用优化结果代替实物接线。
+2. **新建设计。** 地面项目核对排间距和禁布区，屋顶项目核对可用坡面与遮挡物。按选定的 PAN、OND 文件校核电压、电流和逆变器分配。仅获准做敏感性分析的屋面假设不能用于推荐、施工或报价。
+3. **授权修订。** 更换逆变器时保留原方案，建立有独立标识的子方案，复核受影响的设备、接线和损耗。仅调整电价时，重新结算已验证的时序数据即可，无须重跑物理模型。
+4. **第三阶段（Phase 3）：按启动次数预算比选。** 先确定候选方案、排除依据、必要证据和原生仿真次数上限。初筛只安排核验顺序，不能直接定优。核对保存后的模型、时标、单位与覆盖率。证据不足、预算耗尽或差异无法区分时，不强行推荐。
+5. **可追溯交付与独立复算。** 将封存的研究记录、结论、输入依据、运行回执和原生文件打入同一 ZIP。保留已核验但未入选的方案；不得为仅做过初筛的方案生成运行记录。接收方先核对哈希和使用限制，再在干净的工作区独立复算。文件校验通过不等于复算通过。
 
-通过 `spec.iteration` 和 `spec.delivery_zip` [限定变量、比较实机方案并打包交付](docs/iteration.md)。
+可选的维护扩展仅包括基础交流或直流耦合储能（BESS，自发自用、分时削峰、容量扫描）和基础设备、电缆工程量清单（BOM），不承担电力交易策略或中压集电网设计。
 
-通过 `physical_layout`、`placement` 和 `routed_network` [完成屋面与地块排布、组串及线路损耗核算](docs/physical-design.md)。
+## Windows 快速开始
 
-通过 `spec.device_check` [验证组件和逆变器](docs/device-check.md)。先检查型号、来源和物理参数，再用隔离的 PVsyst 工程核对弱光、温度、电压电流和转换效率。
-
-通过 `spec.loss_model` [推算线阻并核验原生输出](docs/physical-effects.md)。屋面任务可按组件核对跨表串序和障碍物接触，结果工具可对照限发及回跟，分开报告无激发、缺少证据和原生响应异常。
-
-使用 `spec.network` [按分区求解接线](docs/physical-network.md)，核对多朝向组串、汇流箱、闲置端口、物理逆变器与表计覆盖范围。
-
-使用 `design_sources.inspect_only=true` [审阅工程资料包](docs/design-sources.md)。可按分区核对 Excel、单线图摘录和既有工程，补交资料后重新预检。
-
-[空间建模、气象与受控对照](docs/model-evidence.md)提供屋面分区、跟踪与双面回读、站方气象字典、计量范围、交流核账和灵敏度试验示例。早期工程如已配置低压线缆却出现全年零线损，请在新变体中重新应用线缆截面后核对。
-
-`pvsyst_simulate_design` 支持按已建电站接线生成固定阵列、逐月反照率和子阵等效电阻。使用预检返回的指纹约束正式仿真，核对保存值。见[固定阵列示例](docs/workflows-guide.md#明确接线的固定阵列)。
-
-[从规格书、设备表与单线图摘录提取设计参数](docs/design-sources.md)。使用 `pvsyst_suggest_sizing(wiring=...)` 核对锁定接线、每路电流和可用位置。
-
-## 常用任务入口
-
-| 要做的事 | 入口工具 | 详细文档 |
-|---|---|---|
-| 零模板执行固定倾角、地面棚架/跟踪器/东西双坡（3D 地块 / DXF / `.pvc` 显式 `subarrays` / KML·KMZ·GeoJSON `gis_name` / `auto_dem` / MV-HV 变压器）或离网光储柴（`scope="stand_alone"`），支持 WebGL2 3D 预览（`preview_html_name`）、AutoCAD `.DXF` 总平（`dxf_output_name`）、SVG/DXF 单线图（`sld_output_name`）与交直流线损闭环回填 | `pvsyst_suggest_sizing`、`pvsyst_simulate_design` | [单方案设计指南](docs/workflows-guide.md#1-单方案设计输入与全年流程) |
-| 基于规格书引用或原始 `datasheet_text`/`datasheet_name`（可选 `[pdf]` `pypdf` 及扫描件视觉接力）零模板合成 `.PAN`/`.OND`/`.BTR`（支持 `advanced_physics` 物理校准与 `.sources.json` 存证） | `pvsyst_list_components`、`pvsyst_build_sourced_component`、`pvsyst_update_component` | [规格书组件构建](docs/workflows-guide.md#2-基于规格书引用创建自定义-pan--ond--btr-组件) |
-| 拉取权威气象数据（`Open-Meteo ERA5`、`PVGIS v5.3 TMY`、`NASA POWER`）并一键制备 `.SIT`/`.MET`（`prepare=true`） | `pvsyst_resolve_location`、`pvsyst_acquire_weather`、`pvsyst_prepare_weather` | [气象制备指南](docs/workflows-guide.md#3-站点与标准逐时亚小时气象制备pvsyst_prepare_weather) |
-| 按计量点、时标和质量规则对比原生并网端、逆变器端或阵列直流端与实测电量 | `pvsyst_read_results(meter_comparison=...)` | [计量对比](docs/workflows-guide.md#计量对比) |
-| 构建 3D 住宅/工商业屋顶场景（支持 `auto_layout` 女儿墙/障碍物避让与自动编串）并跑 `linear` 或 `module_layout` 阴影仿真 | `pvsyst_run_house_task` | [住宅 3D 任务](docs/workflows-guide.md#4-住宅-3d-场景端到端任务pvsyst_run_house_task) |
-| 批量参数扫描（`use_cache=true`、`surrogate_top_k`）、损失链与 IEC 60076-7/61724-1 红黄灯体检以及有界 1 轮 A/B 自动纠偏 | `pvsyst_run_batch_sweep`、`pvsyst_diagnose_results`、`pvsyst_optimize_variant` | [工具参考](docs/tool-reference.md) |
-| 规划 TOU `PowerShift` 策略、配置原生 AC 耦合储能（直接返回 `battery_bank` 组串电压与 kWh）、寻优光储配容（`spot_dp`/`spot_rolling`/`analytical_dc_coupled`/离散 `.bess.json`）及可组合项目融资/蒙特卡洛/多路收益叠加 | `pvsyst_create_grid_storage_system`、`pvsyst_plan_tou_storage_schedule`、`pvsyst_optimize_bess_sizing`、`pvsyst_evaluate_economics` | [光储与经济性](docs/workflows-guide.md#5-ac-耦合光储工程pvsyst_run_engineering_task--engineering-storage) |
-| 一站式光伏/光储可研、生成中英双语 Plotly HTML + 可复算公式 `.xlsx` + 离线 WebGL2 MCP App 预览、多架构对比（`expert`）或存量电站改造与 ZIP 交付 | `pvsyst_run_feasibility_study`、`pvsyst_generate_report`、`pvsyst_export_engineering_delivery`、`pvsyst_project_handoff`、`pvsyst_run_engineering_task` | [工程修订与交付](docs/workflows-guide.md#6-多方案对比简报预审与工程交付打包) |
-
-服务默认仅注册 **8 个默认核心组共 24 个高频工具**（无损压缩后仅 ~42 KB / ~1.05 万 tokens，较 `v0.43` 降幅 `-89.3%`，深层结构可通过 `pvsyst://schemas/index` 与 `pvsyst://schemas/{schema_name}` 按需读取，运行时保持 100% Pydantic 强校验）。设 `PVSYST_TOOL_GROUPS=core` 加载 12 个超精简入口（~23 KB），设 `PVSYST_TOOL_GROUPS=all` 加载全部 **34 个工具**（~60 KB），或按需显式指定组名列表（如 `setup,projects,components,weather,storage,simulation,results,engineering,expert`）。详见[工具参考](docs/tool-reference.md)。
-
-## 安装与环境准备
-
-环境要求：Windows、Python 3.10+、本机已安装 `PVsystCLI.exe`（已在 8.0.6、8.1.6、8.1.7 验证）。可选扩展：`pip install "pvsyst-cli-mcp[geo]"`（`rasterio` 读取 GeoTIFF 高程）、`pip install "pvsyst-cli-mcp[pdf]"`（`pypdf` 解析 PDF 规格书）。
+Windows x64 的 `cp310-abi3` wheel 已包含 Rust 内核。持续集成的目标环境为 CPython 3.10 和 3.12。取得已开放 V2 入口并通过验证的安装包后，在 wheel 所在目录打开 PowerShell：
 
 ```powershell
-# 推荐：PyPI 预编译 cp310-abi3 轮子已内置 Rust _core_rs，无需本地安装 Rust 工具链
-pip install pvsyst-cli-mcp
-
-# 或使用 uvx 免安装直接运行
-uvx --from pvsyst-cli-mcp pvsyst-mcp
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install ".\pvsyst_cli_mcp-0.200.0-cp310-abi3-win_amd64.whl[pdf]"
+pvsyst status
+pvsyst catalog --kind components
+pvsyst inspect --sources survey.txt --project campus
 ```
 
-从源码构建（`pip install -e .`）使用 `maturin`，需要安装稳定版 Rust 工具链（`rustup`）。
+不需要用 `pypdf` 提取 PDF 文字层时，可省略 `[pdf]`。使用 MCP 时，将客户端启动命令设为同一环境中的 `pvsyst-mcp`。请勿直接提交旧版请求。
 
-## 接入 MCP 客户端
+`pvsyst-cli-mcp` 启动同一个标准输入输出服务，不增加工具。用 `PVSYST_WORKSPACE` 指定独立项目目录（默认为当前目录），CLI 和 MCP 应使用同一目录。输入和 ZIP 目标均使用相对路径。`.pvsyst` 保存证据绑定、原生输入和已完成的研究，不应作为交付包分发。非默认安装位置请用 `PVSYST_CLI` 指定已授权的 8.1.7.49382 可执行文件。状态查询不会启动 PVsyst 或检查许可证。
 
-```json
-{
-  "mcpServers": {
-    "pvsyst": {
-      "command": "uvx",
-      "args": ["--from", "pvsyst-cli-mcp", "pvsyst-mcp"],
-      "env": {
-        "PVSYST_CLI": "C:/Program Files/PVsyst8.1.7/PVsystCLI.exe",
-        "PVSYST_WORKSPACE": "C:/path/to/PVsyst8.1_Data"
-      }
-    }
-  }
-}
-```
+执行最后一条命令前，请创建内容为 `Site: Mesa` 的 `survey.txt`。设计时提交 `*.packet.json`，包含 `scope` 及 `documents` 数组，每条记录形如 `{ "path": "Survey.txt", "kind": "text", "revision": "A" }`。提交测量资料、授权、已安装或拟建接线、PAN、OND、站点和逐时气象数据，完整示例见 `tests/support/plant.py`。预览时引用检查结果中的授权事实编号和项目范围。当前仅接通有据可查的固定式阵列流程；未支持的操作会返回阻断原因和处理建议。暂不推荐不代表模拟失败，CLI 退出码 3 不授权再次启动模拟。
 
-- **按需裁剪工具组**：默认暴露 **24 个核心工具**；设置 `"PVSYST_TOOL_GROUPS": "core"`（12 工具）、`"all"`（**34 个工具**）或显式逗号列表（`setup`、`projects`、`components`、`weather`、`storage`、`simulation`、`results`、`engineering`、`admin`、`expert`）。
-- **工作区隔离**：可选 `"PVSYST_STATE_DIR": "C:/path/to/pvsyst-mcp-state"` 将索引、扫描缓存与备份隔离到工作区外。
-- **协议资源与提示词**：内置 6 个标准工作流 Prompt、按需 Schema/工作区资源及 MCP App `ui://pvsyst/preview/latest`。首次连接建议先调用 `pvsyst_capabilities` 与 `pvsyst_license_info`。
+## 同一套接口，16 个工具
 
-见[工作区保护、平台支持与发布验证](docs/runtime.md)。
+MCP 和 `pvsyst <cmd>` 命令行共用同一套类型化请求和研究服务。默认 `tools/list` 完整响应按紧凑 UTF-8 JSON 计，目标 **≤ 30 KB**（30,000 字节），硬上限 32,000 字节，模式嵌套深度不超过 10。
 
-## 原生 Rust 性能概览
+| MCP | CLI 命令 | 用途 |
+|---|---|---|
+| `pv_status` | `status` | 检查运行环境、许可证和原生能力 |
+| `pv_catalog` | `catalog` | 查询项目、方案、站点和设备 |
+| `pv_inspect` | `inspect` | 核对资料出处、冲突、已保存状态和证据标识 |
+| `pv_component` | `component` | 制备和校核设备数据 |
+| `pv_weather` | `weather` | 获取、绑定并校验站点气象数据 |
+| `pv_load` | `load` | 将负荷时序对齐到研究时标 |
+| `pv_plan_design` | `plan-design` | 预览竣工复原或新建设计，检查可行性 |
+| `pv_plan_revision` | `plan-revision` | 预览相对基准方案的授权修改 |
+| `pv_plan_comparison` | `plan-comparison` | 确定候选集、核验要求和启动次数预算 |
+| `pv_run` | `run` | 授权单次运行未改动且不受预算约束的模型 |
+| `pv_execute` | `execute` | 按计划哈希批准并执行 |
+| `pv_job` | `job` | 查询进度、运行尝试和已用预算 |
+| `pv_results` | `results` | 读取观测值、诊断、使用限制和结论 |
+| `pv_price` | `price` | 按电价重新结算已核验的时段数据 |
+| `pv_export` | `export` | 打包已有研究，不重新仿真 |
+| `pv_verify` | `verify` | 审核资料、对照独立结果或申请隔离复算 |
 
-Windows x64 / Python 3.12 历史 `v0.16`–`v0.44` 纯 Python 基线与原生 Rust 实测对比（当前 Rust 必选内核基准可直接运行 `python scripts/benchmark.py`；Windows 实机 `PVsystCLI.exe 8.1.7` 8,760h 对标报告见 [docs/calibration-benchmark.md](docs/calibration-benchmark.md)；完整版本演进见 [CHANGELOG.md](CHANGELOG.md)）：
+**先审计划，再消耗启动次数。** 原始资料与已核验的 `evidence_id` 二选一。审阅 `pv_plan_*` 返回的预览，将原样的 `plan_sha256` 提交给 `pv_execute`。输入、授权或预算发生变化时须重新预览。只有未修改且不受预算约束的单次运行、明确授权的单次隔离复算可在预检后直接启动。受预算约束的任务和多次复算均须先批准计划。
 
-| 压测场景 | 旧纯 Python 基线 | 原生 Rust（`rayon`） | 提速 |
-|---|---:|---:|---:|
-| 全税务/贷款蒙特卡洛（5,000 次 × 20 年 + 龙卷风） | 16,872 ms | **10.9 ms** | **1,552×** |
-| 实景 3D SAH-BVH 阴影 + MPPT 聚类（100 台 × 720h） | 24,128 ms | **15.8 ms** | **1,528×** |
-| PVsyst 级 2D 近阴影因子表（30 台 + 264 天空/地面片） | 25,312 ms | **18.4 ms** | **1,378×** |
-| 前期光储多目标帕累托寻优（54 方案 × 25 年 × 8,760h） | 7,773 ms | **10.8 ms** | **718×** |
-| 8,760h IEC 60287 动态热载流与 25 年 TCO 选径（400 回路） | 50,187 ms | **104.0 ms** | **483×** |
-| 3D TIN 逐排场平土方与桩基 BOM（800 排 / 7,200 根桩） | 1,933 ms | **7.5 ms** | **259×** |
-| BESS Stage-1 36 方案寻优（15 分钟 / 35,040 行） | 16,115 ms | **66.4 ms** | **242×** |
-| 100 MW 中压潮流 + IEC 60909 短路（32 箱变 × 8,760h） | 1,021 ms | **6.3 ms** | **163×** |
-| `ComposPV/` 500 器件库并发冷扫描 | 2,603 ms | **50.4 ms** | **52×** |
-| SFI CSV 解析（8,760 × 25 冷跑）/ 列式缓存内存 | 1,374 ms / 7.5 MB | **126 ms / 1.7 MB** | **10.9× / -77%** |
+## 工程边界
 
-## 状态字段说明
-
-| 状态 / 标志 | 含义 |
+| 包 | 职责 |
 |---|---|
-| `ready` | `dry_run` 预检通过，未写盘且未调用 PVsyst |
-| `prepared` | 工程或输入文件已落盘，尚未跑仿真 |
-| `completed` + `native_consumption_verified=true` | PVsystCLI 仿真完成并通过时间轴、列与单位核验 |
-| `needs_review` | 流程完成但含需人工复核项（如自动选型假设、气象偏移或物理诊断提示） |
-| `blocked` / `failed` | 前置检查或 CLI 失败；查看 `issues` 后换新工程名重试 |
-| `confidence_tier` | 仿真后**结论可信度闸门**（`engineering_grade` / `preliminary_with_assumptions` / `blocked_diagnostic_only`） |
+| `domain` | 不可变记录、校验、标识和使用限制，仅依赖标准库 |
+| `intake` | 提取事实，保留出处、版次和单位 |
+| `modeling` | 核对证据，求解阵列几何、设备和接线 |
+| `native` | 编译输入、执行仿真、回读已保存模型和时序；`native.kernel` 连接 Rust 内核 |
+| `decision` | 方案初筛、用 Python 统一结算已核验的电量、出具唯一结论 |
+| `delivery` | 只读视图、渲染、清单、归档和完整性检查 |
+| `surface` | 类型化 MCP 工具与 CLI 命令 |
+| `extensions` | 可选的基础储能和工程量清单维护扩展，仅由 `bootstrap.py` 接入 |
 
-**如何读取推荐结果**　储能的 `best` 保留初筛结果。最终判断读取 `recommendation`、`verification_gate` 和 `executive_summary`。批扫需检查 `results_complete` 和 `recommendation_scope`，原生结果的结构校验不能单独证明每项参数都产生预期物理变化。详见[复核、续跑及计费说明](docs/decision-evidence.md)。
+`service.py` 编排研究流程，`verify.py` 独立重建证据和使用限制。七种不可变记录为 `EvidenceLedger`（事实与冲突）、`ProjectSpec`（物理意图）、`ConstraintPolicy`（授权与预算）、`ModelPlan`（求解后的方案）、`NativeReceipt`（实际运行回执）、`Adjudication`（唯一结论）和 `StudyArtifact`（封存的研究记录）。回执通过哈希绑定内容，不是数字签名。
 
-使用 `python -m pvsyst_auto.replay delivery.zip` 校验工程包。指定 `--cli` 与 `--workspace` 可在独立目录复算并网修订，也可用 `--reference-csv` 和 `--reference-build` 对照同构建的另一份原生结果。
+## 工程检查
 
-通过 `pvsyst_evaluate_economics` 的 `meter_settlement.dispatch`，可用同一份负荷和光伏出力生成无储能、仅光充、允许网充三种情景，按月核对电费。详见[电表、合同与账单示例](docs/decision-evidence.md#逐月复算工商业电费)。
+[代码规则](docs/v2/guardrails-policy.json)仅对文件长度作提示：不超过 1,200 行为正常，1,201–1,500 行提醒，超过 1,500 行建议复核，不单凭行数判失败。每个函数不得超过 **100 行或 25 个 AST 决策点**。私有模块总数不超过 **25**，准入清单只减不增，每个叶包最多一个，`domain` 和 `intake` 中不得存在私有模块。循环依赖、跨包导入私有模块、单行堆叠语句和无理由的转发链均会导致检查失败。发行版本由 Cargo 管理，内核 ABI 和工程规则独立版本化。
 
-## 目录结构
+在源码目录中使用 Python 3.12 进行离线检查：
 
-```text
-src/pvsyst_auto/
-├── api/          # MCP 服务注册、Prompt/Resource、Schema 压缩与 34 个工具入口
-├── workflows/    # 端到端业务流（设计、3D 地面、批处理、优化、住宅、Plotly/Excel 报告、交付打包）
-├── engineering/  # 工作区 PV/OND/BESS 自动选型、可信度闸门、容量预估、物理诊断与财务模型
-├── project/      # .PRJ/.VCx 解析、零模板合成器、双面模型、子阵电路树与朝向控制
-├── components/   # .PAN/.OND/.BTR/.GEN 管理、PDF/文本规格书解析与单二极管/Mode-1 零模板合成
-├── scene/        # .pvc/.pvc2/.dxf/GIS 解析、3D DEM 地形贴合、阴影与 AutoCAD DXF/SLD 导出
-├── energy/       # MV/HV 变压器、逐时负荷、AC 耦合储能、光谱/故障与并网限发
-├── weather/      # Open-Meteo ERA5 / PVGIS v5.3 TMY / NASA POWER 与亚小时 .SIT/.MET 制备
-├── native/       # PVsystCLI.exe 进程封装、私有桌面启动、列式 CSV 缓存与内置 BTR 档案
-├── _accel.py     # 必选 Rust `_core_rs` 原生计算核心加载器（含精确版本守卫）
-└── results.py    # 仿真结果 CSV 解析与逐时/亚小时指标汇总
-
-rust/pvsyst_core_rs/  # 必选 PyO3/abi3/rayon Rust 计算内核（27 个原生引擎模块）
+```powershell
+python scripts/arch_report.py
+python scripts/run_tests.py --suite unit --workers 1
 ```
-
-详细架构、功能矩阵及测试发版指南见 [docs/architecture.md](docs/architecture.md)、[docs/native-entry-map.md](docs/native-entry-map.md) 与 [docs/workflows-guide.md](docs/workflows-guide.md#7-测试ci-验证与发版)。
-
-## 许可证
-
-[MIT](LICENSE)。

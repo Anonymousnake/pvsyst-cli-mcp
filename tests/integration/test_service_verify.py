@@ -1,6 +1,7 @@
 """W3 service and receiver controls, with no licensed executable or user profile."""
 
 from dataclasses import replace
+from hashlib import sha256
 from io import BytesIO
 import json
 from pathlib import Path
@@ -9,11 +10,12 @@ import unittest
 from zipfile import ZipFile
 
 from pvsyst_auto import domain
-from pvsyst_auto.bootstrap import build_service
+from pvsyst_auto.bootstrap import build_operations, build_service
 from pvsyst_auto.decision import TariffSchedule
 from pvsyst_auto.delivery.archive import build_archive
 from pvsyst_auto.delivery.integrity import verify_archive
 from pvsyst_auto.native.engine import WindowsEngine
+from pvsyst_auto.surface import invoke
 from pvsyst_auto.verify import verify_study
 from tests.support.plant import components, documents
 
@@ -81,6 +83,72 @@ class ServiceVerificationTests(unittest.TestCase):
         rows = packet.document("weather").data.decode().splitlines()[1:]
         self.engine.stamps = tuple(row.partition(",")[0] for row in rows)
         return packet
+
+    def request(self, name, **parameters):
+        operations = build_operations(root=self.engine.workspace.parent, provider=self.engine)
+        result = invoke(operations, name, parameters)
+        self.assertNotIn(result["status"], ("error", "invalid"), result.get("message"))
+        return result
+
+    def write_packet(self, packet):
+        root = self.engine.workspace.parent
+        entries = []
+        for item in packet.documents:
+            (root / item.name).write_bytes(item.data)
+            entries.append(dict(path=item.name, kind=item.kind, revision=item.revision))
+        manifest = dict(scope=packet.scope, documents=entries)
+        (root / "study.packet.json").write_text(json.dumps(manifest), encoding="utf-8")
+        return root
+
+    def test_real_service_continues_across_independent_surface_instances(self):
+        packet = self.inspect(roof=True, sensitivity=True)
+        root = self.write_packet(packet)
+        inspected = self.request("pv_inspect", sources=["study.packet.json"])
+        self.assertEqual(inspected["evidence_id"], packet.evidence_id)
+        authority, = [item["fact_id"] for item in inspected["facts"] if item["field"] == "authorization"]
+        preview = self.request("pv_plan_design", case_id="campus", budget=1, purpose="design", family="ci_roof",
+                               authority_id=authority, evidence_id=packet.evidence_id)
+        self.assertEqual(preview["status"], "planned", preview.get("remedy"))
+        approval = dict(plan_sha256=preview["plan_sha256"], request_id="job-123")
+        self.assertEqual(self.request("pv_execute", plan_sha256="0" * 64)["status"], "blocked")
+        rates = root / "Rates.txt"
+        original = rates.read_bytes()
+        rates.write_bytes(original.replace(b"0.08", b"0.09"))
+        self.assertEqual(self.request("pv_execute", **approval)["status"], "blocked")
+        rates.write_bytes(original)
+        self.assertEqual(self.engine.starts, [])
+        completed = self.request("pv_execute", **approval)
+        self.assertEqual(completed["status"], "withheld", completed.get("remedy"))
+        self.assertEqual(self.request("pv_execute", **approval), completed)
+        self.assertEqual(self.request("pv_job", job_id="job-123"), completed)
+        self.assertEqual(self.request("pv_results", run_id=completed["run_id"])["holds"], completed["holds"])
+        self.check_handover(root, completed)
+        self.assertEqual((len(self.engine.starts), self.engine.conversions), (1, 1))
+        replay = dict(artifact="out.zip", mode="replay", run_id=completed["run_id"], request_id="receiver-1",
+                      allow_single_launch=True)
+        self.assertEqual(self.request("pv_verify", **dict(replay, run_id="0" * 64))["status"], "blocked")
+        self.assertEqual(len(self.engine.starts), 1)
+        verified = self.request("pv_verify", **replay)
+        self.assertEqual(verified["status"], "withheld", verified.get("remedy"))
+        self.assertEqual(verified["holds"], completed["holds"])
+        self.assertEqual(self.request("pv_verify", **replay), verified)
+        self.assertEqual((len(self.engine.starts), self.engine.conversions), (2, 1))
+
+    def check_handover(self, root, completed):
+        tariff = domain.canonical_bytes(TariffSchedule("USD", -420, 0.18, 0.12))
+        identity = sha256(tariff).hexdigest()
+        (root / "tariffs").mkdir()
+        (root / "tariffs" / f"{identity}.json").write_bytes(tariff)
+        priced = self.request("pv_price", run_id=completed["run_id"], tariff_id=identity)
+        self.assertEqual(priced["status"], "withheld", priced.get("remedy"))
+        self.assertNotEqual(priced["study_id"], completed["study_id"])
+        self.assertEqual(priced["run_id"], completed["run_id"])
+        exported = self.request("pv_export", study_id=priced["study_id"], destination="out.zip")
+        self.assertEqual(exported["status"], "ok", exported.get("remedy"))
+        audited = self.request("pv_verify", mode="audit", artifact="out.zip")
+        self.assertEqual(audited["outcome"], completed["outcome"])
+        self.assertEqual(audited["holds"], completed["holds"])
+        self.assertNotIn("selected_id", audited["outcome"])
 
     def test_source_approval_idempotency_export_and_tariff_only_reuse(self):
         packet = self.inspect(roof=True)

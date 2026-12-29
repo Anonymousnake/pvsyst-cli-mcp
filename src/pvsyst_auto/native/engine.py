@@ -1,5 +1,6 @@
 """Windows runtime and independent byte-level checks for a compiled field."""
 
+from functools import cached_property
 from pathlib import Path
 
 from ..domain import Runtime, fingerprint, require
@@ -45,8 +46,12 @@ class WindowsEngine:
     def __init__(self, executable: Path, workspace: Path, *, timeout=120):
         self.workspace = workspace.resolve()
         self.transport = PVsystCLI(executable.resolve(), timeout)
-        self.runtime = Runtime(digest(read_regular(self.transport.executable)), 1)
-        self.transport.validate(self.runtime)
+
+    @cached_property
+    def runtime(self):
+        runtime = Runtime(digest(read_regular(self.transport.executable)), 1)
+        self.transport.validate(runtime)
+        return runtime
 
     def convert(self, station, weather):
         series = normalize_weather(weather, latitude_deg=station.latitude, calendar="gregorian")

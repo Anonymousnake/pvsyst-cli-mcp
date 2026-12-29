@@ -1,23 +1,72 @@
 """Composition root for the product CLI and MCP server."""
 
+from importlib.metadata import PackageNotFoundError, distribution
+import os
+from pathlib import Path
+
 from .native.session import NativeProvider, NativeWorkspaceSession
 from .service import StudyService
 
 
+def maintenance_extension(name):
+    if name == "bess":
+        from .extensions import bess
+        return bess
+    if name == "bom":
+        from .extensions import bom
+        return bom
+    raise ValueError("unknown maintenance extension")
+
+
 def build_service(provider: NativeProvider, *, extensions=()) -> StudyService:
-    if extensions:
-        raise ValueError("no maintenance extensions are enabled")
+    enabled = {}
+    for name in extensions:
+        if name in enabled:
+            raise ValueError("duplicate maintenance extension")
+        enabled[name] = maintenance_extension(name)
 
     def sessions(inputs, *, case_id, budget, replay):
         backend = provider.backend(inputs, case_id=case_id, budget=budget, replay=replay)
         return NativeWorkspaceSession(backend)
 
-    return StudyService(provider, sessions)
+    return StudyService(provider, sessions, extensions=enabled)
 
 
-def main() -> None:
-    raise SystemExit("V2 foundation: the product CLI is not available yet.")
+class OfflineProvider:
+    """Allow source inspection without binding another installation's native runtime."""
+
+    def convert(self, station, weather):
+        raise ValueError("Install the V2 Windows wheel to prepare native inputs.")
 
 
-def mcp_main() -> None:
-    raise SystemExit("V2 foundation: the MCP server is not available yet.")
+def _provider(root):
+    try:
+        package = distribution("pvsyst-cli-mcp")
+    except PackageNotFoundError:
+        return OfflineProvider()
+    if Path(package.locate_file("pvsyst_auto/bootstrap.py")).resolve() != Path(__file__).resolve():
+        return OfflineProvider()
+    factory, = package.entry_points.select(group="pvsyst_auto.native", name="windows")
+    default = Path(os.environ.get("ProgramFiles", "")) / "PVsyst8.1.7" / "PVsystCLI.exe"
+    executable = Path(os.environ.get("PVSYST_CLI", default))
+    return factory.load()(executable, root / ".pvsyst" / "native")
+
+
+def build_operations(*, root=None, provider=None):
+    from .surface.operations import StudyOperations
+
+    workspace = Path(root or os.environ.get("PVSYST_WORKSPACE", ".")).resolve(strict=True)
+    service = build_service(provider if provider is not None else _provider(workspace))
+    return StudyOperations(service, workspace)
+
+
+def main() -> int:
+    from .surface.cli import main as cli
+
+    return cli(build_operations())
+
+
+def mcp_main() -> int:
+    from .surface.cli import main as cli
+
+    return cli(build_operations(), ("mcp-serve",))

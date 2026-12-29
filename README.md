@@ -1,142 +1,87 @@
 # PVsyst CLI MCP
 
-> **V2 development branch (0.200.0), not a release.** See the [V2 contracts](docs/v2/v2-contracts.md) for the breaking rewrite. The guide below describes the published V1 product, not the unfinished V2 runtime.
+**English** · [简体中文](README.zh-CN.md) · [Migration from v0.109.0](docs/v2/migration-guide.md) · [MIT license](LICENSE)
 
-[![PyPI version](https://img.shields.io/pypi/v/pvsyst-cli-mcp.svg)](https://pypi.org/project/pvsyst-cli-mcp/)
-[![Python versions](https://img.shields.io/pypi/pyversions/pvsyst-cli-mcp.svg)](https://pypi.org/project/pvsyst-cli-mcp/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+**V2 (0.200.0) is in development, not a published release.** The CLI and MCP server share one study service. The [V2 contract](docs/v2/v2-contracts.md) describes the target behavior; the [capability ledger](docs/v2/capability-ledger.json) distinguishes verified behavior from work still awaiting acceptance.
 
-**English** | [简体中文](README.zh-CN.md) | [Changelog](CHANGELOG.md)
+PVsyst CLI MCP connects project evidence to a PVsyst model, a checked simulation and a handover that another engineer can audit. It targets **fixed-tilt utility-scale ground arrays** and **conventional commercial and industrial (C&I) rooftops** on Windows x64. It uses the installed `PVsystCLI.exe`, not GUI automation. Native work requires your own licensed PVsyst 8 installation, explicit authorization and one running process per Windows profile.
 
-Local **100% headless** MCP server and Python engineering adapter for driving an installed copy of PVsyst 8 on Windows (zero Win32 GUI automation). It wraps `PVsystCLI.exe` for simulations, weather conversion, and license checks, backed by a **required native Rust (`PyO3`/`abi3`/`rayon`) calculation core** (27 engines covering CSV parsing, 8,760h spot/TOU BESS DP/LP, Monte-Carlo finance, 3D SAH-BVH shading, DEM TIN/grading/hydrology, MV load-flow, AutoCAD R2000 `.DXF`/SLD, IEC 60076-7/61724-1/60287, and ASCE 7-22).
+## From drawings to a decision
 
-You need your own PVsyst installation and license on the host machine.
+1. **Reconstruct an as-built plant.** Cite the drawing revision, equipment schedule and inverter register. Keep installed strings and MPPT connections fixed. A missing connection is a question for the site team, not permission to optimize the wiring.
+2. **Plan a new design.** Check row spacing and exclusions on the ground, or usable planes and obstructions on the roof. Check voltage, current and inverter assignments against the selected PAN and OND files. A study-only roof assumption cannot support a recommendation, construction or a quote.
+3. **Revise only what was authorized.** For an inverter replacement, preserve the original variant and identify the child model. Recheck the equipment, wiring and losses affected by the change. A tariff change alone needs repricing, not a new physical run.
+4. **Phase 3: compare within a launch budget.** Freeze the candidates, exclusions, evidence requirements and maximum native starts. Screening orders the work; it cannot pick a winner. Check the saved model, interval timestamps, units and coverage. Missing evidence, an exhausted budget or a tie may leave no recommendation.
+5. **Hand over and replay.** Export the sealed study, decision, cited inputs, receipts and native files in one ZIP. Include verified alternatives, not invented runs for screened options. A receiver first checks hashes and restrictions, then uses a clean workspace for independent replay. Matching file hashes alone do not prove that a simulation was reproduced.
 
-[Explore permitted design changes and package a verified run](docs/iteration.md) with `spec.iteration` and `spec.delivery_zip`.
+Optional maintenance extensions cover basic AC/DC battery energy storage (BESS), including self-consumption, time-of-use peak shaving and sizing sweeps, and a basic bill of materials (BOM) for equipment and cable quantities. They do not provide a trading strategy or medium-voltage network design.
 
-[Plan roof and ground arrays, physical strings and cable losses](docs/physical-design.md) with `physical_layout`, `placement` and `routed_network`.
+## Windows quickstart
 
-[Qualify an exact PAN/OND pair](docs/device-check.md) with an isolated native experiment and bind it to a design using `spec.device_check`.
-
-[Model losses and check native responses](docs/physical-effects.md) with `spec.loss_model`, `roof_evidence.string_routes` and `pvsyst_read_results.physical_effects`. Inspect the source of a resistance estimate, verify saved module assignments and compare a feature with a matched control.
-
-[Plan a physical network](docs/physical-network.md) with `spec.network` to connect multi-plane strings to physical inverters, inspect idle ports and check which meters cover an export.
-
-[Inspect project bundles](docs/design-sources.md) with `design_sources.inspect_only=true`. Review grouped workbooks, drawings, existing projects, conflicts and required inputs before running PVsyst.
-
-[Model evidence and controlled comparisons](docs/model-evidence.md) covers roof and ground readback, station CSV input, project and meter scope, AC reconciliation and optional sensitivity trials. For older low-voltage revisions, reapply the cable section to a new variant if the native loss was zero.
-
-Use `pvsyst_simulate_design` with `purpose="as_built"` to reconstruct fixed arrays with locked MPPT wiring, monthly albedo, and measured or declared subarray resistance. Pass the preflight `design_digest` back as `expected_design_digest`. [Wiring example](docs/workflows-guide.md#明确接线的固定阵列).
-
-[Reconstruct a design from labelled sources](docs/design-sources.md) or use `pvsyst_suggest_sizing(wiring=...)` to check constrained series, parallel and inverter counts.
-
-## Common workflows
-
-| What you want to do | Main entry point | Guide |
-|---|---|---|
-| Run zero-template fixed, ground sheds/tracker/dome (3D `site_polygon` / DXF / `.pvc` with explicit `subarrays` / KML·KMZ·GeoJSON `gis_name` / `auto_dem` / MV-HV `transformers`) or Stand-Alone off-grid PV+BESS+Genset (`scope="stand_alone"`), with optional WebGL2 3D preview (`preview_html_name`), AutoCAD `.DXF` GA (`dxf_output_name`), SVG/DXF SLD (`sld_output_name`), and closed-loop cabling backfill | `pvsyst_suggest_sizing`, `pvsyst_simulate_design` | [Single-design guide](docs/workflows-guide.md#1-单方案设计输入与全年流程) |
-| Synthesize `.PAN`/`.OND`/`.BTR` components from cited datasheet values or raw `datasheet_text`/`datasheet_name` (optional `[pdf]` `pypdf` + scanned-PDF vision handoff) with `advanced_physics` calibration and `.sources.json` provenance | `pvsyst_list_components`, `pvsyst_build_sourced_component`, `pvsyst_update_component` | [Sourced components](docs/workflows-guide.md#2-基于规格书引用创建自定义-pan--ond--btr-组件) |
-| Fetch hourly/TMY weather (`Open-Meteo ERA5`, `PVGIS v5.3 TMY`, `NASA POWER`) and prepare `.SIT`/`.MET` in one call (`prepare=true`) | `pvsyst_resolve_location`, `pvsyst_acquire_weather`, `pvsyst_prepare_weather` | [Weather preparation](docs/workflows-guide.md#3-站点与标准逐时亚小时气象制备pvsyst_prepare_weather) |
-| Compare native grid AC, inverter AC or array DC against an interval meter CSV with explicit time and quality rules | `pvsyst_read_results(meter_comparison=...)` | [Meter comparison](docs/workflows-guide.md#计量对比) |
-| Build a 3D house/C&I rooftop scene (`auto_layout` with parapets/obstacles & auto-stringing) and run annual `linear` or `module_layout` shading | `pvsyst_run_house_task` | [House task](docs/workflows-guide.md#4-住宅-3d-场景端到端任务pvsyst_run_house_task) |
-| Run parametric sweeps (`use_cache=true`, `surrogate_top_k`), diagnose loss chains + IEC 60076-7/61724-1 with red/yellow Verification Gates, and run bounded Diagnose → Patch → Re-simulate remediation | `pvsyst_run_batch_sweep`, `pvsyst_diagnose_results`, `pvsyst_optimize_variant` | [Tool reference](docs/tool-reference.md) |
-| Plan TOU `PowerShift` schedules, configure native AC-coupled storage (with explicit `battery_bank` pack voltage/kWh), optimize hybrid PV+BESS (`spot_dp`, `spot_rolling`, `analytical_dc_coupled`, discrete `.bess.json`), and evaluate composable project finance + Monte-Carlo + revenue stacking | `pvsyst_create_grid_storage_system`, `pvsyst_plan_tou_storage_schedule`, `pvsyst_optimize_bess_sizing`, `pvsyst_evaluate_economics` | [Storage & economics](docs/workflows-guide.md#5-ac-耦合光储工程pvsyst_run_engineering_task--engineering-storage) |
-| Run one-shot PV/PV+BESS feasibility studies, generate interactive Plotly HTML + live-formula `.xlsx` + offline WebGL2 MCP App preview, compare architectures (`expert`), or run brownfield revisions & ZIP delivery | `pvsyst_run_feasibility_study`, `pvsyst_generate_report`, `pvsyst_export_engineering_delivery`, `pvsyst_project_handoff`, `pvsyst_run_engineering_task` | [Engineering delivery](docs/workflows-guide.md#6-多方案对比简报预审与工程交付打包) |
-
-By default the server registers **24 core tools across 8 default groups** (~42 KB compact wire JSON Schema, `-89.3%` vs `v0.43`, backed by on-demand `pvsyst://schemas/index` & `pvsyst://schemas/{schema_name}` resources with 100% strict runtime Pydantic validation). Set `PVSYST_TOOL_GROUPS=core` for the ultra-lean 12-tool preset (~23 KB), `PVSYST_TOOL_GROUPS=all` for all **34 tools** (~60 KB), or an explicit comma-separated group list (`setup,projects,components,weather,storage,simulation,results,engineering,expert`). See [Tool reference](docs/tool-reference.md).
-
-## Installation
-
-Requirements: Windows with Python 3.10+, installed `PVsystCLI.exe` (tested on 8.0.6, 8.1.6, 8.1.7). Optional extras: `pip install "pvsyst-cli-mcp[geo]"` (GeoTIFF DEM via `rasterio`), `pip install "pvsyst-cli-mcp[pdf]"` (PDF datasheet extraction via `pypdf`).
+The distribution is a Windows x64 `cp310-abi3` wheel with the Rust kernel included. CI targets CPython 3.10 and 3.12. For a build with the V2 entry points enabled, open PowerShell in the directory containing the tested wheel:
 
 ```powershell
-# Recommended: precompiled cp310-abi3 wheels bundle Rust _core_rs (no Rust toolchain needed)
-pip install pvsyst-cli-mcp
-
-# Or zero-install via uvx
-uvx --from pvsyst-cli-mcp pvsyst-mcp
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install ".\pvsyst_cli_mcp-0.200.0-cp310-abi3-win_amd64.whl[pdf]"
+pvsyst status
+pvsyst catalog --kind components
+pvsyst inspect --sources survey.txt --project campus
 ```
 
-Building from source (`pip install -e .`) uses `maturin` and requires a stable Rust toolchain (`rustup`).
+Omit `[pdf]` if you do not need `pypdf` for text-layer extraction. For MCP, configure the client to launch `pvsyst-mcp` from the same environment. Do not send an unchanged V1 request to V2.
 
-## MCP client configuration
+`pvsyst-cli-mcp` also starts the same stdio server, not a second tool registry. Set `PVSYST_WORKSPACE` to a dedicated project directory (default: current directory). Keep the same workspace for CLI and MCP. Inputs and ZIP destinations are relative to it. The private `.pvsyst` subdirectory stores evidence bindings, native inputs and completed studies. Do not share it as a handover. Set `PVSYST_CLI` to the licensed 8.1.7.49382 executable if it is outside the default installation directory. Status does not test the license or launch PVsyst.
 
-```json
-{
-  "mcpServers": {
-    "pvsyst": {
-      "command": "uvx",
-      "args": ["--from", "pvsyst-cli-mcp", "pvsyst-mcp"],
-      "env": {
-        "PVSYST_CLI": "C:/Program Files/PVsyst8.1.7/PVsystCLI.exe",
-        "PVSYST_WORKSPACE": "C:/path/to/PVsyst8.1_Data"
-      }
-    }
-  }
-}
-```
+For a first inspection, create `survey.txt` containing `Site: Mesa` before the last command. For design, provide a `*.packet.json` with `scope` and a `documents` array of `{ "path": "Survey.txt", "kind": "text", "revision": "A" }` entries. Include the survey, authorization, installed or proposed wiring, PAN, OND, station and hourly weather; see `tests/support/plant.py` for complete examples. Use the returned authorization fact ID and scope in the preview. Only the source-bound fixed-field workflows are wired; unsupported actions return a blocking remedy. A withheld decision can still have a verified physical receipt; CLI exit code 3 does not authorize a retry.
 
-- **Tool group filtering**: default exposes **24 core tools**; set `"PVSYST_TOOL_GROUPS": "core"` (12 tools), `"all"` (**34 tools**), or a custom comma-separated list (`setup`, `projects`, `components`, `weather`, `storage`, `simulation`, `results`, `engineering`, `admin`, `expert`).
-- **Workspace isolation**: optional `"PVSYST_STATE_DIR": "C:/path/to/pvsyst-mcp-state"` redirects internal indices, sweep caches, and backups outside `PVSYST_WORKSPACE`.
-- **Protocol resources & prompts**: 6 built-in workflow prompts, on-demand schema/workspace resources, and MCP App `ui://pvsyst/preview/latest`. Run `pvsyst_capabilities` + `pvsyst_license_info` first.
+## One registry, 16 tools
 
-See [workspace protection, platform support and release checks](docs/runtime.md).
+MCP and the `pvsyst <cmd>` CLI use the same typed requests and study service. The complete default `tools/list` response targets **≤ 30 KB** (30,000 bytes of compact UTF-8 JSON); the hard limit is 32,000 bytes and schema depth is at most 10.
 
-## Native Rust performance highlights
+| MCP | CLI command | What to check or request |
+|---|---|---|
+| `pv_status` | `status` | Runtime, license and native capabilities |
+| `pv_catalog` | `catalog` | Projects, variants, sites and components |
+| `pv_inspect` | `inspect` | Source citations, conflicts, saved state and evidence IDs |
+| `pv_component` | `component` | Prepare and qualify equipment data |
+| `pv_weather` | `weather` | Acquire, bind and check site weather |
+| `pv_load` | `load` | Align demand intervals with the study clock |
+| `pv_plan_design` | `plan-design` | Preview reconstruction or new design and feasibility |
+| `pv_plan_revision` | `plan-revision` | Preview authorized changes to a baseline |
+| `pv_plan_comparison` | `plan-comparison` | Fix candidates, verification needs and launch budget |
+| `pv_run` | `run` | Authorize one unchanged, unbudgeted simulation |
+| `pv_execute` | `execute` | Approve the exact plan hash and start work |
+| `pv_job` | `job` | Check progress, attempts and budget used |
+| `pv_results` | `results` | Read observations, diagnostics, restrictions and decision |
+| `pv_price` | `price` | Apply tariffs to verified intervals |
+| `pv_export` | `export` | Package an existing study without rerunning it |
+| `pv_verify` | `verify` | Audit, compare a reference or request isolated replay |
 
-Historical `v0.16`–`v0.44` legacy pure-Python vs native Rust speedups measured on Windows x64 / Python 3.12 (run `python scripts/benchmark.py` to benchmark the current Rust-required core; live `PVsystCLI.exe 8.1.7` calibration report in [docs/calibration-benchmark.md](docs/calibration-benchmark.md); full release history in [CHANGELOG.md](CHANGELOG.md)):
+**Plan before spending a start.** Supply original sources or one validated `evidence_id`, not both. Review the `pv_plan_*` preview, then send its exact `plan_sha256` to `pv_execute`. Changes to inputs, authority or budget require a new preview. Only a single unchanged unbudgeted run or an explicitly authorized isolated single replay may launch directly after preflight. Budgeted work and multi-run replay always require approval of a plan.
 
-| Workload | Legacy Pure Python | Native Rust (`rayon`) | Speedup |
-|---|---:|---:|---:|
-| Bankable Monte-Carlo (5,000 trials × 20y + Tornado) | 16,872 ms | **10.9 ms** | **1,552×** |
-| Real-scene 3D SAH-BVH shading + MPPT clustering (100t × 720h) | 24,128 ms | **15.8 ms** | **1,528×** |
-| PVsyst-grade 2D Shading Factor Table (30t + 264 sky/gnd) | 25,312 ms | **18.4 ms** | **1,378×** |
-| Pre-design PV+BESS Pareto (54 cands × 25y × 8,760h) | 7,773 ms | **10.8 ms** | **718×** |
-| 8,760h IEC 60287 thermal cable power-flow & 25y TCO (400 feeders) | 50,187 ms | **104.0 ms** | **483×** |
-| 3D TIN terrain grading & pile BOM (800 rows / 7,200 piles) | 1,933 ms | **7.5 ms** | **259×** |
-| BESS Stage-1 36-cand sweep (15-min / 35,040 rows) | 16,115 ms | **66.4 ms** | **242×** |
-| 100 MW MV load-flow + IEC 60909 SC (32 TX × 8,760h) | 1,021 ms | **6.3 ms** | **163×** |
-| `ComposPV/` 500-component cold library scan | 2,603 ms | **50.4 ms** | **52×** |
-| SFI CSV parse (8,760 × 25 cold) / columnar cache RAM | 1,374 ms / 7.5 MB | **126 ms / 1.7 MB** | **10.9× / -77%** |
+## Engineering boundaries
 
-## Task statuses
-
-| Status / Flag | Meaning |
+| Package | Responsibility |
 |---|---|
-| `ready` | Dry-run preflight passed; no files written and PVsyst did not run |
-| `prepared` | Project or input files written to disk; simulation not yet run |
-| `completed` + `native_consumption_verified=true` | PVsystCLI ran and passed calendar, column, and unit verification |
-| `needs_review` | Finished with caveats to check (e.g., sizing assumptions, weather shifts, or diagnostic warnings) |
-| `blocked` / `failed` | Preconditions or CLI failed; inspect `issues` and retry under a new output name |
-| `confidence_tier` | Post-simulation **Conclusion Confidence Gate** (`engineering_grade` / `preliminary_with_assumptions` / `blocked_diagnostic_only`) |
+| `domain` | Immutable records, validation, identity and restrictions; standard library only |
+| `intake` | Extract facts with source locations, revisions and units |
+| `modeling` | Reconcile evidence and solve geometry, equipment and wiring |
+| `native` | Compile inputs, run PVsyst and read back saved state and intervals; `native.kernel` binds Rust |
+| `decision` | Screen candidates, settle verified energy in Python and issue one conclusion |
+| `delivery` | Read-only views, rendering, manifests, archiving and integrity checks |
+| `surface` | Typed MCP and CLI operations |
+| `extensions` | Opt-in maintenance BESS and basic BOM, connected only by `bootstrap.py` |
 
-**Interpreting recommendations**　Storage `best` retains the screening result. Use `recommendation`, `verification_gate` and `executive_summary` for decisions. Check `results_complete` and `recommendation_scope` for batch sweeps. Structural checks on native outputs alone cannot prove individual parameter effects. See [decision evidence and recovery](docs/decision-evidence.md).
+`service.py` coordinates studies. `verify.py` reconstructs the evidence and restrictions independently. The seven immutable records are `EvidenceLedger` (facts and conflicts), `ProjectSpec` (physical intent), `ConstraintPolicy` (authority and budget), `ModelPlan` (solved design), `NativeReceipt` (what actually ran), `Adjudication` (the sole decision) and `StudyArtifact` (the sealed study). A receipt binds hashes; it is not a digital signature.
 
-Check an engineering delivery with `python -m pvsyst_auto.replay delivery.zip`. Use `--cli` and `--workspace` for an isolated grid replay or `--reference-csv` and `--reference-build` for a same-build comparison.
+## Engineering checks
 
-For [meter settlement](docs/decision-evidence.md#逐月复算工商业电费), supply site load and PV data in `pvsyst_evaluate_economics` with `meter_settlement.dispatch`. Compare three monthly bills and reconcile itemized charges.
+The [guardrails](docs/v2/guardrails-policy.json) make file length advisory only: up to 1,200 lines is normal, 1,201–1,500 prompts a notice and over 1,500 prompts review. Each function must stay within **100 lines and 25 AST decisions**. At most **25 private modules** are permitted, only on a shrinking allowlist, at most one per leaf and none in `domain` or `intake`. Cycles, cross-package private imports, packed statements and unexplained forwarding chains fail CI. Cargo owns the distribution version; the kernel ABI and engineering rules are versioned independently.
 
-## Package layout
+For offline checks from a checkout, use Python 3.12:
 
-```text
-src/pvsyst_auto/
-├── api/          # MCP server setup, prompts/resources, schema compaction, 34 tool handlers
-├── workflows/    # End-to-end pipelines (design, 3D utility, batch sweep, optimize, house, reports, delivery)
-├── engineering/  # Workspace PV/OND/BESS selection, verification gate, sizing, diagnostics, economics
-├── project/      # .PRJ/.VCx parsing, zero-template synthesizer, bifacial, circuits, orientations
-├── components/   # .PAN/.OND/.BTR/.GEN store, datasheet PDF/text extractor, single-diode/Mode-1 synthesis
-├── scene/        # .pvc/.pvc2/.dxf/GIS parsers, 3D DEM TIN draping, shading & AutoCAD DXF/SLD builders
-├── energy/       # MV/HV transformers, loads, AC-coupled storage, spectral/outage models, grid limits
-├── weather/      # Open-Meteo ERA5, PVGIS v5.3 TMY, NASA POWER, sub-hourly CSV & .SIT/.MET conversion
-├── native/       # PVsystCLI.exe wrapper, private-desktop launcher, columnar CSV cache, builtin BTR specs
-├── _accel.py     # Required native Rust `_core_rs` loader with exact version guard
-└── results.py    # Result CSV parser and hourly/sub-hourly aggregation
-
-rust/pvsyst_core_rs/  # Required PyO3/abi3/rayon Rust engine (27 native modules)
+```powershell
+python scripts/arch_report.py
+python scripts/run_tests.py --suite unit --workers 1
 ```
-
-See [docs/architecture.md](docs/architecture.md), [docs/native-entry-map.md](docs/native-entry-map.md), and [docs/workflows-guide.md](docs/workflows-guide.md#7-测试ci-验证与发版) for architecture, feature coverage, and testing/release instructions.
-
-## License
-
-[MIT](LICENSE).

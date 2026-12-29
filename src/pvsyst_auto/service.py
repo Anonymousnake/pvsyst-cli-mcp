@@ -2,10 +2,16 @@
 
 from dataclasses import replace
 from hashlib import sha256
+from io import BytesIO
+import json
+from types import MappingProxyType
+from zipfile import ZipFile
 
 from . import decision, domain
 from .delivery.archive import build_archive
-from .intake.packet import Document, Inspection, inspect_documents
+from .delivery.integrity import verify_archive
+from .intake.packet import Document, Inspection, Station, inspect_documents
+from .intake.weather import extract_load
 from .modeling.project import approval, field_geometry, placement, solve
 from .native.session import NativeProvider, compile_native_plan, decode_component
 from .verify import verify_study as audit_study
@@ -14,10 +20,11 @@ from .verify import verify_study as audit_study
 class StudyService:
     """Coordinate source-bound studies without importing product surfaces."""
 
-    def __init__(self, provider: NativeProvider, sessions):
+    def __init__(self, provider: NativeProvider, sessions, *, extensions=None):
         domain.require(provider is not None and callable(sessions), "provider and session factory required")
         self.provider = provider
         self.sessions = sessions
+        self.extensions = MappingProxyType(dict(extensions or {}))
         self._inspections = {}
         self._components = {}
         self._stations = {}
@@ -44,6 +51,15 @@ class StudyService:
         snapshot = decode_component(payload, kind=component_kind)
         self._components[snapshot.sha256] = payload
         return snapshot
+
+    def prepare_weather(self, station, data):
+        site = domain.decode_value(Station, json.loads(station))
+        return self.prepare_series(data, utc_offset_minutes=site.offset), site.offset
+
+    def prepare_load(self, data, weather, *, utc_offset_minutes):
+        load = extract_load(data, utc_offset_minutes=utc_offset_minutes, cadence_seconds=weather.cadence_seconds)
+        domain.require(load.timestamps_utc == weather.timestamps_utc, "load and weather intervals differ")
+        return load
 
     def prepare_series(self, data, *, utc_offset_minutes: int | None = None, cadence_seconds: int = 3600):
         if type(data) is domain.WeatherSeries:
@@ -93,6 +109,15 @@ class StudyService:
     def run_variant(self, plan, *, plan_sha256: str | None = None, approved_plan_sha256: str | None = None):
         return self.execute_plan(plan, plan_sha256=approved_plan_sha256 or plan_sha256)
 
+    def unchanged_plan(self, study, *, request_id):
+        prior = study.adjudication
+        domain.require(prior.plan.baseline is None and len(prior.plan.candidates) == len(prior.receipts) == 1,
+                       "only a single saved variant may run directly")
+        domain.require(prior.receipts[0].receipt.execution == prior.plan.candidates[0].plan,
+                       "saved execution differs from the approved variant")
+        identity = domain.fingerprint("unchanged-variant", study.study_id, request_id)
+        return replace(prior.plan, physical_request_sha256=identity, policy=replace(prior.plan.policy, budget=1))
+
     def execute_plan(self, plan, *, plan_sha256: str | None = None,
                      approved_plan_sha256: str | None = None, uncertainty: float = 0.0):
         self._approve(plan, approved_plan_sha256 or plan_sha256)
@@ -111,6 +136,30 @@ class StudyService:
         receipts = ([adjudication.plan.baseline] if adjudication.plan.baseline else [])
         receipts.extend(item.receipt for item in adjudication.receipts)
         return tuple(receipt for receipt in receipts if receipt is not None)
+
+    def compiled_inputs(self, execution):
+        inputs = self._inputs.get(execution.execution_id)
+        domain.require(inputs is not None, "compiled inputs unavailable")
+        return dict(inputs)
+
+    def restore_inputs(self, execution, inputs):
+        expected = {item.name: item.sha256 for item in execution.dependencies}
+        domain.require({name: sha256(data).hexdigest() for name, data in inputs.items()} == expected,
+                       "changed native inputs; preview the study again")
+        self._inputs[execution.execution_id] = dict(inputs)
+
+    @staticmethod
+    def read_archive(archive):
+        return verify_archive(archive)
+
+    def reprice_archive(self, archive, tariff, load=None):
+        study = verify_archive(archive)
+        self.verify_study(archive, replay=False)
+        schedule = domain.decode_value(decision.TariffSchedule, tariff)
+        updated = self.reprice(study, schedule, load)
+        with ZipFile(BytesIO(archive)) as package:
+            assets = {item.name: package.read(item.name) for item in study.assets}
+        return updated, self.export_study(updated, assets=assets)
 
     def reprice(self, reference, schedule, load=None):
         adjudication = self._adjudication(reference)

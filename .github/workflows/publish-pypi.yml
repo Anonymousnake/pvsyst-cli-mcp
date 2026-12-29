@@ -23,7 +23,7 @@ env:
 jobs:
   build-test:
     if: github.event_name == 'workflow_dispatch' && inputs.repository == 'testpypi'
-    uses: ./.github/workflows/build.yml
+    uses: ./.github/workflows/ci.yml
 
   publish-testpypi:
     if: github.event_name == 'workflow_dispatch' && inputs.repository == 'testpypi'
@@ -39,6 +39,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
+          architecture: x64
       - name: Install publishing tools before downloading the candidate
         run: >-
           python -I -m pip --isolated install --no-cache-dir --only-binary=:all:
@@ -77,6 +78,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
+          architecture: x64
       - name: Require success of the latest main push and an intact tag
         id: origin
         env:
@@ -96,8 +98,25 @@ jobs:
           CI_RUN: ${{ steps.origin.outputs.run_id }}
           CI_ATTEMPT: ${{ steps.origin.outputs.attempt }}
         run: |
-          python scripts/release_bundle.py verify --dist candidate/dist --manifest candidate/release.json \
-            --sha "$GITHUB_SHA" --run-id "$CI_RUN" --attempt "$CI_ATTEMPT" --tag "$GITHUB_REF_NAME"
+          python -X utf8 - <<'PY'
+          import os, tomllib
+          from pathlib import Path
+          from scripts import release_bundle as bundle
+
+          project = tomllib.loads(Path('pyproject.toml').read_text('utf-8'))['project']
+          cargo = tomllib.loads(Path('rust/pvsyst_core_rs/Cargo.toml').read_text('utf-8'))
+          version = cargo['package']['version']
+          if project['name'] != bundle.PROJECT or 'version' not in project['dynamic']:
+              raise ValueError('Expected a Cargo-versioned distribution')
+          if os.environ['GITHUB_REF_NAME'] != f'v{version}' or tuple(map(int, version.split('.'))) < (0, 200, 0):
+              raise ValueError('Release tag must match Cargo version 0.200.0 or later')
+          dist = Path('candidate/dist')
+          bundle._check_directory(dist)
+          expected = dict(format='pvsyst-release-bundle-v1', project=bundle.PROJECT, version=version,
+                          sha=os.environ['GITHUB_SHA'], run_id=os.environ['CI_RUN'],
+                          attempt=os.environ['CI_ATTEMPT'], files=bundle._distributions(dist, version))
+          bundle._verify(Path('candidate/release.json'), expected)
+          PY
           python scripts/release_origin.py --expect-run "$CI_RUN" --expect-attempt "$CI_ATTEMPT"
           sha256sum candidate/dist/* >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
@@ -126,6 +145,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
+          architecture: x64
       - name: Install publishing tools before downloading verified distributions
         run: >-
           python -I -m pip --isolated install --no-cache-dir --only-binary=:all:
@@ -149,10 +169,11 @@ jobs:
             dist/*.whl dist/*.tar.gz dist/*.publish.attestation
 
   attach-release-assets:
-    name: Attach core distributions to Release
+    name: Attach the promoted Windows distributions to the GitHub Release
     if: github.event_name == 'release'
-    needs: verify-main-ci
+    needs: [verify-main-ci, publish-pypi]
     runs-on: windows-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:

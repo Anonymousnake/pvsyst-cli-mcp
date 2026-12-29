@@ -3,11 +3,12 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, v2]
   workflow_dispatch:
+  workflow_call:
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
@@ -15,11 +16,242 @@ permissions:
 
 env:
   PYTHONUTF8: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  build:
-    uses: ./.github/workflows/build.yml
+  build-wheels:
+    name: Build wheel (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    outputs:
+      wheel: ${{ steps.wheel.outputs.artifact-id }}
+    steps:
+      - &checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - &python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Enforce architecture and run the source unit suite
+        run: |
+          python -c "import pathlib, subprocess, sys, tomllib; deps = tomllib.loads(pathlib.Path('pyproject.toml').read_text('utf-8'))['project']['dependencies']; subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--only-binary=:all:', *deps])"
+          python scripts/arch_report.py
+          python scripts/run_tests.py --suite unit --workers 1
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Fetch locked dependencies, then test and compile offline
+        working-directory: rust/pvsyst_core_rs
+        run: |
+          cargo fetch --locked
+          cargo test --frozen
+          cargo rustc --frozen -- -Ddead-code -Dunused-imports -Dunused-variables
+      - name: Build the CPython 3.10+ Windows x64 wheel
+        run: |
+          python -m pip install --only-binary=:all: maturin==1.16.0
+          maturin build --release --frozen --out dist
+      - uses: actions/upload-artifact@v7
+        id: wheel
+        with:
+          name: wheel-${{ github.run_attempt }}
+          path: dist/*-cp310-abi3-win_amd64.whl
+          if-no-files-found: error
+
+  sdist-check:
+    name: Build and verify sdist
+    runs-on: windows-latest
+    timeout-minutes: 25
+    outputs:
+      sdist: ${{ steps.sdist.outputs.artifact-id }}
+    steps:
+      - *checkout
+      - *python
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Prepare the locked build environment
+        run: |
+          cargo fetch --locked --manifest-path rust/pvsyst_core_rs/Cargo.toml
+          python -m pip install --only-binary=:all: maturin==1.16.0
+      - name: Rebuild a wheel from the source archive without network access
+        env:
+          CARGO_NET_OFFLINE: 'true'
+          MATURIN_PEP517_ARGS: --frozen
+        run: |
+          maturin sdist --out dist
+          git diff --exit-code -- rust/pvsyst_core_rs/Cargo.lock
+          python -m pip wheel --no-index --no-deps --no-build-isolation --no-cache-dir -w rebuilt dist/*.tar.gz
+      - uses: actions/upload-artifact@v7
+        id: sdist
+        with:
+          name: sdist-${{ github.run_attempt }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
 
   offline:
-    needs: build
-    uses: ./.github/workflows/offline.yml
+    name: Offline (windows-latest, Python ${{ matrix.python }})
+    needs: build-wheels
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10', '3.12']
+    env:
+      PVSYST_TEST_INSTALLED: '1'
+    steps:
+      - *checkout
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          architecture: x64
+      - &require-wheel
+        name: Require exactly one wheel artifact ID
+        env:
+          WHEEL_ID: ${{ needs.build-wheels.outputs.wheel }}
+        run: '[[ "$WHEEL_ID" =~ ^[1-9][0-9]*$ ]]'
+      - &download-wheel
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.build-wheels.outputs.wheel }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: candidate/dist
+      - &isolated-install
+        name: Create a clean interpreter outside the checkout
+        shell: pwsh
+        run: |
+          python -m venv "$env:RUNNER_TEMP\installed"
+          "$env:RUNNER_TEMP\installed\Scripts" >> $env:GITHUB_PATH
+      - name: Verify base wheel provenance, compiled kernel and optional dependencies
+        run: |
+          python -I -m pip --isolated install --no-cache-dir candidate/dist/*.whl
+          python -I -m pip check
+          python -I -X utf8 - <<'PY'
+          import sys
+          from importlib import metadata, util
+          from pathlib import Path
+          import pvsyst_auto
+          from pvsyst_auto.native import kernel
+
+          installed = metadata.distribution('pvsyst-cli-mcp')
+          package = Path(installed.locate_file('pvsyst_auto')).resolve(strict=True)
+          assert sys.prefix != sys.base_prefix and package.is_relative_to(Path(sys.prefix).resolve())
+          assert (package / '__init__.py').samefile(pvsyst_auto.__file__)
+          compiled = Path(sys.modules['pvsyst_auto._core_rs'].__file__).resolve(strict=True)
+          assert compiled.parent == package and compiled.suffix == '.pyd'
+          assert util.find_spec('pypdf') is None, 'PDF reader leaked into base install'
+          print(installed.version, kernel.KERNEL_ABI, compiled.name)
+          PY
+      - name: Run integration tests against the installed wheel only
+        run: python -I -X utf8 scripts/run_tests.py --suite integration --workers 1
+      - name: Exercise installed workspace sessions through a real Windows 8.3 short path
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import tempfile
+          from scripts.windows_shortpath import _short_path
+
+          runner = Path('scripts/run_tests.py').resolve(strict=True)
+          with tempfile.TemporaryDirectory(prefix='PV engineering study ') as workspace:
+              alias = _short_path(Path(workspace).resolve(strict=True))
+              env = dict(os.environ, TMPDIR=str(alias), TEMP=str(alias), TMP=str(alias))
+              command = [sys.executable, '-I', '-B', '-X', 'utf8']
+              subprocess.run(command + ['-c', 'from pathlib import Path; import tempfile, sys; '
+                              'assert Path.cwd() == Path(tempfile.gettempdir()) == Path(sys.argv[1])', str(alias)],
+                             cwd=alias, env=env, check=True)
+              subprocess.run(command + [str(runner), '--suite', 'integration', '--workers', '1',
+                              '--pattern', 'test_native_session.py'], cwd=alias, env=env, check=True)
+          PY
+
+  pdf:
+    name: PDF extra (real pypdf, zero skips)
+    needs: build-wheels
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      PVSYST_TEST_INSTALLED: '1'
+    steps:
+      - *checkout
+      - *python
+      - *require-wheel
+      - *download-wheel
+      - *isolated-install
+      - name: Read a positioned datasheet with the installed PDF extra
+        run: |
+          wheels=(candidate/dist/*.whl)
+          [[ ${#wheels[@]} == 1 ]]
+          python -I -m pip --isolated install --no-cache-dir "${wheels[0]}[pdf]"
+          python -I -m pip check
+          python -I -c "import pypdf; assert pypdf.PdfReader.__module__.startswith('pypdf.'); print(pypdf.__version__)"
+          python -I -X utf8 scripts/run_tests.py --suite unit --workers 1 --focus tests.unit.intake.test_intake_extract
+
+  assemble:
+    name: Assemble and validate core distributions
+    needs: [build-wheels, sdist-check, offline, pdf]
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - *python
+      - *require-wheel
+      - name: Require exactly one sdist artifact ID
+        env:
+          SDIST_ID: ${{ needs.sdist-check.outputs.sdist }}
+        run: '[[ "$SDIST_ID" =~ ^[1-9][0-9]*$ ]]'
+      - *download-wheel
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.sdist-check.outputs.sdist }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: candidate/dist
+      - name: Bind the tested Windows wheel and sdist to this commit and CI attempt
+        run: |
+          python -I -m pip --isolated install --no-cache-dir --only-binary=:all: twine==7.0.0
+          python -I -X utf8 -m twine check candidate/dist/*
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python -X utf8 - <<'PY'
+          import json, os, re, tomllib
+          from pathlib import Path
+          from scripts import release_bundle as bundle
+
+          project = tomllib.loads(Path('pyproject.toml').read_text('utf-8'))['project']
+          cargo = tomllib.loads(Path('rust/pvsyst_core_rs/Cargo.toml').read_text('utf-8'))
+          version = cargo['package']['version']
+          if project['name'] != bundle.PROJECT or 'version' not in project['dynamic']:
+              raise ValueError('Expected a Cargo-versioned distribution')
+          if not re.fullmatch(r'(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}', version):
+              raise ValueError('Expected a numeric release version')
+          if tuple(map(int, version.split('.'))) < (0, 200, 0):
+              raise ValueError('Expected Cargo version 0.200.0 or later')
+          if not re.fullmatch(r'[0-9a-f]{40}', os.environ['GITHUB_SHA']):
+              raise ValueError('Expected an exact commit SHA')
+          for key in ('GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT'):
+              if not re.fullmatch(r'[1-9][0-9]*', os.environ[key]):
+                  raise ValueError(f'Invalid {key}')
+          dist = Path('candidate/dist')
+          bundle._check_directory(dist)
+          manifest = dict(format='pvsyst-release-bundle-v1', project=bundle.PROJECT, version=version,
+                          sha=os.environ['GITHUB_SHA'], run_id=os.environ['GITHUB_RUN_ID'],
+                          attempt=os.environ['GITHUB_RUN_ATTEMPT'], files=bundle._distributions(dist, version))
+          path = Path('candidate/release.json')
+          with path.open('xb') as stream:
+              stream.write((json.dumps(manifest, sort_keys=True, indent=2) + '\n').encode('utf-8'))
+          bundle._verify(path, manifest)
+          PY
+          sha256sum candidate/dist/* >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            candidate/release.json
+            candidate/dist/*.whl
+            candidate/dist/*.tar.gz
+          if-no-files-found: error
