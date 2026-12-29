@@ -17,6 +17,7 @@ import math
 import re
 
 from pvsyst_auto.domain import LoadSeries, WeatherSeries
+from .sheets import PROVENANCE, labels, material, number, one, unit_value
 
 
 _EPOCH = datetime(1970, 1, 1)
@@ -132,6 +133,10 @@ _CAPTIONS = {
     'horizontal global w/m2': ('ghi', 'W/m2'), 'horizontal diffuse w/m2': ('dhi', 'W/m2'),
     'ambient degc': ('temperature', 'degC'), 'wind m/s': ('wind', 'm/s'),
 }
+STATION_IDS = {"station", "station id", "weather station", "weather station id", "station code", "station identifier"}
+OFFSETS = {"utc offset", "utc offset minutes", "timezone offset", "time zone offset", "fixed utc offset",
+           "fixed offset", "time zone", "timezone"}
+OPTIONAL_CHANNELS = {"wind channel": "wind", "diffuse channel": "dhi"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,50 +147,132 @@ class WeatherLegend:
     channels: tuple[tuple[str, str, str | None], ...]
 
 
-def _legend_offset(value):
-    if match := re.fullmatch(r'([+-]?\d{1,4})\s*(?:min|minutes)', value, re.I):
-        minutes = int(match[1])
+def fixed_offset(entries):
+    offsets = set()
+    for name, token in entries:
+        if name == "time basis" and token.key not in {"local standard time", "fixed local time", "local standard", "no daylight saving"}:
+            raise ValueError(f"unsupported station time basis {token.value}: require fixed time without DST at {token.locator}")
+        if name not in OFFSETS:
+            continue
+        try:
+            offsets.add(_offset(unit_value(token, "min") if name == "utc offset minutes" else token))
+        except ValueError as error:
+            raise ValueError(f"{error} at {token.locator}") from error
+    if not offsets:
+        raise ValueError("missing fixed UTC offset")
+    if len(offsets) > 1:
+        locations = ", ".join(token.locator for name, token in entries if name in OFFSETS)
+        raise ValueError("conflicting fixed UTC offset at " + locations)
+    return offsets.pop()
+
+
+def _offset(token):
+    text = re.sub(r"^(?:fixed |local standard time )", "", token.value, flags=re.I)
+    if text.startswith("(") and text.endswith(")"):
+        text = text[1:-1].strip()
+    if text.casefold() == "utc":
+        return 0
+    match = re.fullmatch(r"(UTC\s*)?([+-]?)([0-9]{1,2})(?::([0-9]{2}))?", text, re.I)
+    if match:
+        if not (match[4] or match[1] and match[2]):
+            raise ValueError("missing_unit for UTC offset")
+        if int(match[4] or 0) >= 60:
+            raise ValueError("invalid UTC offset")
+        minutes = (-1 if match[2] == "-" else 1) * (int(match[3]) * 60 + int(match[4] or 0))
     else:
-        match = re.fullmatch(r'(UTC\s*)?([+-])(\d{1,2})(?::([0-5]\d))?', value, re.I)
-        if not match or not (match[1] or match[4]):
-            raise ValueError('expected an explicit fixed UTC offset in weather legend')
-        minutes = int(match[3]) * 60 + int(match[4] or 0)
-        if match[2] == '-':
-            if not minutes:
-                raise ValueError('unknown UTC offset in weather legend')
-            minutes = -minutes
-    if not -720 <= minutes <= 840:
-        raise ValueError('weather legend UTC offset out of range')
-    return minutes
+        minutes = number(token.part(text), {"min": "1", "mins": "1", "minute": "1", "minutes": "1",
+                                            "h": "60", "hr": "60", "hour": "60", "hours": "60"})
+    if not -720 <= minutes <= 840 or int(minutes) != minutes or not minutes and "-" in text:
+        raise ValueError("invalid UTC offset")
+    return int(minutes)
 
 
 def extract_weather_legend(data: bytes) -> WeatherLegend:
     """Read explicit station, standard-time offset and channel captions from an instruction sheet."""
     if type(data) is not bytes or b'\0' in data:
         raise ValueError('expected weather instruction bytes')
-    text = data.decode('utf-8-sig')
-    lines = [line for line in text.splitlines() if re.search(r'=\s*interval start\b', line, re.I)]
-    metadata = '\n'.join(line for line in text.splitlines() if line not in lines)
-    stations = re.findall(r'\bstation ID(?:[ \t]*[:=][ \t]*|[ \t]+)([\w-]+(?:\.[\w-]+)*)(?=\.?\s|[;,]|\.?$)', metadata, re.I)
-    offsets = re.findall(r'\bUTC offset(?:[ \t]*[:=][ \t]*|[ \t]+)([^;,\r\n]+)', metadata, re.I)
-    if len(stations) != 1 or len(offsets) != 1 or len(lines) != 1:
-        raise ValueError('missing or ambiguous station, UTC offset or channel legend')
-    offset = _legend_offset(offsets[0].strip().removesuffix('.'))
-    return WeatherLegend(sha256(data).hexdigest(), stations[0], offset, legend_channels(lines[0]))
+    entries = tuple(labels(data.decode('utf-8-sig')))
+    allowed = PROVENANCE | STATION_IDS | OFFSETS | OPTIONAL_CHANNELS.keys() | {
+        "channel legend", "weather channels", "weather legend", "station zone", "time basis"}
+    for name, token in entries:
+        if not name and token.key in {"weather legend", "channel legend", "weather instructions"}:
+            continue
+        if name not in allowed and material(name, token):
+            raise ValueError("unknown weather legend clause at " + token.locator)
+    identity = one(entries, STATION_IDS, required=True)
+    channels = declared_channels(entries)
+    if not identity.value or not channels:
+        raise ValueError("missing station or channel legend")
+    return WeatherLegend(sha256(data).hexdigest(), identity.value, fixed_offset(entries), channels)
+
+
+def channel_declarations(entries):
+    for name, role in OPTIONAL_CHANNELS.items():
+        token = one(entries, {name})
+        if token is None:
+            continue
+        if token.key not in {"present", "absent"}:
+            raise ValueError("unsupported channel declaration at " + token.locator)
+        yield role, token
+
+
+def declared_channels(entries):
+    legends = [token for name, token in entries if name in {"channel legend", "weather channels", "weather legend"}]
+    try:
+        channels = legend_channels(";".join(token.value for token in legends)) if legends else ()
+    except ValueError as error:
+        raise ValueError(f"{error} at " + ", ".join(token.locator for token in legends)) from error
+    declared = {role for name, role, unit in channels}
+    for role, token in channel_declarations(entries):
+        if token.key == "absent" and role in declared:
+            raise ValueError(f"{role} declared both mapped and absent at {token.locator}")
+        if token.key == "present" and channels and role not in declared:
+            raise ValueError(f"{role} declared present but missing from channel legend at {token.locator}")
+    return channels
+
+
+def _caption(text):
+    caption = " ".join(text.split()).replace("²", "2")
+    if caption.casefold() in _CAPTIONS:
+        return _CAPTIONS[caption.casefold()]
+    if caption.casefold() in {"station identifier", "station code", "station_id"}:
+        return "station", None
+    if re.fullmatch(r"(?:local )?(?:interval start|timestamp)(?: local)?(?: yyyy-mm-dd[ t]hh:mm)?", caption, re.I):
+        return "timestamp", None
+    if re.fullmatch(r"(?:utc (?:interval start|timestamp)|(?:interval start|timestamp) utc)(?: yyyy-mm-dd[ t]hh:mm)?", caption, re.I):
+        return "timestamp_utc", None
+    match = re.fullmatch(r"(.+?)(?:\s+in)?\s*(?:\[([^]]+)\]|\(([^)]+)\)|\s+(\S+))", caption)
+    if not match:
+        return None
+    unit = match[2] or match[3] or match[4]
+    subject = match[1].casefold().replace(" ", "_")
+    aliases = {"horizontal_global": "ghi", "global_horizontal": "ghi", "horizontal_diffuse": "dhi",
+               "diffuse_horizontal": "dhi", "ambient": "temperature"}
+    role = aliases.get(subject) or _ROLES.get(subject)
+    if role in {"ghi", "dhi", "wind", "temperature"}:
+        _scale(role, unit, 3600)
+        return role, unit
+    return None
 
 
 def legend_channels(line):
     channels = []
-    for entry in line.strip().removesuffix('.').split(';'):
-        name, _, caption = entry.partition('=')
-        binding = _CAPTIONS.get(' '.join(caption.casefold().split()))
-        if not name.strip() or not binding:
+    for entry in re.split(r"[;,|]", line.strip().removesuffix('.')):
+        parts = re.split(r"\s*[:=]\s*", entry.strip(), maxsplit=1)
+        if len(parts) != 2:
             raise ValueError('unknown weather channel or unit in legend')
-        channels.append((name.strip().casefold(), *binding))
+        name, caption = parts
+        binding = _caption(caption)
+        if not binding:
+            binding, name = _caption(name), caption
+        if not binding or not re.fullmatch(r'"[^";|]+"|[\w.-]+(?: [\w.-]+)*', name):
+            raise ValueError('unknown weather channel or unit in legend')
+        channels.append((name.strip('"').casefold(), *binding))
     if len({name for name, role, unit in channels}) != len(channels):
-        raise ValueError('duplicate channel in weather legend')
+        raise ValueError('ambiguous duplicate channel in weather legend')
     roles = {role for name, role, unit in channels}
-    if len(roles) != len(channels) or not {'timestamp', 'station', 'ghi', 'temperature'} <= roles:
+    if (len(roles) != len(channels) or len(roles & _STAMPS) != 1
+            or not {'station', 'ghi', 'temperature'} <= roles):
         raise ValueError('incomplete or ambiguous weather legend')
     return tuple(channels)
 
@@ -235,7 +322,7 @@ def _legend_entry(entry):
         role, unit = entry
         if isinstance(role, str) and (unit is None or isinstance(unit, str)):
             role = _ROLES.get(role.casefold(), role.casefold())
-            if role in ('ghi', 'dhi', 'temperature', 'wind') or (role in ('timestamp', 'station') and unit is None):
+            if role in ('ghi', 'dhi', 'temperature', 'wind') or (role in _STAMPS | {'station'} and unit is None):
                 return role, unit
     raise ValueError('unsupported weather legend role or unit')
 
@@ -245,7 +332,7 @@ def _channel_bindings(header, legend):
         channels = legend.channels
         legend = {name: (role, unit) for name, role, unit in channels}
         if len(channels) != len(legend) or set(legend) != {name.casefold() for name in header}:
-            raise ValueError('weather header does not match instruction legend')
+            raise ValueError('weather header does not match instruction legend: unknown or missing column')
     if legend is not None and not isinstance(legend, Mapping):
         raise ValueError('expected a weather channel mapping or WeatherLegend')
     bindings = {}
@@ -263,9 +350,9 @@ def _headings(header, legend):
         role, unit = _heading(name)
         declared = bindings.pop(name.casefold(), None)
         if declared:
-            if (role and role != declared[0]) or (unit and declared[0] in ("station", "timestamp")):
+            if (role and role != declared[0]) or (unit and declared[0] in _STAMPS | {"station"}):
                 raise ValueError('channel legend conflicts with CSV heading')
-            if unit and declared[1] and unit != declared[1]:
+            if unit and declared[1] and _canonical_unit(unit) != _canonical_unit(declared[1]):
                 raise ValueError('channel legend conflicts with CSV heading')
             role, unit = declared[0], unit or declared[1]
         if not role:
@@ -274,6 +361,10 @@ def _headings(header, legend):
     if bindings:
         raise ValueError('weather legend names missing from header')
     return result
+
+
+def _canonical_unit(unit):
+    return "degC" if unit in ("deg.C", "degC", "°C", "C") else unit.replace("²", "2")
 
 
 def _scale(role, unit, cadence):
@@ -364,6 +455,18 @@ def _local_time(row, year, offset):
                     int(row["hour"]), int(row.get("minute", 0)))
 
 
+def _sample(row, scales):
+    result = {role: _number(row[role], scale) for role, scale in scales.items()}
+    if "temperature" in result and result["temperature"] <= -273.15:
+        raise ValueError("ambient temperature must exceed absolute zero")
+    for role in ("ghi", "dhi", "wind"):
+        if role in result and result[role] < 0:
+            raise ValueError(f"{role} must be nonnegative")
+    if "dhi" in result and result["dhi"] > result["ghi"]:
+        raise ValueError("DHI exceeds GHI after unit conversion")
+    return result
+
+
 def _columns(reader, year, names, scales, delta, cadence, station_id):
     stamps = []
     columns = {role: [] for role in scales}
@@ -389,8 +492,8 @@ def _columns(reader, year, names, scales, delta, cadence, station_id):
         if stamps and stamp != stamps[-1] + cadence:
             raise ValueError("unaligned timestamps: duplicate, reversed or missing interval")
         stamps.append(stamp)
-        for role, scale in scales.items():
-            columns[role].append(_number(row[role], scale))
+        for role, value in _sample(row, scales).items():
+            columns[role].append(value)
     if not stamps:
         raise ValueError("missing_coverage: supply interval observations")
     return tuple(stamps), {role: tuple(values) for role, values in columns.items()}
@@ -422,13 +525,8 @@ def extract_weather(data: bytes, *, utc_offset_minutes: int, cadence_seconds: in
         raise ValueError('expected a nonempty station_id')
     stamps, columns = _observations(data, utc_offset_minutes, cadence_seconds, weather=True,
                                     channel_legend=channel_legend, station_id=station_id)
-    if min(columns["temperature"]) <= -273.15:
-        raise ValueError("ambient temperature must exceed absolute zero")
-    diffuse = columns.get("dhi")
-    if diffuse is not None and any(part > total for part, total in zip(diffuse, columns["ghi"])):
-        raise ValueError("DHI exceeds GHI after unit conversion")
     return WeatherSeries(sha256(data).hexdigest(), stamps, cadence_seconds, columns["ghi"],
-                         columns["temperature"], diffuse, columns.get("wind"))
+                         columns["temperature"], columns.get("dhi"), columns.get("wind"))
 
 
 def extract_load(data: bytes, *, utc_offset_minutes: int, cadence_seconds: int) -> LoadSeries:

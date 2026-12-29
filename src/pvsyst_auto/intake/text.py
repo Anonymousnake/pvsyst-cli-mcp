@@ -1,12 +1,11 @@
 """Labelled lines and delimited records with physical line/column citations."""
 
-import csv
 from dataclasses import replace
-from io import StringIO
 import re
 
 from ..domain import require
 from .equipment import Axes, CONDITIONS, RATINGS, TEST, UNIT, label, observe
+from .sheets import records
 from .tokens import Token, cited
 
 
@@ -21,28 +20,6 @@ def test_condition(token):
     if clause and not TEST.search(normalized[:clause.start()]):
         return cited(token.part('STC'), token)
     return token
-
-
-def records(text):
-    first = next((line for line in text.splitlines() if line.strip()), '')
-    delimiter = max((',', ';', '\t', '|'), key=first.count)
-    if not first.count(delimiter):
-        for number, line in enumerate(text.splitlines(), 1):
-            cells = re.split(r'\s{2,}', line.strip()) if not re.search('[:=]', line) else [line]
-            yield tuple(Token(cell, f'line:{number}:column:{index}', index)
-                        for index, cell in enumerate(cells, 1))
-        return
-    reader = csv.reader(StringIO(text, newline=''), delimiter=delimiter, strict=True)
-    try:
-        start = 1
-        for fields in reader:
-            end = reader.line_num
-            span = str(start) if start == end else f'{start}-{end}'
-            yield tuple(Token(cell, f'line:{span}:column:{index}', index)
-                        for index, cell in enumerate(fields or [''], 1))
-            start = end + 1
-    except csv.Error as error:
-        raise ValueError(f'invalid_csv at line:{reader.line_num}') from error
 
 
 def labelled(book, heading, value, axes, units):
