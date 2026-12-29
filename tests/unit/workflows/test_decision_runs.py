@@ -20,7 +20,7 @@ class DecisionRuns(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve(strict=True)
         for name in ('Projects', 'Results', 'Models'):
             (self.root / name).mkdir()
         self.store = SimpleNamespace(workspace=self.root, lock=RLock(), inspect_parameters=self.parameters,
