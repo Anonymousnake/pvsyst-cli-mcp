@@ -1,0 +1,1479 @@
+{
+  "schema_version": 1,
+  "reference": {
+    "tag": "v0.109.0",
+    "commit": "b5f85863b9e6b8333a49f64c3e06bb5a9c32f20f"
+  },
+  "status_rules": {
+    "pending_v2": "Requires independent acceptance evidence before promotion.",
+    "verified": "Record the verification gate and evidence before assigning this status.",
+    "intentionally_removed": "Not shipped in V2. No legacy alias.",
+    "approved_correction": "Intentional V1 difference; mandatory negative and positive controls."
+  },
+  "buckets": {
+    "A": "core",
+    "B": "maintenance extension",
+    "C": "removed"
+  },
+  "capabilities": [
+    {
+      "id": "surface",
+      "bucket": "A",
+      "description": "Runtime and license administration, diagnostics, catalog search, typed MCP and CLI, compact/full parity",
+      "status": "pending_v2"
+    },
+    {
+      "id": "evidence",
+      "bucket": "A",
+      "description": "Original PDF, CSV, register, SLD and text ingestion, revisions, scopes, citations and conflict arbitration",
+      "status": "pending_v2"
+    },
+    {
+      "id": "components",
+      "bucket": "A",
+      "description": "PAN/OND and PVObject decoding, qualification, sourced creation, editing, single-diode fitting and component binding",
+      "status": "pending_v2"
+    },
+    {
+      "id": "weather",
+      "bucket": "A",
+      "description": "Site lookup, weather acquisition, TMY import, QA, horizon, hourly alignment, SIT/MET and monthly bias checks",
+      "status": "pending_v2"
+    },
+    {
+      "id": "load",
+      "bucket": "A",
+      "description": "Time zones, load preparation, profiles, meter intervals and aligned schedules",
+      "status": "pending_v2"
+    },
+    {
+      "id": "fixed_ground",
+      "bucket": "A",
+      "description": "Fixed unshaded and shed arrays, new design and reconstruction, exclusions, physical layout and capacity",
+      "status": "pending_v2"
+    },
+    {
+      "id": "ci_roof",
+      "bucket": "A",
+      "description": "Conventional commercial roof, flat and pitched sections, multiple orientations, plane-level constraints and layout",
+      "status": "pending_v2"
+    },
+    {
+      "id": "scene",
+      "bucket": "A",
+      "description": "CAD/DXF, PVC and GIS ingestion, terrain, horizon, obstacles, placement, native scene and shading verification",
+      "status": "pending_v2"
+    },
+    {
+      "id": "electrical",
+      "bucket": "A",
+      "description": "Installed and proposed wiring, catalog sizing, voltage/current, strings, inverters, MPPT, array partitioning and feasibility",
+      "status": "pending_v2"
+    },
+    {
+      "id": "physical_effects",
+      "bucket": "A",
+      "description": "Losses, thermal and bifacial native settings, availability, ageing, AC/DC cable losses, transformers, metering and grid limits",
+      "status": "pending_v2"
+    },
+    {
+      "id": "workspace",
+      "bucket": "A",
+      "description": "Workspace isolation, projects, variants, snapshots, transactions, file binding, caches and process ownership",
+      "status": "pending_v2"
+    },
+    {
+      "id": "native",
+      "bucket": "A",
+      "description": "SFI, CLI diagnostics, materialization, native CSV/PDF, saved-state readback, results and hash-bound receipts",
+      "status": "pending_v2"
+    },
+    {
+      "id": "jobs",
+      "bucket": "A",
+      "description": "Batch execution, progress, checkpoints, cancellation, idempotency, launch budget and recovery",
+      "status": "pending_v2"
+    },
+    {
+      "id": "authorized_revision",
+      "bucket": "A",
+      "description": "Baseline reuse and cited equipment, geometry, weather and loss changes; preserve installed parent",
+      "status": "pending_v2"
+    },
+    {
+      "id": "comparison",
+      "bucket": "A",
+      "description": "Feasibility, candidate screening, native shortlist, ties, eligibility, uncertainty, holds and adjudication",
+      "status": "pending_v2"
+    },
+    {
+      "id": "settlement",
+      "bucket": "A",
+      "description": "One Python tariff engine, TOU, self-use, export, curtailment, demand, monthly settlement, cashflow, NPV and sensitivity",
+      "status": "pending_v2"
+    },
+    {
+      "id": "diagnostics",
+      "bucket": "A",
+      "description": "Native loss attribution, grid compliance, meter comparison, measurement coverage and uncertainty checks",
+      "status": "pending_v2"
+    },
+    {
+      "id": "handover",
+      "bucket": "A",
+      "description": "Engineering JSON/CSV/Markdown, native PDF, attachments, manifests, ZIP, integrity and independent replay",
+      "status": "pending_v2"
+    },
+    {
+      "id": "bess",
+      "bucket": "B",
+      "description": "Only basic AC/DC storage, BTR, self-consumption, TOU peak shaving, sizing sweep and native verification",
+      "status": "pending_v2"
+    },
+    {
+      "id": "basic_bom",
+      "bucket": "B",
+      "description": "Basic equipment and cable quantities; Manhattan routing for string-to-inverter and AC paths, not MV design or TCO",
+      "status": "pending_v2"
+    },
+    {
+      "id": "house",
+      "bucket": "C",
+      "description": "Legacy residential compatibility shell, not commercial rooftop modeling",
+      "status": "intentionally_removed"
+    },
+    {
+      "id": "legacy_selector_iteration",
+      "bucket": "C",
+      "description": "Competing selector, iteration, ranking and optimization engines; retained comparisons use one adjudicator",
+      "status": "intentionally_removed"
+    },
+    {
+      "id": "repower",
+      "bucket": "C",
+      "description": "Standalone repower workflows; equipment replacement is an authorized revision",
+      "status": "intentionally_removed"
+    },
+    {
+      "id": "run_feasibility_study",
+      "bucket": "C",
+      "description": "Monolithic feasibility workflow; retained checks move to typed planning",
+      "status": "intentionally_removed"
+    },
+    {
+      "id": "compatibility_shims",
+      "bucket": "C",
+      "description": "Old entrypoints, aliases, schema presets, adapters and release lockstep including _accel.py",
+      "status": "intentionally_removed"
+    },
+    {
+      "id": "excel_report",
+      "bucket": "C",
+      "description": "Excel reports, _excel_bankable and spreadsheet generation",
+      "status": "intentionally_removed"
+    },
+    {
+      "id": "preview_html",
+      "bucket": "C",
+      "description": "HTML and WebGL previews",
+      "status": "intentionally_removed"
+    },
+    {
+      "id": "sld_export",
+      "bucket": "C",
+      "description": "SLD rendering only; ingestion remains",
+      "status": "intentionally_removed"
+    },
+    {
+      "id": "display_reports",
+      "bucket": "C",
+      "description": "Display-only reports and presentation serialization bridges",
+      "status": "intentionally_removed"
+    },
+    {
+      "id": "monte_carlo",
+      "bucket": "C",
+      "description": "Monte Carlo finance",
+      "status": "intentionally_removed"
+    },
+    {
+      "id": "spot_prices",
+      "bucket": "C",
+      "description": "Spot-price optimization",
+      "status": "intentionally_removed"
+    },
+    {
+      "id": "revenue_stacking",
+      "bucket": "C",
+      "description": "Trading and revenue stacking",
+      "status": "intentionally_removed"
+    },
+    {
+      "id": "advanced_storage",
+      "bucket": "C",
+      "description": "Multi-constraint dispatch and advanced storage strategies",
+      "status": "intentionally_removed"
+    },
+    {
+      "id": "mv_collection_network",
+      "bucket": "C",
+      "description": "MV collection planning",
+      "status": "intentionally_removed"
+    },
+    {
+      "id": "cable_tco_8760",
+      "bucket": "C",
+      "description": "Cable TCO optimization",
+      "status": "intentionally_removed"
+    },
+    {
+      "id": "civil_geotech",
+      "bucket": "C",
+      "description": "Civil and geotechnical calculations",
+      "status": "intentionally_removed"
+    },
+    {
+      "id": "dem_hydrology",
+      "bucket": "C",
+      "description": "Drainage modeling",
+      "status": "intentionally_removed"
+    },
+    {
+      "id": "terrain_grading_and_piles",
+      "bucket": "C",
+      "description": "Grading and pile design",
+      "status": "intentionally_removed"
+    },
+    {
+      "id": "site_roads_and_fence",
+      "bucket": "C",
+      "description": "Road and fence planning",
+      "status": "intentionally_removed"
+    },
+    {
+      "id": "wind_stow_and_snow",
+      "bucket": "C",
+      "description": "Stow and snow simulator",
+      "status": "intentionally_removed"
+    },
+    {
+      "id": "tmy_multiyear",
+      "bucket": "C",
+      "description": "Multi-year TMY synthesis",
+      "status": "intentionally_removed"
+    },
+    {
+      "id": "predesign_pareto",
+      "bucket": "C",
+      "description": "Pareto search",
+      "status": "intentionally_removed"
+    },
+    {
+      "id": "tracker",
+      "bucket": "C",
+      "description": "Tracker design, draping and terrain analysis; never reinterpret as fixed tilt",
+      "status": "intentionally_removed"
+    },
+    {
+      "id": "ground_dome",
+      "bucket": "C",
+      "description": "Specialized ground dome planning outside fixed shed scope",
+      "status": "intentionally_removed"
+    },
+    {
+      "id": "standalone",
+      "bucket": "C",
+      "description": "Off-grid and genset design outside grid-connected scope",
+      "status": "intentionally_removed"
+    },
+    {
+      "id": "scada_diag",
+      "bucket": "C",
+      "description": "IEC 61724 SCADA diagnosis",
+      "status": "intentionally_removed"
+    },
+    {
+      "id": "tx_thermal",
+      "bucket": "C",
+      "description": "Transformer thermal ageing",
+      "status": "intentionally_removed"
+    },
+    {
+      "id": "mv_loadflow_and_sc",
+      "bucket": "C",
+      "description": "MV load flow and short circuit",
+      "status": "intentionally_removed"
+    },
+    {
+      "id": "surrogates",
+      "bucket": "C",
+      "description": "Alternative shading, bifacial, mismatch, MPPT and RBF simulators",
+      "status": "intentionally_removed"
+    },
+    {
+      "id": "rust_policy",
+      "bucket": "C",
+      "description": "Rust settlement, ranking, filesystem scanning, policy and serialization exports; retained semantics move to Python",
+      "status": "intentionally_removed"
+    },
+    {
+      "id": "D3",
+      "bucket": "A",
+      "description": "A verified zero clipping channel is observed, not inconsistent; stop a loss claim unless independently authorized.",
+      "status": "approved_correction"
+    },
+    {
+      "id": "D5",
+      "bucket": "A",
+      "description": "Propagate explicit recommendation, construction and quotation holds across receipt reuse, delivery and replay.",
+      "status": "approved_correction"
+    },
+    {
+      "id": "mapped_wind",
+      "bucket": "A",
+      "description": "Generate exactly one viWindVel for mapped wind and require aligned WindVel in m/s.",
+      "status": "approved_correction"
+    }
+  ],
+  "v1_tools": [
+    {
+      "name": "pvsyst_capabilities",
+      "bucket": "A",
+      "target": "pv_status",
+      "status": "pending_v2"
+    },
+    {
+      "name": "pvsyst_license_info",
+      "bucket": "A",
+      "target": "pv_status",
+      "status": "pending_v2"
+    },
+    {
+      "name": "pvsyst_license_activate",
+      "bucket": "A",
+      "target": "pv_status",
+      "status": "pending_v2"
+    },
+    {
+      "name": "pvsyst_license_deactivate",
+      "bucket": "A",
+      "target": "pv_status",
+      "status": "pending_v2"
+    },
+    {
+      "name": "pvsyst_license_sync",
+      "bucket": "A",
+      "target": "pv_status",
+      "status": "pending_v2"
+    },
+    {
+      "name": "pvsyst_list_projects",
+      "bucket": "A",
+      "target": "pv_catalog",
+      "status": "pending_v2"
+    },
+    {
+      "name": "pvsyst_list_components",
+      "bucket": "A",
+      "target": "pv_catalog",
+      "status": "pending_v2"
+    },
+    {
+      "name": "pvsyst_resolve_location",
+      "bucket": "A",
+      "target": "pv_catalog",
+      "status": "pending_v2"
+    },
+    {
+      "name": "pvsyst_get_variant_parameters",
+      "bucket": "A",
+      "target": "pv_inspect",
+      "status": "pending_v2"
+    },
+    {
+      "name": "pvsyst_build_sourced_component",
+      "bucket": "A",
+      "target": "pv_component",
+      "status": "pending_v2"
+    },
+    {
+      "name": "pvsyst_update_component",
+      "bucket": "A",
+      "target": "pv_component",
+      "status": "pending_v2"
+    },
+    {
+      "name": "pvsyst_acquire_weather",
+      "bucket": "A",
+      "target": "pv_weather",
+      "status": "pending_v2"
+    },
+    {
+      "name": "pvsyst_prepare_weather",
+      "bucket": "A",
+      "target": "pv_weather",
+      "status": "pending_v2"
+    },
+    {
+      "name": "pvsyst_prepare_load_profile",
+      "bucket": "A",
+      "target": "pv_load",
+      "status": "pending_v2"
+    },
+    {
+      "name": "pvsyst_simulate_design",
+      "bucket": "A",
+      "target": "pv_plan_design",
+      "status": "pending_v2"
+    },
+    {
+      "name": "pvsyst_suggest_sizing",
+      "bucket": "A",
+      "target": "pv_plan_design",
+      "status": "pending_v2"
+    },
+    {
+      "name": "pvsyst_build_sfi",
+      "bucket": "A",
+      "target": "pv_plan_design",
+      "status": "pending_v2"
+    },
+    {
+      "name": "pvsyst_create_grid_storage_system",
+      "bucket": "B",
+      "target": "pv_plan_design",
+      "status": "pending_v2"
+    },
+    {
+      "name": "pvsyst_update_variant_parameters",
+      "bucket": "A",
+      "target": "pv_plan_revision",
+      "status": "pending_v2"
+    },
+    {
+      "name": "pvsyst_run_batch_sweep",
+      "bucket": "A",
+      "target": "pv_plan_comparison",
+      "status": "pending_v2"
+    },
+    {
+      "name": "pvsyst_compare_design_options",
+      "bucket": "A",
+      "target": "pv_plan_comparison",
+      "status": "pending_v2"
+    },
+    {
+      "name": "pvsyst_optimize_variant",
+      "bucket": "A",
+      "target": "pv_plan_comparison",
+      "status": "pending_v2"
+    },
+    {
+      "name": "pvsyst_optimize_bess_sizing",
+      "bucket": "B",
+      "target": "pv_plan_comparison",
+      "status": "pending_v2"
+    },
+    {
+      "name": "pvsyst_run_simulation",
+      "bucket": "A",
+      "target": "pv_run",
+      "status": "pending_v2"
+    },
+    {
+      "name": "pvsyst_read_results",
+      "bucket": "A",
+      "target": "pv_results",
+      "status": "pending_v2"
+    },
+    {
+      "name": "pvsyst_diagnose_results",
+      "bucket": "A",
+      "target": "pv_results",
+      "status": "pending_v2"
+    },
+    {
+      "name": "pvsyst_evaluate_economics",
+      "bucket": "A",
+      "target": "pv_price",
+      "status": "pending_v2"
+    },
+    {
+      "name": "pvsyst_export_engineering_delivery",
+      "bucket": "A",
+      "target": "pv_export",
+      "status": "pending_v2"
+    },
+    {
+      "name": "pvsyst_project_handoff",
+      "bucket": "A",
+      "target": "pv_export",
+      "status": "pending_v2"
+    },
+    {
+      "name": "pvsyst_export_logs",
+      "bucket": "A",
+      "target": "pv_export",
+      "status": "pending_v2"
+    },
+    {
+      "name": "pvsyst_run_engineering_task",
+      "bucket": "A",
+      "target": "split_by_intent",
+      "status": "pending_v2"
+    },
+    {
+      "name": "pvsyst_run_house_task",
+      "bucket": "C",
+      "target": "removed",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "pvsyst_generate_report",
+      "bucket": "C",
+      "target": "removed",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "pvsyst_run_feasibility_study",
+      "bucket": "C",
+      "target": "removed",
+      "status": "intentionally_removed"
+    }
+  ],
+  "v1_smoke_cases": {
+    "simulate_design.fixed": "fixed_ground",
+    "simulate_design.ground_tracker": "tracker",
+    "simulate_design.ground_dome": "ground_dome",
+    "run_house_task": "ci_roof",
+    "run_engineering_task.repower": "authorized_revision",
+    "compare_design_options": "comparison",
+    "run_house_task.auto_layout": "ci_roof",
+    "compare_design_options.roof": "comparison",
+    "optimize_bess_sizing.two_cycle": "bess",
+    "zero_template_btr_240s.grid_storage": "bess"
+  },
+  "rust_exports": [
+    {
+      "name": "analyze_dem_hydrology_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "analyze_tracker_terrain_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "audit_site_layout_clashes_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "audit_wind_foundation_geotech_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "batch_rect_overlaps_polygons_rs",
+      "bucket": "A",
+      "status": "pending_v2"
+    },
+    {
+      "name": "batch_table_corners_3d_rs",
+      "bucket": "A",
+      "status": "pending_v2"
+    },
+    {
+      "name": "build_xlsx_sheet_xml_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "calibrate_low_light_200_rs",
+      "bucket": "A",
+      "status": "pending_v2"
+    },
+    {
+      "name": "calibrate_mu_gamma_rs",
+      "bucket": "A",
+      "status": "pending_v2"
+    },
+    {
+      "name": "check_polygons_self_intersecting_rs",
+      "bucket": "A",
+      "status": "pending_v2"
+    },
+    {
+      "name": "clip_polygon_2d_rs",
+      "bucket": "A",
+      "status": "pending_v2"
+    },
+    {
+      "name": "cluster_pvc_orientations_rs",
+      "bucket": "A",
+      "status": "pending_v2"
+    },
+    {
+      "name": "cluster_shade_aware_mppt_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "compute_bifacial_view_factor_3d_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "compute_shading_factor_table_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "convex_hull_2d_rs",
+      "bucket": "A",
+      "status": "pending_v2"
+    },
+    {
+      "name": "diagnose_scada_iec61724_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "dispatch_candidate_fast_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "dispatch_dc_coupled_rs",
+      "bucket": "B",
+      "status": "pending_v2"
+    },
+    {
+      "name": "dispatch_multi_constraint_bess_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "dispatch_spot_dp_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "dispatch_tou_peak_shaving_rs",
+      "bucket": "B",
+      "status": "pending_v2"
+    },
+    {
+      "name": "drape_tracker_tables_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "erbs_decompose_weather_rs",
+      "bucket": "A",
+      "status": "pending_v2"
+    },
+    {
+      "name": "evaluate_8760_from_shading_table_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "evaluate_single_diode_matrix_rs",
+      "bucket": "A",
+      "status": "pending_v2"
+    },
+    {
+      "name": "extract_dem_horizon_360_rs",
+      "bucket": "A",
+      "status": "pending_v2"
+    },
+    {
+      "name": "extract_pvc_top_quads_rs",
+      "bucket": "A",
+      "status": "pending_v2"
+    },
+    {
+      "name": "find_best_ond_config_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "fit_rbf_and_rank_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "fit_single_diode_iec61853_lm_rs",
+      "bucket": "A",
+      "status": "pending_v2"
+    },
+    {
+      "name": "inspect_weather_csv_rows_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "offset_polygon_2d_rs",
+      "bucket": "A",
+      "status": "pending_v2"
+    },
+    {
+      "name": "optimize_cable_tco_8760_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "optimize_predesign_pareto_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "optimize_roof_packing_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "optimize_terrain_grading_and_piles_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "pack_roof_grid_rs",
+      "bucket": "A",
+      "status": "pending_v2"
+    },
+    {
+      "name": "pack_webgl_instances_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "parse_dxf_document_rs",
+      "bucket": "A",
+      "status": "pending_v2"
+    },
+    {
+      "name": "parse_pvobjects_rs",
+      "bucket": "A",
+      "status": "pending_v2"
+    },
+    {
+      "name": "parse_sfi_csv_columnar",
+      "bucket": "A",
+      "status": "pending_v2"
+    },
+    {
+      "name": "plan_ground_polygon_layout_rs",
+      "bucket": "A",
+      "status": "pending_v2"
+    },
+    {
+      "name": "plan_mv_collection_network_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "plan_site_roads_and_fence_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "plan_tracker_polygon_layout_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "prescreen_pv_candidates_bvh_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "raycast_bvh_shading_rs",
+      "bucket": "A",
+      "status": "pending_v2"
+    },
+    {
+      "name": "raycast_scene_annual_shading_rs",
+      "bucket": "A",
+      "status": "pending_v2"
+    },
+    {
+      "name": "route_manhattan_3d_batch_rs",
+      "bucket": "B",
+      "status": "pending_v2"
+    },
+    {
+      "name": "run_monte_carlo_economics_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "scan_components_dir_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "search_catalog_inverter_sizing_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "select_maximin_anchors_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "serialize_dxf_entities_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "serialize_shd_tables_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "settle_columnar_single_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "simulate_mv_loadflow_and_sc_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "simulate_single_diode_pmp_rs",
+      "bucket": "A",
+      "status": "pending_v2"
+    },
+    {
+      "name": "simulate_string_electrical_mismatch_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "simulate_transformer_thermal_ageing_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "simulate_wind_stow_and_snow_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "solve_pan_stc_mpp_rs",
+      "bucket": "A",
+      "status": "pending_v2"
+    },
+    {
+      "name": "stitch_open_loops_rs",
+      "bucket": "A",
+      "status": "pending_v2"
+    },
+    {
+      "name": "sweep_bess_batch_rs",
+      "bucket": "B",
+      "status": "pending_v2"
+    },
+    {
+      "name": "sweep_multi_constraint_bess_batch_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "sweep_spot_bess_batch_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "synthesize_tmy_multiyear_rs",
+      "bucket": "C",
+      "status": "intentionally_removed"
+    },
+    {
+      "name": "triangulate_2d_rs",
+      "bucket": "A",
+      "status": "pending_v2"
+    },
+    {
+      "name": "triangulate_polygon_2d_rs",
+      "bucket": "A",
+      "status": "pending_v2"
+    },
+    {
+      "name": "usable_rects_for_parcel_rs",
+      "bucket": "A",
+      "status": "pending_v2"
+    }
+  ],
+  "rust_classes": [
+    {
+      "name": "TerrainGridIndex",
+      "bucket": "A",
+      "status": "pending_v2"
+    }
+  ],
+  "source_index_note": "All V1 Python files relative to src/pvsyst_auto, grouped by primary responsibility. This is a coverage index, not a port list. Mixed files follow the finer capability and export cuts. Removed tool shells do not remove retained engineering semantics.",
+  "v1_modules_by_capability": {
+    "advanced_storage": [
+      "engineering/_bess_augmentation.py",
+      "workflows/_bess_multi.py"
+    ],
+    "authorized_revision": [
+      "workflows/_change_evidence.py",
+      "workflows/_native_revision.py",
+      "workflows/_native_revision_inputs.py",
+      "workflows/_revision_assets.py",
+      "workflows/_revision_delivery.py",
+      "workflows/_revision_geometry.py",
+      "workflows/revision.py"
+    ],
+    "basic_bom": [
+      "engineering/_roof_electrical_bom.py",
+      "engineering/_routed_inventory.py",
+      "engineering/electrical_bom.py"
+    ],
+    "bess": [
+      "api/storage.py",
+      "energy/_bess_auto_sp.py",
+      "energy/_storage_dispatch_helpers.py",
+      "energy/storage.py",
+      "engineering/_economics_monthly_bess.py",
+      "engineering/_storage_pr.py",
+      "engineering/catalog_bess_selection.py",
+      "native/builtin_btr.py",
+      "workflows/_bess_calendar.py",
+      "workflows/_bess_calendar_settlement.py",
+      "workflows/_bess_dc.py",
+      "workflows/_bess_decision.py",
+      "workflows/_bess_kernels.py",
+      "workflows/_bess_opt_helpers.py",
+      "workflows/_bess_series.py",
+      "workflows/bess_dispatch.py",
+      "workflows/bess_optimize.py",
+      "workflows/revision_storage.py"
+    ],
+    "cable_tco_8760": [
+      "engineering/_cable_tco.py"
+    ],
+    "ci_roof": [
+      "scene/_roof_audit.py",
+      "scene/_roof_dxf_planes.py",
+      "scene/_roof_gable.py",
+      "scene/_roof_multi_orient.py",
+      "scene/_roof_planes.py",
+      "scene/_roof_rust.py",
+      "scene/roof_contacts.py",
+      "scene/roof_geometry.py",
+      "scene/roof_layout.py",
+      "workflows/_roof_multiplane.py",
+      "workflows/_roof_register.py",
+      "workflows/_roof_register_layout.py",
+      "workflows/_roof_register_options.py",
+      "workflows/_roof_register_wiring.py",
+      "workflows/_roof_section.py"
+    ],
+    "civil_geotech": [
+      "scene/_geotech_wind.py"
+    ],
+    "comparison": [
+      "api/_decision_entry.py",
+      "contracts/decision.py",
+      "contracts/trials.py",
+      "engineering/_decision_losses.py",
+      "engineering/_decision_report.py",
+      "engineering/comparison.py",
+      "engineering/decision.py",
+      "engineering/design_trials.py",
+      "engineering/meter_comparison.py",
+      "workflows/_decision_plan.py",
+      "workflows/_decision_run.py",
+      "workflows/_sweep_cache.py"
+    ],
+    "compatibility_shims": [
+      "__init__.py",
+      "__main__.py",
+      "_accel.py",
+      "_response_compact.py",
+      "api/__init__.py",
+      "components/__init__.py",
+      "contracts/__init__.py",
+      "energy/__init__.py",
+      "engineering/__init__.py",
+      "modeling/__init__.py",
+      "native/__init__.py",
+      "project/__init__.py",
+      "scene/__init__.py",
+      "weather/__init__.py",
+      "workflows/__init__.py"
+    ],
+    "components": [
+      "components/_ac_ceiling.py",
+      "components/_builder_metadata.py",
+      "components/_citation_spans.py",
+      "components/_ond_ratings.py",
+      "components/_ond_text.py",
+      "components/_ond_topology.py",
+      "components/_pan_columns.py",
+      "components/_pan_evidence.py",
+      "components/_pan_text.py",
+      "components/_pdf_table.py",
+      "components/_physics_calib.py",
+      "components/_single_diode_fit.py",
+      "components/_single_diode_matrix.py",
+      "components/_store_inspect.py",
+      "components/builder.py",
+      "components/cis.py",
+      "components/datasheet_extract.py",
+      "components/editor.py",
+      "components/qualification.py",
+      "components/single_diode.py",
+      "components/store.py",
+      "engineering/component_limits.py",
+      "pvobject.py",
+      "workflows/_device_probe.py",
+      "workflows/_equipment_catalog.py",
+      "workflows/_equipment_columns.py",
+      "workflows/_equipment_options.py",
+      "workflows/_equipment_ratings.py",
+      "workflows/_equipment_tables.py",
+      "workflows/_equipment_text.py",
+      "workflows/device_check.py"
+    ],
+    "dem_hydrology": [
+      "scene/_hydrology.py"
+    ],
+    "diagnostics": [
+      "contracts/meter_report.py",
+      "engineering/_diagnostics_checks.py",
+      "engineering/_loss_provenance.py",
+      "engineering/_meter_dispatch.py",
+      "engineering/_meter_field_validation.py",
+      "engineering/diagnostics.py",
+      "engineering/network_meters.py",
+      "engineering/verification_gate.py",
+      "modeling/diagnostics.py",
+      "native/_cli_diagnostics.py",
+      "native/error_diagnosis.py"
+    ],
+    "display_reports": [
+      "scene/dxf_export.py",
+      "workflows/_report_finance.py",
+      "workflows/_report_i18n.py",
+      "workflows/_report_meter.py",
+      "workflows/_report_run.py",
+      "workflows/_report_sections.py",
+      "workflows/_report_shards.py",
+      "workflows/report.py",
+      "workflows/report_layout.py"
+    ],
+    "electrical": [
+      "components/electrical.py",
+      "engineering/_catalog_origin.py",
+      "engineering/_generation_boundaries.py",
+      "engineering/_inverter_limits.py",
+      "engineering/_om_bridge.py",
+      "engineering/_routed_ac.py",
+      "engineering/_routed_projection.py",
+      "engineering/_sizing_basis.py",
+      "engineering/_sizing_helpers.py",
+      "engineering/_workspace_catalog.py",
+      "engineering/ac_balance.py",
+      "engineering/asymmetric_sizing.py",
+      "engineering/catalog_selection.py",
+      "engineering/inverter_output.py",
+      "engineering/maintenance.py",
+      "engineering/pvc_sizing.py",
+      "engineering/review.py",
+      "engineering/sizing.py",
+      "engineering/wiring_search.py",
+      "modeling/_mppt_allocation.py",
+      "modeling/_resolve_pvc.py",
+      "modeling/aggregate.py",
+      "modeling/contracts.py",
+      "modeling/electrical.py",
+      "modeling/intent.py",
+      "modeling/partition.py",
+      "modeling/patch.py",
+      "modeling/projectors.py",
+      "modeling/regular.py",
+      "modeling/resolve.py",
+      "modeling/wiring.py",
+      "project/circuit.py",
+      "project/circuit_branches.py",
+      "project/circuit_core.py",
+      "scene/_pvc_capacity.py",
+      "workflows/_dc_wiring.py",
+      "workflows/_placement_wiring.py",
+      "workflows/_source_wiring.py",
+      "workflows/_voltage_constraints.py",
+      "workflows/_voltage_register.py",
+      "workflows/_voltage_window.py"
+    ],
+    "evidence": [
+      "components/source_binding.py",
+      "components/source_evidence.py",
+      "contracts/evidence.py",
+      "contracts/outcomes.py",
+      "contracts/requests.py",
+      "contracts/routing.py",
+      "validation.py",
+      "weather/_source_format.py",
+      "workflows/_account_constraints.py",
+      "workflows/_beam_constraints.py",
+      "workflows/_beam_register.py",
+      "workflows/_cabling_feedback.py",
+      "workflows/_conflict_impact.py",
+      "workflows/_constraint_text.py",
+      "workflows/_design_evidence.py",
+      "workflows/_design_fact_lines.py",
+      "workflows/_design_facts_extract.py",
+      "workflows/_design_facts_geo.py",
+      "workflows/_design_grid_limit.py",
+      "workflows/_design_outputs.py",
+      "workflows/_design_plan.py",
+      "workflows/_design_quantity_scope.py",
+      "workflows/_gap_evidence.py",
+      "workflows/_input_resolution.py",
+      "workflows/_inspection_evidence.py",
+      "workflows/_installation_evidence.py",
+      "workflows/_intake_conflicts.py",
+      "workflows/_intake_records.py",
+      "workflows/_ordered_model.py",
+      "workflows/_physical_checks.py",
+      "workflows/_project_intake.py",
+      "workflows/_pv_fact_registers.py",
+      "workflows/_pv_fact_tables.py",
+      "workflows/_register_arrays.py",
+      "workflows/_source_basis.py",
+      "workflows/_source_constraints.py",
+      "workflows/_source_terms.py",
+      "workflows/_source_totals.py",
+      "workflows/_spacing_constraints.py",
+      "workflows/design.py",
+      "workflows/design_facts.py",
+      "workflows/design_helpers.py",
+      "workflows/physical_design.py",
+      "workflows/sourced_design.py"
+    ],
+    "excel_report": [
+      "workflows/_excel_annual_sheets.py",
+      "workflows/_excel_bankable.py",
+      "workflows/_excel_fast.py",
+      "workflows/_excel_monthly.py",
+      "workflows/excel_report.py"
+    ],
+    "fixed_ground": [
+      "modeling/_ground_design.py",
+      "modeling/_ground_geometry.py",
+      "project/utility_inputs.py",
+      "workflows/_fixed_design.py",
+      "workflows/_ground_register.py",
+      "workflows/_ground_register_layout.py",
+      "workflows/_ground_register_options.py",
+      "workflows/_ground_register_wiring.py",
+      "workflows/ground_placement.py",
+      "workflows/utility.py",
+      "workflows/utility_validation.py"
+    ],
+    "ground_dome": [
+      "scene/dome.py"
+    ],
+    "handover": [
+      "contracts/reporting.py",
+      "contracts/sharded_delivery.py",
+      "replay.py",
+      "workflows/_decision_delivery.py",
+      "workflows/_decision_replay.py",
+      "workflows/_delivery_audit_pack.py",
+      "workflows/_delivery_hooks.py",
+      "workflows/_handover_constraints.py",
+      "workflows/_handover_documents.py",
+      "workflows/_handover_evidence.py",
+      "workflows/_handover_files.py",
+      "workflows/_handover_hourly.py",
+      "workflows/_handover_inputs.py",
+      "workflows/_handover_monthly.py",
+      "workflows/_handover_native.py",
+      "workflows/_handover_scope.py",
+      "workflows/_package_result.py",
+      "workflows/_shard_delivery.py",
+      "workflows/attachments.py",
+      "workflows/engineering_delivery.py"
+    ],
+    "house": [
+      "contracts/house_assets.py",
+      "workflows/_house_assets.py",
+      "workflows/_house_capacity.py",
+      "workflows/_house_preflight.py",
+      "workflows/_house_sources.py",
+      "workflows/house.py",
+      "workflows/house_auto.py",
+      "workflows/house_evidence.py",
+      "workflows/house_mapping.py"
+    ],
+    "jobs": [
+      "contracts/jobs.py",
+      "native/_budget.py",
+      "workflows/_batch_jobs.py",
+      "workflows/_batch_results.py",
+      "workflows/_design_jobs.py",
+      "workflows/_job_targets.py",
+      "workflows/_progress_checkpoint.py",
+      "workflows/_sim_job_store.py",
+      "workflows/_sim_jobs.py",
+      "workflows/_study_jobs.py",
+      "workflows/batch.py",
+      "workflows/progress.py"
+    ],
+    "legacy_selector_iteration": [
+      "api/schemas_iteration.py",
+      "contracts/selector.py",
+      "modeling/rank.py",
+      "workflows/_iteration_gaps.py",
+      "workflows/_iteration_screen.py",
+      "workflows/_optimize_helpers.py",
+      "workflows/_selector_gate.py",
+      "workflows/_selector_jobs.py",
+      "workflows/_selector_report.py",
+      "workflows/design_selector.py",
+      "workflows/design_selector_roof.py",
+      "workflows/iteration.py",
+      "workflows/optimize.py"
+    ],
+    "load": [
+      "energy/profiles.py",
+      "native/load.py",
+      "native/load_records.py",
+      "scene/_author_profiles.py",
+      "workflows/_schedule_csv.py",
+      "workflows/load_variant.py"
+    ],
+    "monte_carlo": [
+      "engineering/_monte_carlo.py"
+    ],
+    "mv_collection_network": [
+      "engineering/_mv_collection.py"
+    ],
+    "mv_loadflow_and_sc": [
+      "engineering/_mv_powerflow.py"
+    ],
+    "native": [
+      "api/results.py",
+      "api/simulation.py",
+      "engineering/_output_clock.py",
+      "native/_csv_cache.py",
+      "native/_report_output.py",
+      "native/_winlaunch.py",
+      "native/_winlaunch_guard.py",
+      "native/cli.py",
+      "native/csv_reader.py",
+      "native/errors.py",
+      "native/headless.py",
+      "native/inputs.py",
+      "native/profile.py",
+      "native/variant_cache.py",
+      "results.py",
+      "scene/native_records.py",
+      "weather/_native_validation.py",
+      "workflows/_run_evidence.py",
+      "workflows/_run_receipt.py",
+      "workflows/_simulation_helpers.py",
+      "workflows/closed_loop_verify.py",
+      "workflows/execution.py",
+      "workflows/simulation.py"
+    ],
+    "physical_effects": [
+      "contracts/network.py",
+      "energy/_system_controls.py",
+      "energy/ageing.py",
+      "energy/cable_sections.py",
+      "energy/dc.py",
+      "energy/p50_p90.py",
+      "energy/system.py",
+      "energy/transformers.py",
+      "energy/unavailability.py",
+      "engineering/network.py",
+      "engineering/network_inputs.py",
+      "engineering/physical_effects.py",
+      "engineering/routed_network.py",
+      "workflows/_design_losses.py",
+      "workflows/_effects.py",
+      "workflows/_loss_model.py",
+      "workflows/_network_design.py",
+      "workflows/_pv_thermal.py",
+      "workflows/_study_ageing.py",
+      "workflows/_wind_native.py",
+      "workflows/_wind_thermal.py"
+    ],
+    "predesign_pareto": [
+      "workflows/_pareto_opt.py"
+    ],
+    "preview_html": [
+      "contracts/preview.py",
+      "workflows/_preview_analytics.py",
+      "workflows/_preview_interact.py",
+      "workflows/_preview_scene.py",
+      "workflows/_preview_webgl.py",
+      "workflows/preview_html.py"
+    ],
+    "repower": [
+      "api/schemas_repower.py",
+      "workflows/_repower_helpers.py",
+      "workflows/repower.py",
+      "workflows/repower_baseline.py",
+      "workflows/repower_ops.py"
+    ],
+    "revenue_stacking": [
+      "engineering/_revenue_stacking.py"
+    ],
+    "run_feasibility_study": [
+      "workflows/_feasibility_advanced.py",
+      "workflows/_feasibility_house.py"
+    ],
+    "rust_policy": [
+      "engineering/_settlement_fast.py",
+      "engineering/_sizing_rust.py",
+      "weather/_qa_rust.py"
+    ],
+    "scada_diag": [
+      "engineering/_scada_diag.py"
+    ],
+    "scene": [
+      "contracts/layout.py",
+      "contracts/placement.py",
+      "modeling/scene.py",
+      "project/_workspace_layout.py",
+      "scene/_cad_coverage.py",
+      "scene/_cad_pvc_parser.py",
+      "scene/_geom_clash.py",
+      "scene/_model_identity.py",
+      "scene/_scene_geom_rust.py",
+      "scene/_scene_prep_rust.py",
+      "scene/_surface_topology.py",
+      "scene/author.py",
+      "scene/cad_import.py",
+      "scene/dxf_geometry.py",
+      "scene/dxf_import.py",
+      "scene/exclusions.py",
+      "scene/geometry.py",
+      "scene/gis_import.py",
+      "scene/mapping.py",
+      "scene/obstacle_records.py",
+      "scene/orientations.py",
+      "scene/partition.py",
+      "scene/pvc_clustering.py",
+      "scene/reader.py",
+      "scene/terrain.py",
+      "workflows/_beam_geometry.py",
+      "workflows/_installed_scene.py",
+      "workflows/_layout_geometry.py",
+      "workflows/_layout_strings.py",
+      "workflows/_placement_geometry.py",
+      "workflows/_spatial_evidence.py",
+      "workflows/physical_layout.py",
+      "workflows/scene_import.py"
+    ],
+    "settlement": [
+      "engineering/_decision_economics.py",
+      "engineering/_economics_helpers.py",
+      "engineering/_economics_monthly.py",
+      "engineering/_economics_monthly_bankable.py",
+      "engineering/_economics_monthly_risk.py",
+      "engineering/_economics_monthly_tou.py",
+      "engineering/_meter_settlement.py",
+      "engineering/economics.py",
+      "engineering/revenue.py",
+      "workflows/_owner_settlement.py",
+      "workflows/_sensitivity.py"
+    ],
+    "site_roads_and_fence": [
+      "scene/_civil_roads.py"
+    ],
+    "sld_export": [
+      "workflows/sld_export.py"
+    ],
+    "spot_prices": [
+      "engineering/_spot_prices.py",
+      "workflows/_bess_spot.py"
+    ],
+    "standalone": [
+      "project/standalone.py"
+    ],
+    "surface": [
+      "api/_schema_base.py",
+      "api/_schema_compact.py",
+      "api/context.py",
+      "api/engineering.py",
+      "api/projects.py",
+      "api/runtime.py",
+      "api/schemas.py",
+      "api/schemas_decision.py",
+      "api/schemas_design.py",
+      "api/schemas_devices.py",
+      "api/schemas_economics.py",
+      "api/schemas_facts.py",
+      "api/schemas_limits.py",
+      "api/schemas_losses.py",
+      "api/schemas_network.py",
+      "api/schemas_scene.py"
+    ],
+    "surrogates": [
+      "workflows/_bifacial_vf.py",
+      "workflows/_bvh_surrogate.py",
+      "workflows/_shade_mismatch.py",
+      "workflows/_shade_mppt.py",
+      "workflows/_shading_table.py"
+    ],
+    "terrain_grading_and_piles": [
+      "scene/_grading_piles.py"
+    ],
+    "tracker": [
+      "project/_tracking_dome.py",
+      "project/tracking.py",
+      "scene/tracker_layout.py"
+    ],
+    "tx_thermal": [
+      "engineering/_tx_thermal.py"
+    ],
+    "weather": [
+      "api/weather.py",
+      "contracts/weather.py",
+      "project/_synthesize_meteo.py",
+      "weather/_horizon_dem.py",
+      "weather/_hourly_clock.py",
+      "weather/_met_calendar.py",
+      "weather/_monthly_bias.py",
+      "weather/_readback.py",
+      "weather/_station_request.py",
+      "weather/_station_validation.py",
+      "weather/acquisition.py",
+      "weather/horizon.py",
+      "weather/preparation.py",
+      "weather/shared.py",
+      "workflows/_design_weather.py",
+      "workflows/_revision_weather.py",
+      "workflows/_simulation_weather.py",
+      "workflows/_weather_csv_routing.py",
+      "workflows/_wind_weather.py"
+    ],
+    "wind_stow_and_snow": [
+      "weather/_tmy_stow.py"
+    ],
+    "workspace": [
+      "project/_variant_io.py",
+      "project/bifacial.py",
+      "project/paths.py",
+      "project/synthesize.py",
+      "project/temperatures.py",
+      "project/template.py",
+      "project/transactions.py",
+      "project/variant_updates.py",
+      "project/variants.py"
+    ]
+  }
+}

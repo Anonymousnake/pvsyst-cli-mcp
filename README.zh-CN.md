@@ -1,5 +1,7 @@
 # PVsyst CLI MCP
 
+> **V2 开发分支（0.200.0），尚未发布。** 不兼容的变更见 [V2 设计约定](docs/v2/v2-contracts.md)。以下指南介绍已发布的 V1，不代表 V2 已实现的功能。
+
 [![PyPI version](https://img.shields.io/pypi/v/pvsyst-cli-mcp.svg)](https://pypi.org/project/pvsyst-cli-mcp/)
 [![Python versions](https://img.shields.io/pypi/pyversions/pvsyst-cli-mcp.svg)](https://pypi.org/project/pvsyst-cli-mcp/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)

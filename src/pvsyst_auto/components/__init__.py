@@ -1,1 +1,0 @@
-"""PVsyst components operations."""

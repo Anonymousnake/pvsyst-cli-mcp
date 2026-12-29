@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "python_ast": "3.12",
+  "production_root": "src/pvsyst_auto",
+  "test_root": "tests",
+  "v2_scripts": ["scripts/arch_report.py", "scripts/run_tests.py", "scripts/test_tiers.py"],
+  "file_lines": {"notice_from": 1201, "review_from": 1501, "hard_max": null},
+  "function": {
+    "nodes": ["FunctionDef", "AsyncFunctionDef", "Lambda"],
+    "span": "end_lineno - lineno + 1",
+    "include_decorators_in_span": false,
+    "charge_nested_to_parent": true,
+    "green_max_lines": 80, "green_max_decisions": 15,
+    "max_lines": 100, "max_decisions": 25,
+    "decisions": {
+      "If": 1, "IfExp": 1, "For": 1, "AsyncFor": 1, "While": 1, "ExceptHandler": 1,
+      "With": 0, "AsyncWith": 0, "comprehension": "1 + len(ifs)",
+      "BoolOp": "len(values) - 1", "Compare": "len(ops) - 1",
+      "match_case": "1 + int(guard is not None)", "default": 0
+    }
+  },
+  "packages": ["domain", "intake", "modeling", "native", "native.kernel", "decision", "delivery", "surface", "extensions"],
+  "root_modules": ["__init__", "__main__", "bootstrap", "service", "verify"],
+  "allowed_imports": {
+    "__init__": [], "__main__": ["bootstrap"],
+    "bootstrap": ["surface", "service", "native.session", "extensions"],
+    "service": ["verify", "intake", "modeling", "native.session", "decision", "delivery", "domain"],
+    "verify": ["intake", "modeling", "native.session", "decision", "delivery.integrity", "domain"],
+    "surface": ["service", "domain"],
+    "intake": ["domain", "native.codecs"], "modeling": ["domain", "native.kernel"],
+    "native": ["domain", "native.kernel"], "native.session": ["domain", "native.codecs"],
+    "native.codecs": ["domain", "native.kernel"], "native.kernel": ["_core_rs"],
+    "decision": ["domain"], "delivery": ["domain"], "domain": [],
+    "extensions": ["domain", "decision", "native.kernel"]
+  },
+  "stdlib_only": ["domain"],
+  "private_modules": {
+    "pattern": "_*.py", "exclude": ["__init__.py", "__main__.py"],
+    "review_from": 20, "max_total": 25, "max_per_leaf": 1,
+    "forbidden_packages": ["domain", "intake"], "allowlist": [], "downward_only": true,
+    "max_cross_package_imports": 0
+  },
+  "graph": {
+    "max_cyclic_sccs": 0, "max_core_to_extensions": 0, "composition_roots": ["bootstrap"],
+    "compiled_module": "_core_rs", "compiled_importer": "native.kernel",
+    "include_local_lazy_type_checking_dynamic": true, "reject_unresolved_internal_dynamic": true,
+    "fan_out_notice_above": 10, "max_fan_out_non_root": 20,
+    "fan_in_review_above": 12, "fan_in_critical_above": 30, "report_single_importer": true
+  },
+  "anti_gaming": {
+    "reject_multi_statement_lines": true, "reject_unexplained_one_caller_forwarding_chains": true,
+    "forwarding_allowlist": [], "dispatch_warn_above": 15, "dispatch_require_ownership_above": 25,
+    "dispatch_require_unique_keys_and_exhaustive_tests": true, "dispatch_owners": {}
+  },
+  "tests": {"max_test_to_test_imports": 0, "support_package": "tests.support", "allow_version_names": false},
+  "mcp": {
+    "max_tools": 16, "target_bytes": 30000, "max_bytes": 32000, "max_schema_depth": 10,
+    "tools": ["pv_status", "pv_catalog", "pv_inspect", "pv_component", "pv_weather", "pv_load",
+              "pv_plan_design", "pv_plan_revision", "pv_plan_comparison", "pv_run", "pv_execute", "pv_job",
+              "pv_results", "pv_price", "pv_export", "pv_verify"]
+  }
+}

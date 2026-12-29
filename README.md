@@ -1,5 +1,7 @@
 # PVsyst CLI MCP
 
+> **V2 development branch (0.200.0), not a release.** See the [V2 contracts](docs/v2/v2-contracts.md) for the breaking rewrite. The guide below describes the published V1 product, not the unfinished V2 runtime.
+
 [![PyPI version](https://img.shields.io/pypi/v/pvsyst-cli-mcp.svg)](https://pypi.org/project/pvsyst-cli-mcp/)
 [![Python versions](https://img.shields.io/pypi/pyversions/pvsyst-cli-mcp.svg)](https://pypi.org/project/pvsyst-cli-mcp/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
