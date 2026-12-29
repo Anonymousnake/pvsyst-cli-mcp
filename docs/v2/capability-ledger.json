@@ -44,7 +44,13 @@
       "id": "load",
       "bucket": "A",
       "description": "Time zones, load preparation, profiles, meter intervals and aligned schedules",
-      "status": "pending_v2"
+      "status": "verified",
+      "gate": "W2 offline: fixed-offset metered profiles and tariff alignment",
+      "evidence": [
+        "tests/unit/intake/test_weather_extract.py",
+        "tests/unit/decision/test_decision.py",
+        "tests/integration/test_core_handoff.py::CoreHandoffTests::test_meter_energy_reaches_screening_once_on_the_original_time_axis"
+      ]
     },
     {
       "id": "fixed_ground",
@@ -104,7 +110,12 @@
       "id": "comparison",
       "bucket": "A",
       "description": "Feasibility, candidate screening, native shortlist, ties, eligibility, uncertainty, holds and adjudication",
-      "status": "pending_v2"
+      "status": "verified",
+      "gate": "W2 offline: feasibility, shortlist and adjudication on synthetic native receipts",
+      "evidence": [
+        "tests/unit/decision/test_decision.py",
+        "tests/unit/domain/test_records.py"
+      ]
     },
     {
       "id": "settlement",
@@ -577,12 +588,16 @@
     {
       "name": "batch_rect_overlaps_polygons_rs",
       "bucket": "A",
-      "status": "pending_v2"
+      "status": "verified",
+      "gate": "W2 staged release wheel, kernel ABI 1",
+      "evidence": "tests/integration/test_rust_kernel.py::KernelGeometryTests::test_concave_roof_area_and_boundaries"
     },
     {
       "name": "batch_table_corners_3d_rs",
       "bucket": "A",
-      "status": "pending_v2"
+      "status": "verified",
+      "gate": "W2 staged release wheel, kernel ABI 1",
+      "evidence": "tests/integration/test_rust_kernel.py::KernelGeometryTests::test_fixed_table_inclination_and_rejected_kind"
     },
     {
       "name": "build_xlsx_sheet_xml_rs",
@@ -592,27 +607,37 @@
     {
       "name": "calibrate_low_light_200_rs",
       "bucket": "A",
-      "status": "pending_v2"
+      "status": "verified",
+      "gate": "W2 staged release wheel, kernel ABI 1",
+      "evidence": "tests/integration/test_rust_kernel.py::KernelPhysicsTests::test_calibrations_against_synthetic_operating_points"
     },
     {
       "name": "calibrate_mu_gamma_rs",
       "bucket": "A",
-      "status": "pending_v2"
+      "status": "verified",
+      "gate": "W2 staged release wheel, kernel ABI 1",
+      "evidence": "tests/integration/test_rust_kernel.py::KernelPhysicsTests::test_calibrations_against_synthetic_operating_points"
     },
     {
       "name": "check_polygons_self_intersecting_rs",
       "bucket": "A",
-      "status": "pending_v2"
+      "status": "verified",
+      "gate": "W2 staged release wheel, kernel ABI 1",
+      "evidence": "tests/integration/test_rust_kernel.py::KernelGeometryTests::test_concave_roof_area_and_boundaries"
     },
     {
       "name": "clip_polygon_2d_rs",
       "bucket": "A",
-      "status": "pending_v2"
+      "status": "verified",
+      "gate": "W2 staged release wheel, kernel ABI 1",
+      "evidence": "tests/integration/test_rust_kernel.py::KernelGeometryTests::test_layout_counts_setbacks_and_exclusions"
     },
     {
       "name": "cluster_pvc_orientations_rs",
       "bucket": "A",
-      "status": "pending_v2"
+      "status": "verified",
+      "gate": "W2 staged release wheel, kernel ABI 1",
+      "evidence": "tests/integration/test_rust_kernel.py::KernelGeometryTests::test_pvc_translation_and_circular_azimuth"
     },
     {
       "name": "cluster_shade_aware_mppt_rs",
@@ -632,7 +657,9 @@
     {
       "name": "convex_hull_2d_rs",
       "bucket": "A",
-      "status": "pending_v2"
+      "status": "verified",
+      "gate": "W2 staged release wheel, kernel ABI 1",
+      "evidence": "tests/integration/test_rust_kernel.py::KernelGeometryTests::test_concave_roof_area_and_boundaries"
     },
     {
       "name": "diagnose_scada_iec61724_rs",
@@ -672,7 +699,9 @@
     {
       "name": "erbs_decompose_weather_rs",
       "bucket": "A",
-      "status": "pending_v2"
+      "status": "verified",
+      "gate": "W2 staged release wheel, kernel ABI 1",
+      "evidence": "tests/integration/test_rust_kernel.py::KernelPhysicsTests::test_horizon_cardinals_and_irradiance_limits"
     },
     {
       "name": "evaluate_8760_from_shading_table_rs",
@@ -682,17 +711,23 @@
     {
       "name": "evaluate_single_diode_matrix_rs",
       "bucket": "A",
-      "status": "pending_v2"
+      "status": "verified",
+      "gate": "W2 staged release wheel, kernel ABI 1",
+      "evidence": "tests/integration/test_rust_kernel.py::KernelPhysicsTests::test_diode_maximum_against_analytic_power_derivative"
     },
     {
       "name": "extract_dem_horizon_360_rs",
       "bucket": "A",
-      "status": "pending_v2"
+      "status": "verified",
+      "gate": "W2 staged release wheel, kernel ABI 1",
+      "evidence": "tests/integration/test_rust_kernel.py::KernelPhysicsTests::test_horizon_cardinals_and_irradiance_limits"
     },
     {
       "name": "extract_pvc_top_quads_rs",
       "bucket": "A",
-      "status": "pending_v2"
+      "status": "verified",
+      "gate": "W2 staged release wheel, kernel ABI 1",
+      "evidence": "tests/integration/test_rust_kernel.py::KernelGeometryTests::test_pvc_translation_and_circular_azimuth"
     },
     {
       "name": "find_best_ond_config_rs",
@@ -707,7 +742,9 @@
     {
       "name": "fit_single_diode_iec61853_lm_rs",
       "bucket": "A",
-      "status": "pending_v2"
+      "status": "verified",
+      "gate": "W2 staged release wheel, kernel ABI 1",
+      "evidence": "tests/integration/test_rust_kernel.py::KernelPhysicsTests::test_calibrations_against_synthetic_operating_points"
     },
     {
       "name": "inspect_weather_csv_rows_rs",
@@ -717,7 +754,9 @@
     {
       "name": "offset_polygon_2d_rs",
       "bucket": "A",
-      "status": "pending_v2"
+      "status": "verified",
+      "gate": "W2 staged release wheel, kernel ABI 1",
+      "evidence": "tests/integration/test_rust_kernel.py::KernelGeometryTests::test_layout_counts_setbacks_and_exclusions"
     },
     {
       "name": "optimize_cable_tco_8760_rs",
@@ -742,7 +781,9 @@
     {
       "name": "pack_roof_grid_rs",
       "bucket": "A",
-      "status": "pending_v2"
+      "status": "verified",
+      "gate": "W2 staged release wheel, kernel ABI 1",
+      "evidence": "tests/integration/test_rust_kernel.py::KernelGeometryTests::test_layout_counts_setbacks_and_exclusions"
     },
     {
       "name": "pack_webgl_instances_rs",
@@ -752,22 +793,30 @@
     {
       "name": "parse_dxf_document_rs",
       "bucket": "A",
-      "status": "pending_v2"
+      "status": "verified",
+      "gate": "W2 staged release wheel, kernel ABI 1",
+      "evidence": "tests/integration/test_rust_kernel.py::KernelCodecTests::test_dxf_point_and_closed_chain"
     },
     {
       "name": "parse_pvobjects_rs",
       "bucket": "A",
-      "status": "pending_v2"
+      "status": "verified",
+      "gate": "W2 staged release wheel, kernel ABI 1",
+      "evidence": "tests/integration/test_rust_kernel.py::KernelCodecTests::test_pvobject_retains_duplicate_values_and_source_lines"
     },
     {
       "name": "parse_sfi_csv_columnar",
       "bucket": "A",
-      "status": "pending_v2"
+      "status": "verified",
+      "gate": "W2 staged release wheel, kernel ABI 1",
+      "evidence": "tests/integration/test_rust_kernel.py::KernelCodecTests::test_sfi_columns_and_calendar"
     },
     {
       "name": "plan_ground_polygon_layout_rs",
       "bucket": "A",
-      "status": "pending_v2"
+      "status": "verified",
+      "gate": "W2 staged release wheel, kernel ABI 1",
+      "evidence": "tests/integration/test_rust_kernel.py::KernelGeometryTests::test_layout_counts_setbacks_and_exclusions"
     },
     {
       "name": "plan_mv_collection_network_rs",
@@ -792,12 +841,16 @@
     {
       "name": "raycast_bvh_shading_rs",
       "bucket": "A",
-      "status": "pending_v2"
+      "status": "verified",
+      "gate": "W2 staged release wheel, kernel ABI 1",
+      "evidence": "tests/integration/test_rust_kernel.py::KernelGeometryTests::test_occlusion_excludes_self_and_counts_blocked_samples"
     },
     {
       "name": "raycast_scene_annual_shading_rs",
       "bucket": "A",
-      "status": "pending_v2"
+      "status": "verified",
+      "gate": "W2 staged release wheel, kernel ABI 1",
+      "evidence": "tests/integration/test_rust_kernel.py::KernelGeometryTests::test_occlusion_excludes_self_and_counts_blocked_samples"
     },
     {
       "name": "route_manhattan_3d_batch_rs",
@@ -847,7 +900,9 @@
     {
       "name": "simulate_single_diode_pmp_rs",
       "bucket": "A",
-      "status": "pending_v2"
+      "status": "verified",
+      "gate": "W2 staged release wheel, kernel ABI 1",
+      "evidence": "tests/integration/test_rust_kernel.py::KernelPhysicsTests::test_diode_maximum_against_analytic_power_derivative"
     },
     {
       "name": "simulate_string_electrical_mismatch_rs",
@@ -867,12 +922,16 @@
     {
       "name": "solve_pan_stc_mpp_rs",
       "bucket": "A",
-      "status": "pending_v2"
+      "status": "verified",
+      "gate": "W2 staged release wheel, kernel ABI 1",
+      "evidence": "tests/integration/test_rust_kernel.py::KernelPhysicsTests::test_diode_maximum_against_analytic_power_derivative"
     },
     {
       "name": "stitch_open_loops_rs",
       "bucket": "A",
-      "status": "pending_v2"
+      "status": "verified",
+      "gate": "W2 staged release wheel, kernel ABI 1",
+      "evidence": "tests/integration/test_rust_kernel.py::KernelCodecTests::test_dxf_point_and_closed_chain"
     },
     {
       "name": "sweep_bess_batch_rs",
@@ -897,24 +956,32 @@
     {
       "name": "triangulate_2d_rs",
       "bucket": "A",
-      "status": "pending_v2"
+      "status": "verified",
+      "gate": "W2 staged release wheel, kernel ABI 1",
+      "evidence": "tests/integration/test_rust_kernel.py::KernelGeometryTests::test_terrain_plane_and_both_cable_bend_orders"
     },
     {
       "name": "triangulate_polygon_2d_rs",
       "bucket": "A",
-      "status": "pending_v2"
+      "status": "verified",
+      "gate": "W2 staged release wheel, kernel ABI 1",
+      "evidence": "tests/integration/test_rust_kernel.py::KernelGeometryTests::test_concave_roof_area_and_boundaries"
     },
     {
       "name": "usable_rects_for_parcel_rs",
       "bucket": "A",
-      "status": "pending_v2"
+      "status": "verified",
+      "gate": "W2 staged release wheel, kernel ABI 1",
+      "evidence": "tests/integration/test_rust_kernel.py::KernelGeometryTests::test_layout_counts_setbacks_and_exclusions"
     }
   ],
   "rust_classes": [
     {
       "name": "TerrainGridIndex",
       "bucket": "A",
-      "status": "pending_v2"
+      "status": "verified",
+      "gate": "W2 staged release wheel, kernel ABI 1",
+      "evidence": "tests/integration/test_rust_kernel.py::KernelGeometryTests::test_terrain_plane_and_both_cable_bend_orders"
     }
   ],
   "source_index_note": "All V1 Python files relative to src/pvsyst_auto, grouped by primary responsibility. This is a coverage index, not a port list. Mixed files follow the finer capability and export cuts. Removed tool shells do not remove retained engineering semantics.",

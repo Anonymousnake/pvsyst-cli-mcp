@@ -1,0 +1,193 @@
+"""Closed native inventory, including the exact bytes needed for isolated replay."""
+
+from collections.abc import Mapping
+from hashlib import sha256
+import os
+from pathlib import Path, PurePosixPath, PureWindowsPath
+import re
+import stat
+from unicodedata import normalize
+
+from ..domain import Dependency, NativeExecutionPlan, fingerprint, require
+from .outputs import emit_sfi
+
+
+FOLDERS = {
+    "PRJ": "Projects", "variant": "Projects", "SIT": "Sites", "MET": "Meteo",
+    "scene": "Shadings", "SFI": "Models", "PAN": "ComposPV/PVmodules", "OND": "ComposPV/Inverters",
+}
+EXTRA_FOLDERS = (
+    "Results", "DataMeas", "Other", "Templates", "UserBatch", "UserData", "UserHourly",
+    "UserHourlyParams", "UserOptimization", "UserRecycleBin", "UserImages", "ComposPV/Batteries",
+    "ComposPV/Clients", "ComposPV/Gensets", "ComposPV/Pumps", "ComposPV/Regulators",
+    "ComposPV/RegulPmp", "ComposPV/Sellers",
+)
+RESULT = "Results/results.CSV"
+_REFERENCE = re.compile(r"\.(?:pan|ond|sit|met|shd|sfi|prj|v[c-z][a-z0-9]|hor|btr|rvt|csv|pvc2?|dat|txt)$", re.I)
+_AUXILIARY = {".hor", ".btr", ".rvt", ".csv", ".pvc", ".pvc2", ".dat", ".txt"}
+
+
+def digest(data: bytes) -> str:
+    require(type(data) is bytes and data, "missing dependency bytes")
+    return sha256(data).hexdigest()
+
+
+def safe_name(name: str) -> str:
+    parts = name.split("/")
+    for part in parts:
+        require(part and part == part.strip(" .") and not PureWindowsPath(part).is_reserved()
+                and not re.search(r'[\\:*?"<>|\x00-\x1f\x7f]', part), "unsafe native dependency path")
+    return normalize("NFC", name).casefold()
+
+
+def relative(item: Dependency) -> str:
+    safe_name(item.name)
+    name = PurePosixPath(item.name)
+    if item.role == "transitive":
+        require(len(name.parts) >= 2 and name.parts[0] in {folder.split('/')[0] for folder in
+                (*FOLDERS.values(), *EXTRA_FOLDERS)} - {"Results", "UserImages"}, "invalid transitive directory")
+        require(name.suffix.casefold() in _AUXILIARY, "unsupported or misclassified transitive format")
+        return item.name
+    suffix = {"variant": r"V[C-Z][0-9A-Z]", "scene": "SHD|PVC2"}.get(item.role, item.role)
+    require(re.fullmatch(suffix, name.suffix[1:], re.ASCII | re.I), "dependency role/extension mismatch")
+    folder = "UserData" if name.suffix.casefold() == ".pvc2" else FOLDERS[item.role]
+    target = folder + "/" + name.name
+    require(item.name in (name.name, target), "wrong native dependency directory")
+    return target
+
+
+def materialization_digest(dependencies: tuple[Dependency, ...]) -> str:
+    entries = tuple(sorted((relative(item), item.role, item.sha256) for item in dependencies))
+    return fingerprint("native-materialization", entries)
+
+
+def one(plan: NativeExecutionPlan, role: str) -> Dependency:
+    matches = [item for item in plan.dependencies if item.role == role]
+    require(len(matches) == 1, "ambiguous native dependency role")
+    return matches[0]
+
+
+def native_text(data: bytes) -> str:
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("cp1252")
+
+
+def _references(data: bytes, role: str) -> set[str]:
+    if role == "MET":
+        data = data.partition(b"End of PVObject pvMeteo")[0]
+        require(data.lstrip(b"\xef\xbb\xbf \n\r\t").startswith(b"PVObject_=pvMeteo"), "native MET required")
+    names = set()
+    for line in native_text(data).splitlines():
+        key, sep, raw = line.partition("=")
+        key = key.strip().casefold()
+        if not sep or key in ("comment", "subarrayname", "isfromfile") or role == "SFI" and key == "filenamewr":
+            continue
+        value = raw.strip()
+        if value.startswith('"') and value.endswith('"'):
+            value = value[1:-1]
+        file_field = key.endswith(("file", "filename")) or key.startswith("filename") or key == "nomf"
+        if _REFERENCE.search(value) or file_field or key in ("pvmodule", "ginverter"):
+            require(_REFERENCE.search(value), "missing or unrecognized native file reference")
+            names.add(safe_name(value))
+    return names
+
+
+def check_inventory(plan: NativeExecutionPlan, inputs: Mapping[str, bytes]) -> None:
+    require(materialization_digest(plan.dependencies) == plan.materialization_sha256,
+            "materialization digest mismatch")
+    require(set(inputs) == {item.name for item in plan.dependencies}, "missing or unbound dependency")
+    names = {}
+    links = {}
+    for item in plan.dependencies:
+        data = inputs[item.name]
+        require(digest(data) == item.sha256, "stale native dependency")
+        path = relative(item)
+        base = safe_name(PurePosixPath(path).name)
+        require(base not in names, "ambiguous native dependency basename")
+        names[base] = names[safe_name(path)] = item
+        links[item] = _references(data, item.role)
+    pending = [item for item in plan.dependencies if item.role != "transitive"]
+    seen = set()
+    while pending:
+        item = pending.pop()
+        if item not in seen:
+            seen.add(item)
+            for key in links[item]:
+                require(key in names, "unbound transitive dependency")
+                pending.append(names[key])
+    require(len(seen) == len(plan.dependencies), "unreachable transitive dependency")
+    project, variant = one(plan, "PRJ"), one(plan, "variant")
+    require(Path(project.name).stem.casefold() == Path(variant.name).stem.casefold(), "project/variant mismatch")
+    require(inputs[one(plan, "SFI").name] == emit_sfi(plan.output), "required_channel_missing: SFI mismatch")
+
+
+def _check_entry(info, *, directory: bool) -> None:
+    require(not stat.S_ISLNK(info.st_mode) and not getattr(info, "st_file_attributes", 0)
+            & stat.FILE_ATTRIBUTE_REPARSE_POINT, "linked native path")
+    require(stat.S_ISDIR(info.st_mode) or (not directory and stat.S_ISREG(info.st_mode)
+            and info.st_nlink == 1), "unsafe native file")
+
+
+def guard_path(path: Path) -> None:
+    for part in (path, *path.parents):
+        try:
+            info = part.lstat()
+        except FileNotFoundError:
+            continue
+        _check_entry(info, directory=part != path)
+
+
+def read_regular(path: Path) -> bytes:
+    guard_path(path)
+    require(path.is_file(), "missing native file")
+    with path.open("rb") as stream:
+        before = os.fstat(stream.fileno())
+        _check_entry(before, directory=False)
+        data = stream.read()
+        after = path.stat()
+    require(os.path.samestat(before, after) and before.st_mtime_ns == after.st_mtime_ns
+            and before.st_size == len(data) == after.st_size, "native file changed during read")
+    return data
+
+
+def create_workspace(root: Path) -> None:
+    guard_path(root)
+    root.mkdir(parents=True, exist_ok=False)
+    for folder in (*FOLDERS.values(), *EXTRA_FOLDERS):
+        (root / folder).mkdir(parents=True, exist_ok=True)
+
+
+def write_input(root: Path, item: Dependency, data: bytes) -> None:
+    require(digest(data) == item.sha256, "stale native dependency")
+    path = root / relative(item)
+    guard_path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("xb") as stream:
+        stream.write(data)
+
+
+def inventory(root: Path, plan: NativeExecutionPlan, *, completed: bool) -> dict[str, bytes]:
+    guard_path(root)
+    expected = {relative(item) for item in plan.dependencies}
+    if completed:
+        expected.add(RESULT)
+    actual = set()
+    require(root.is_dir(), "missing native workspace")
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        _check_entry(directory.lstat(), directory=True)
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                path = Path(entry.path)
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(path)
+                else:
+                    _check_entry(path.lstat(), directory=False)
+                    actual.add(path.relative_to(root).as_posix())
+    require(actual == expected, "missing, stale or unbound workspace files")
+    inputs = {item.name: read_regular(root / relative(item)) for item in plan.dependencies}
+    check_inventory(plan, inputs)
+    return inputs
