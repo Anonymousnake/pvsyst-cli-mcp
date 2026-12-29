@@ -28,12 +28,16 @@ _STAMPS = {"timestamp", "timestamp_utc"}
 _ROLES = {
     "ghi": "ghi", "dhi": "dhi", "tamb": "temperature", "t_amb": "temperature",
     "temperature": "temperature", "temp": "temperature", "windvel": "wind", "wind": "wind",
-    "load": "load", "p load": "power", "demand": "load",
+    "global_horizontal_irradiance": "ghi", "diffuse_horizontal_irradiance": "dhi",
+    "ambient_temperature": "temperature", "ambient_temp": "temperature", "air_temperature": "temperature",
+    "air_temp": "temperature", "t_air": "temperature", "wind_speed": "wind", "wind_vel": "wind",
+    "load": "load", "p load": "power", "p_load": "power", "demand": "load",
 }
 _SUFFIXES = {
     "w_m2": "W/m2", "wm2": "W/m2", "wh_m2": "Wh/m2", "whm2": "Wh/m2",
     "kwh_m2": "kWh/m2", "kwhm2": "kWh/m2", "mj_m2": "MJ/m2", "mjm2": "MJ/m2",
-    "c": "degC", "degc": "degC", "deg_c": "degC", "m_s": "m/s", "ms": "m/s",
+    "w/m2": "W/m2", "wh/m2": "Wh/m2", "kwh/m2": "kWh/m2", "mj/m2": "MJ/m2",
+    "deg_c": "degC", "c": "degC", "degc": "degC", "°c": "degC", "m_s": "m/s", "ms": "m/s", "m/s": "m/s",
     "w": "W", "kw": "kW", "wh": "Wh", "kwh": "kWh",
 }
 _TAGS = {"#Site", "#Country", "#Data Source", "#Latitude", "#Longitude", "#Altitude",
@@ -138,17 +142,36 @@ class WeatherLegend:
     channels: tuple[tuple[str, str, str | None], ...]
 
 
+def _legend_offset(value):
+    if match := re.fullmatch(r'([+-]?\d{1,4})\s*(?:min|minutes)', value, re.I):
+        minutes = int(match[1])
+    else:
+        match = re.fullmatch(r'(UTC\s*)?([+-])(\d{1,2})(?::([0-5]\d))?', value, re.I)
+        if not match or not (match[1] or match[4]):
+            raise ValueError('expected an explicit fixed UTC offset in weather legend')
+        minutes = int(match[3]) * 60 + int(match[4] or 0)
+        if match[2] == '-':
+            if not minutes:
+                raise ValueError('unknown UTC offset in weather legend')
+            minutes = -minutes
+    if not -720 <= minutes <= 840:
+        raise ValueError('weather legend UTC offset out of range')
+    return minutes
+
+
 def extract_weather_legend(data: bytes) -> WeatherLegend:
     """Read explicit station, standard-time offset and channel captions from an instruction sheet."""
     if type(data) is not bytes or b'\0' in data:
         raise ValueError('expected weather instruction bytes')
     text = data.decode('utf-8-sig')
-    stations = re.findall(r'\bstation ID[ \t]+([\w-]+(?:\.[\w-]+)*)(?=\.?\s|[;,]|\.?$)', text, re.I)
-    offsets = re.findall(r'\bUTC offset[ \t]+([+-]?[0-9]{1,4})[ \t]+minutes\b', text, re.I)
     lines = [line for line in text.splitlines() if re.search(r'=\s*interval start\b', line, re.I)]
+    metadata = '\n'.join(line for line in text.splitlines() if line not in lines)
+    stations = re.findall(r'\bstation ID(?:[ \t]*[:=][ \t]*|[ \t]+)([\w-]+(?:\.[\w-]+)*)(?=\.?\s|[;,]|\.?$)', metadata, re.I)
+    offsets = re.findall(r'\bUTC offset(?:[ \t]*[:=][ \t]*|[ \t]+)([^;,\r\n]+)', metadata, re.I)
     if len(stations) != 1 or len(offsets) != 1 or len(lines) != 1:
         raise ValueError('missing or ambiguous station, UTC offset or channel legend')
-    return WeatherLegend(sha256(data).hexdigest(), stations[0], int(offsets[0]), legend_channels(lines[0]))
+    offset = _legend_offset(offsets[0].strip().removesuffix('.'))
+    return WeatherLegend(sha256(data).hexdigest(), stations[0], offset, legend_channels(lines[0]))
 
 
 def legend_channels(line):
@@ -168,10 +191,15 @@ def legend_channels(line):
 
 
 def _heading(name):
-    key = name.casefold()
-    if key in ("interval_start", "record_time", "interval start", "record time"):
+    key = name.strip().casefold()
+    if key in _CAPTIONS:
+        return _CAPTIONS[key]
+    key = key.replace(" ", "_").replace("²", "2")
+    if key in ("interval_start", "record_time", "timestamp_local", "local_timestamp", "interval_start_local"):
         return "timestamp", None
-    if key in ("station_id", "station id"):
+    if key == "interval_start_utc":
+        return "timestamp_utc", None
+    if key == "station_id":
         return "station", None
     if key in _DATE_FIELDS | _STAMPS:
         return key, None
@@ -179,7 +207,7 @@ def _heading(name):
         return "timestamp", None
     unit = None
     if match := re.fullmatch(r"(.+?)\s*(?:\[([^\]]+)\]|\(([^)]+)\))", name):
-        key = match[1].lower()
+        key = match[1].casefold().replace(" ", "_")
         unit = match[2] or match[3]
     elif key not in _ROLES:
         for suffix, symbol in _SUFFIXES.items():
@@ -235,7 +263,9 @@ def _headings(header, legend):
         role, unit = _heading(name)
         declared = bindings.pop(name.casefold(), None)
         if declared:
-            if (role and role != declared[0]) or (unit and declared[1] and unit != declared[1]):
+            if (role and role != declared[0]) or (unit and declared[0] in ("station", "timestamp")):
+                raise ValueError('channel legend conflicts with CSV heading')
+            if unit and declared[1] and unit != declared[1]:
                 raise ValueError('channel legend conflicts with CSV heading')
             role, unit = declared[0], unit or declared[1]
         if not role:
@@ -344,8 +374,8 @@ def _columns(reader, year, names, scales, delta, cadence, station_id):
         station = row.get("station", "")
         if "station" in row and not station:
             raise ValueError("station_id must not be blank")
-        if station_id is None:
-            station_id = station or None
+        if "station" in row and station_id is None:
+            station_id = station
         if station_id is not None and station != station_id:
             raise ValueError("station_id changes within a weather file")
         local = _local_time(row, year, delta)
