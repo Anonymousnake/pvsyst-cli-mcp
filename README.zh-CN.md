@@ -2,7 +2,7 @@
 
 [English](README.md) · **简体中文** · [从 v0.109.0 迁移](docs/v2/migration-guide.md) · [MIT 许可证](LICENSE)
 
-**V2（0.200.1）仍在开发，尚未发布。** CLI 和 MCP 共用同一个研究服务。[V2 工程约定](docs/v2/v2-contracts.md)说明目标行为。已验证的功能与仍需验收的项目请查阅[能力清单](docs/v2/capability-ledger.json)。
+**V2（0.200.2）仍在开发，尚未发布。** CLI 和 MCP 共用同一个研究服务。[V2 工程约定](docs/v2/v2-contracts.md)说明目标行为。已验证的功能与仍需验收的项目请查阅[能力清单](docs/v2/capability-ledger.json)。
 
 PVsyst CLI MCP 将项目原始资料、物理模型、仿真回读和工程交付对应起来，便于另一位工程师独立复核。适用对象为 **固定倾角大型地面电站**和**常规工商业（C&I）屋顶光伏**。仅面向 Windows x64，直接调用 `PVsystCLI.exe`，不操作图形界面。原生仿真需要自行安装并授权使用 PVsyst 8；每次启动须获明确许可，同一 Windows 用户配置下同时只运行一个进程。
 
@@ -23,7 +23,7 @@ Windows x64 的 `cp310-abi3` wheel 已包含 Rust 内核。持续集成的目标
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install ".\pvsyst_cli_mcp-0.200.1-cp310-abi3-win_amd64.whl[pdf]"
+python -m pip install ".\pvsyst_cli_mcp-0.200.2-cp310-abi3-win_amd64.whl[pdf]"
 pvsyst status
 pvsyst catalog --kind components
 pvsyst inspect --sources survey.txt --project campus

@@ -11,6 +11,7 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 from mcp import Client
 
@@ -21,6 +22,8 @@ from pvsyst_auto.surface import REGISTRY, invoke
 from pvsyst_auto.surface.cli import main
 from pvsyst_auto.surface.mcp_server import create_server
 from scripts import arch_report
+from tests.support.loose_plant import write_composite
+from tests.support.offline_engine import OfflineEngine
 
 
 EVIDENCE = "a" * 64
@@ -213,6 +216,80 @@ class StdioBoundaryTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SurfaceParityTests(unittest.IsolatedAsyncioTestCase):
+    async def both(self, operations, name, **arguments):
+        command = [REGISTRY[name].command, "--json", "-"]
+        code, result = await asyncio.to_thread(cli_call, operations, command, arguments)
+        self.assertEqual(code, 0, result.get("remedy", result.get("message")))
+        async with Client(create_server(operations)) as client:
+            response = await client.call_tool(name, arguments)
+            self.assertEqual(response.structured_content, result)
+        return result
+
+    async def test_composite_documents_plan_and_zip_only_replay(self):
+        with TemporaryDirectory() as sender, TemporaryDirectory() as receiver:
+            root, target = Path(sender), Path(receiver)
+            sources = await asyncio.to_thread(write_composite, root, "Hayfield", seed=127, replacement=True)
+            engine = OfflineEngine(root)
+            engine.stamps = self.timestamps((root / "Meteo" / "arc.csv").read_bytes())
+            operations = build_operations(root=root, provider=engine)
+            packet = await self.both(operations, "pv_inspect", project="Hayfield", sources=sources)
+            owner, = [item for item in packet["facts"] if item["field"] == "authorization"]
+            self.assertEqual(set(packet["candidate_ids"]), {"Reed", "Juniper"})
+            tilts = {item["model_column"]: json.loads(item["normalized"])["tilt_deg"]
+                     for item in packet["facts"] if item["field"] == "geometry"}
+            self.assertEqual(tilts, {"project": 20, "candidate=Juniper": 20, "candidate=Reed": 23})
+            plan = await self.both(operations, "pv_plan_comparison", authority_id=owner["fact_id"],
+                                   evidence_id=packet["evidence_id"], case_id=packet["scope"], budget=2,
+                                   policy_id=packet["policy_id"], candidate_ids=packet["candidate_ids"])
+            self.assertEqual((plan["required_starts"], engine.starts), (2, []))
+            result = await asyncio.to_thread(invoke, operations, "pv_execute", dict(plan_sha256=plan["plan_sha256"]))
+            self.assertEqual(result["status"], "ok", result.get("remedy"))
+            self.assertEqual(len(engine.starts), 2)
+            exported = await asyncio.to_thread(invoke, operations, "pv_export",
+                                               dict(study_id=result["study_id"], destination="signed.zip"))
+            self.assertEqual(exported["status"], "ok", exported.get("remedy"))
+            (target / "signed.zip").write_bytes((root / "signed.zip").read_bytes())
+            replay = OfflineEngine(target)
+            with ZipFile(target / "signed.zip") as archive:
+                replay.stamps = self.timestamps(archive.read("evidence/source/arc.csv"))
+            isolated = build_operations(root=target, provider=replay)
+            audit = await self.both(isolated, "pv_verify", artifact="signed.zip", mode="audit")
+            self.assertEqual(audit["authority_id"], owner["fact_id"])
+            self.assertEqual(audit["scope"], packet["scope"])
+            self.assertEqual(audit["run_ids"], [item["run_id"] for item in result["quantities"]])
+            preview = await self.both(isolated, "pv_verify", artifact="signed.zip", mode="plan_replay",
+                                      authority_id=audit["authority_id"], case_id=audit["scope"], budget=2,
+                                      run_ids=audit["run_ids"])
+            self.assertEqual((preview["required_starts"], replay.starts), (2, []))
+            async with Client(create_server(isolated)) as client:
+                response = await client.call_tool("pv_execute", dict(plan_sha256=preview["plan_sha256"]))
+            self.assertEqual(response.structured_content.get("study_id"), result["study_id"],
+                             response.structured_content.get("remedy"))
+            self.assertEqual(len(replay.starts), 2)
+
+    @staticmethod
+    def timestamps(data):
+        return tuple(row.split(";")[1].replace(" ", "T") for row in data.decode().splitlines()[1:])
+
+    async def test_physical_quote_cannot_supply_its_own_replacement_authority(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            sources = await asyncio.to_thread(write_composite, root, "OakTrace", seed=531, replacement=True)
+            letter = root / "Mandate.txt"
+            text = letter.read_text(encoding="utf-8")
+            engine = OfflineEngine(root)
+            operations = build_operations(root=root, provider=engine)
+            request = dict(project="OakTrace", sources=sources)
+            async with Client(create_server(operations)) as client:
+                for changed in (text.rsplit("\n", 1)[0], text + "\nLocked fields: geometry"):
+                    letter.write_text(changed, encoding="utf-8")
+                    rejected = await client.call_tool("pv_inspect", request)
+                    direct = await asyncio.to_thread(cli_call, operations, ["inspect", "--json", "-"], request)
+                    self.assertEqual(direct, (3, rejected.structured_content))
+                    self.assertIn("geometry", direct[1]["remedy"])
+                    self.assertIn("Reed", direct[1]["remedy"])
+            self.assertEqual((engine.conversions, engine.starts), (0, []))
+
     async def test_original_files_preserve_authority_restrictions_and_stale_remedies(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

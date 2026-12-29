@@ -2,7 +2,7 @@
 
 **English** · [简体中文](README.zh-CN.md) · [Migration from v0.109.0](docs/v2/migration-guide.md) · [MIT license](LICENSE)
 
-**V2 (0.200.1) is in development, not a published release.** The CLI and MCP server share one study service. The [V2 contract](docs/v2/v2-contracts.md) describes the target behavior; the [capability ledger](docs/v2/capability-ledger.json) distinguishes verified behavior from work still awaiting acceptance.
+**V2 (0.200.2) is in development, not a published release.** The CLI and MCP server share one study service. The [V2 contract](docs/v2/v2-contracts.md) describes the target behavior; the [capability ledger](docs/v2/capability-ledger.json) distinguishes verified behavior from work still awaiting acceptance.
 
 PVsyst CLI MCP connects project evidence to a PVsyst model, a checked simulation and a handover that another engineer can audit. It targets **fixed-tilt utility-scale ground arrays** and **conventional commercial and industrial (C&I) rooftops** on Windows x64. It uses the installed `PVsystCLI.exe`, not GUI automation. Native work requires your own licensed PVsyst 8 installation, explicit authorization and one running process per Windows profile.
 
@@ -23,7 +23,7 @@ The distribution is a Windows x64 `cp310-abi3` wheel with the Rust kernel includ
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install ".\pvsyst_cli_mcp-0.200.1-cp310-abi3-win_amd64.whl[pdf]"
+python -m pip install ".\pvsyst_cli_mcp-0.200.2-cp310-abi3-win_amd64.whl[pdf]"
 pvsyst status
 pvsyst catalog --kind components
 pvsyst inspect --sources survey.txt --project campus

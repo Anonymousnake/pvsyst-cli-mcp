@@ -372,6 +372,18 @@ def _subjects(book, name, token):
             book.add(part, "study_only_authority", token.value, "study_only", "plane", subject, "project")
 
 
+def _instruction_text(name, token, fragment):
+    prefix = re.match(r"\s*([^:;|=]+)\s*[:=]\s*", fragment)
+    label = name + ": "
+    if prefix and key(prefix[1]) == name:
+        label = prefix[0].lstrip()
+        fragment = fragment[prefix.end():]
+    value = token.value
+    if fragment.startswith(value + "."):
+        value += "."
+    return value if name in PRIMARY | {"operative restriction"} else label + value
+
+
 def _operative(entries, text):
     lines = text.splitlines()
     previous = None
@@ -379,20 +391,12 @@ def _operative(entries, text):
     for name, token in entries:
         if name not in INSTRUCTION:
             continue
-        value = token.value
         location = re.match(r"line:(\d+)(?::char:(\d+))?", token.locator)
         line = int(location[1]) if location else None
-        if name not in PRIMARY | {"operative restriction"}:
-            label = name + ": "
-            if line and line <= len(lines):
-                start = int(location[2] or 1) - 1
-                prefix = re.match(r"\s*([^:;|=]+)\s*[:=]\s*", lines[line - 1][start:])
-                if prefix and key(prefix[1]) == name:
-                    label = prefix[0].lstrip()
-            value = label + value
+        fragment = lines[line - 1][int(location[2] or 1) - 1:] if line and line <= len(lines) else ""
         if result:
             result += "; " if line and line == previous and name == "operative restriction" else "\n"
-        result += value
+        result += _instruction_text(name, token, fragment)
         previous = line
     return result
 

@@ -424,6 +424,27 @@ def _authorities(batch, scope, owner, planes, basis):
     return tuple(sorted(citations))
 
 
+def _option_evidence(batch, candidate_id, owner):
+    if not candidate_id or not any(item.field == "candidate" and item.normalized == candidate_id
+                                   and (item.source_id, item.revision) == (owner.source_id, owner.revision)
+                                   and item.applicability == owner.applicability for item in batch.facts):
+        return batch
+    replacement = re.compile(r"(?:(?:authori[sz]ed|permitted|approved) changes\s*[:=]\s*)?"
+                             r"([\w.-]+) replaces common (geometry|equipment)\.?", re.I)
+    replaced_fields = {match[2].lower() for line in owner.normalized.splitlines()
+                       if (match := replacement.fullmatch(line)) and match[1] == candidate_id}
+    if not replaced_fields:
+        return batch
+    for name in replaced_fields:
+        subject = "geometry|tilt|azimuth|pitch|losses|mismatch" if name == "geometry" else "equipment|modules?|inverters?"
+        _authorize(owner, name, name=candidate_id, locks=subject)
+    specific = {(item.field, item.scope, item.applicability) for item in batch.facts
+                if item.field in replaced_fields and _option(item) == candidate_id and item.condition == "declared"}
+    facts = tuple(item for item in batch.facts if item.model_column != "project" or item.condition != "declared"
+                  or (item.field, item.scope, item.applicability) not in specific)
+    return domain.ExtractionBatch(batch.sources, facts)
+
+
 def solve(batch, *, scope, purpose, components, topology, weather_digest, mapped_wind, budget,
           parent=None, loss_channel=None, basis=None, candidate_id=None, authority_id=None, comparison=False):
     require(not batch.diagnostics, "resolve extraction diagnostics before planning: " + "; ".join(batch.diagnostics))
@@ -433,8 +454,9 @@ def solve(batch, *, scope, purpose, components, topology, weather_digest, mapped
     owner = _mandate(batch, scope, purpose, candidate_id, authority_id)
     maximum = fact(batch, "start_limit", optional=True, applicability=scope)
     require(not maximum or budget <= maximum.normalized, "budget exceeds signed start limit")
-    planes, fields = _inventory(batch, topology, candidate_id)
-    equipment = _equipment(batch, components, candidate_id)
+    selected = _option_evidence(batch, candidate_id, owner)
+    planes, fields = _inventory(selected, topology, candidate_id)
+    equipment = _equipment(selected, components, candidate_id)
     physical = _intent(batch, scope, candidate_id, weather_digest, mapped_wind)
     wiring, lineage, changes = _circuit(batch, purpose, topology, parent, owner, planes, fields, equipment,
                                         physical, candidate_id)
@@ -536,13 +558,14 @@ def approval(model, policy, owner, execution, parent):
     identifier = candidate if named else None
     require(named or candidate == "field", "unexpected unnamed candidate")
     authority = _mandate(spec.ledger, policy.scope, spec.purpose, identifier, owner)
+    selected = _option_evidence(spec.ledger, identifier, authority)
     require(spec.intent == _intent(spec.ledger, policy.scope, identifier, spec.intent.weather_sha256,
                                    spec.intent.mapped_wind), "candidate physical intent changed")
-    require(all(item.fact_id == fact(spec.ledger, "equipment", scope=item.kind, candidate_id=identifier).fact_id
+    require(all(item.fact_id == fact(selected, "equipment", scope=item.kind, candidate_id=identifier).fact_id
                 for item in spec.equipment), "candidate equipment changed")
     require(set(_requirements(spec.ledger, policy.scope, None)) <= set(policy.required_evidence),
             "missing objective evidence")
-    require(_geometries(spec.ledger, identifier) == tuple(spec.ledger.cite(plane.geometry_fact_id, "geometry")
+    require(_geometries(selected, identifier) == tuple(spec.ledger.cite(plane.geometry_fact_id, "geometry")
             for plane in spec.planes), "candidate geometry changed")
     if parent:
         _verified_parent(parent)

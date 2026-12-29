@@ -7,7 +7,7 @@ from random import Random
 from tests.support.plant import INVERTER, PANEL
 
 
-def _weather(year):
+def _weather(year, station="M17"):
     start = datetime(year, 1, 1)
     hours = (datetime(year + 1, 1, 1) - start).days * 24
     rows = ["station_id;interval_start;Wind [m/s];Temperature [degC];DHI [W/m2];GHI [W/m2]"]
@@ -18,7 +18,7 @@ def _weather(year):
         season = math.radians(23.44) * math.sin(math.tau * (hour // 24 - 81) / 365)
         cosine = math.sin(latitude) * math.sin(season) + math.cos(latitude) * math.cos(season) * math.cos(solar)
         irradiance = round((1050 - 50 * (hour // 24 % 4)) * max(0, cosine) ** 1.18)
-        rows.append(f"M17;{stamp:%Y-%m-%d %H:%M};{hour % 5};{11 + irradiance // 55};{irradiance // 5};{irradiance}")
+        rows.append(f"{station};{stamp:%Y-%m-%d %H:%M};{hour % 5};{11 + irradiance // 55};{irradiance // 5};{irradiance}")
     return ("\n".join(rows) + "\n").encode()
 
 
@@ -115,4 +115,74 @@ def write_originals(root, scope, **inputs):
         destination.write_bytes(content)
         sources.append(destination.relative_to(root).as_posix())
     Random(415).shuffle(sources)
+    return sources
+
+
+def _shuffled_table(random, separator, header, rows):
+    order = list(range(len(header)))
+    random.shuffle(order)
+    random.shuffle(rows)
+    return "\n".join(separator.join(str(row[index]) for index in order) for row in [header, *rows]).encode()
+
+
+def _composite_tables(random, replacement):
+    circuits = []
+    quotes = []
+    for name, model, price in (("Juniper", "Tern361", 41800), ("Reed", "Tern361X", 43300)):
+        tilt = 23 if replacement and name == "Reed" else 20
+        quotes.append((name, model, "Cove20", price, price - 41800, 460, "EUR", "binding", "2026-03-02",
+                       "2026-12-20", tilt, -8, 10, 1.5, 1, 26))
+        for inverter in (1, 2):
+            for port in (1, 2, 3):
+                circuits.append((name, f"Array{inverter}", 1, f"J{inverter}-{port}", "Bank", model, 18, port,
+                                 "proposed", tilt, -8, 10, 0.85, "Cu", 24 + port, 6))
+    circuit_header = ("candidate inverter_id mppt home_run plane_id module_model modules_per_string input status "
+                      "tilt_deg azimuth_deg pitch_m elevation_m conductor_material cable_length_m area_mm2").split()
+    quote_header = ("option module_model inverter_model capex_eur delta_capex_eur annual_opex_eur_yr currency "
+                    "status issue_date valid_until tilt_deg azimuth_deg pitch_m wiring_loss_pct mismatch_pct "
+                    "export_limit_kw").split()
+    return {"HomeRuns.csv": _shuffled_table(random, "|", circuit_header, circuits),
+            "Offer.csv": _shuffled_table(random, ",", quote_header, quotes)}
+
+
+def write_composite(root, scope, *, seed, replacement=False):
+    random = Random(seed)
+    records = {
+        "Record.txt": (f"Project record\nProject: {scope}; Revision: G | Site: Alder Wash; Country: US\n"
+                       "Latitude: 36 deg; Longitude: -105 deg; Altitude: 1410 m | UTC offset: UTC-7\n"
+                       "Station ID: WX42; Year: 2025; Cadence: 1 h; Interval convention: start; Weather file: arc.csv\n"
+                       "Field survey\nFamily: fixed ground; Plane ID: Bank; Width: 19 m | Depth: 21 m\n"
+                       "Elevation: 850 mm; Pitch: 10 m; Tilt: 20 deg; Azimuth: -8 deg\n"
+                       "Module width: 1 m; Module length: 1800 mm; Columns: 18; Rows: 3\n"
+                       "Wiring loss: 1.5 % | Mismatch: 1 %"),
+        "Equipment.txt": (f"Equipment summary\nProject: {scope}; Proposed inverter model: Cove20"),
+        "Mandate.txt": (f"Owner Mandate — generation alternatives\nProject: {scope}; Mandate ID: OM-361\n"
+                        "Signed by: Elin Ford | Signed on: 2026-03-25\n"
+                        "Instruction: Compare proposed designs Juniper and Reed and authorize proposed wiring. "
+                        "At most 4 native simulations.\nCandidates: Juniper, Reed; Reference candidate: Juniper\n"
+                        "Objective: incremental net present value; Absolute tolerance: EUR 75\n"
+                        "Study horizon: 15 years; Discount rate: 5%; Degradation: 0.4%; Valuation date: 2026-04-12"),
+        "Permit.txt": (f"Grid Connection Permit — service extension\nProject: {scope}; Permit ID: GP-806\n"
+                       "Issued by: Ridge Utility; Issued on: 2026-02-18\n"
+                       "Approved AC capacity: 40 kW; Injection cap: 26000 W | Apparent power: 44 kVA"),
+        "Invoice.txt": (f"Electricity invoice\nProject: {scope} | Account: AW12; Period: 2025\n"
+                        "Settlement boundary: E_Grid; Settlement deduction: included\n"
+                        "Export rate: 104 EUR/MWh. Import rate: 0.207 EUR/kWh."),
+    }
+    if replacement:
+        records["Mandate.txt"] += "\nAuthorized changes: Reed replaces common geometry"
+    files = {name: body.encode() for name, body in records.items()}
+    files.update(_composite_tables(random, replacement))
+    files["Meteo/arc.csv"] = _weather(2025, "WX42").replace(
+        b"station_id;interval_start;Wind [m/s];Temperature [degC];DHI [W/m2];GHI [W/m2]",
+        b"station_id;timestamp;wind_m_s;temp_c;dhi_w_m2;ghi_w_m2")
+    files["lake.OND"] = INVERTER.replace(b"Grid20", b"Cove20")
+    files["sprig.PAN"] = PANEL.replace(b"Mono361", b"Tern361")
+    files["blade.PAN"] = PANEL.replace(b"Mono361", b"Tern361X")
+    for name, data in files.items():
+        destination = root / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(data)
+    sources = list(files)
+    random.shuffle(sources)
     return sources

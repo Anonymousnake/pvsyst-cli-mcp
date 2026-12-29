@@ -24,7 +24,7 @@ from pvsyst_auto.native.cli import PVsystCLI
 from pvsyst_auto.native.windows import profile_ini
 from pvsyst_auto.surface.cli import main
 from pvsyst_auto.surface.mcp_server import create_server
-from tests.support.loose_plant import write_originals
+from tests.support.loose_plant import write_composite, write_originals
 
 
 def _profile():
@@ -113,22 +113,25 @@ class OriginalStudyTests(unittest.TestCase):
             receiver = Path(temporary)
             name = "sealed.zip"
             (receiver / name).write_bytes(contents)
-            self.call(receiver, "pv_verify", mode="audit", artifact=name)
+            audit = self.call(receiver, "pv_verify", mode="audit", artifact=name)
+            self.assertEqual(audit["scope"], decision.scope)
+            self.assertEqual(audit["authority_id"], decision.plan.authority_id)
+            self.assertEqual(audit["run_ids"], [item.run_id for item in runs])
             self.assertEqual(len(self.dispatches), before)
             if len(runs) == 1:
                 checked = self.call(receiver, "pv_verify", mode="replay", artifact=name, run_id=runs[0].run_id,
                                     request_id=uuid4().hex, allow_single_launch=True, mcp=True)
             else:
                 plan = self.call(receiver, "pv_verify", mode="plan_replay", artifact=name, mcp=True,
-                                 case_id=decision.scope, authority_id=decision.plan.authority_id,
-                                 run_ids=[item.run_id for item in runs], budget=len(runs))
+                                 case_id=audit["scope"], authority_id=audit["authority_id"],
+                                 run_ids=audit["run_ids"], budget=len(runs))
                 checked = self.call(receiver, "pv_execute", plan_sha256=plan["plan_sha256"])
         self.assertEqual(checked["study_id"], study.study_id)
         self.assertEqual(len(self.dispatches) - before, len(runs))
         self.assertIn("replay", checked["message"].lower())
         print(f"ZIP only: {len(runs)} exact interval replay(s), 0.0000% difference", flush=True)
 
-    def check_native(self, archive, *, roof=False, revision=False):
+    def check_native(self, archive, *, roof=False, revision=False, tilt=22, limit=27.5):
         study = verify_archive(archive)
         for binding in study.adjudication.receipts:
             receipt = binding.receipt
@@ -150,8 +153,8 @@ class OriginalStudyTests(unittest.TestCase):
                 self.assertIn("MPPTNode Start;", text)
                 self.assertNotIn("PLimGrid=", text)
             else:
-                self.assertEqual(model.spec.planes[0].tilt_deg, 24 if revision else 22)
-                self.assertRegex(text, r"(?m)^\s*PLimGrid=27\.50*\s*$")
+                self.assertEqual(model.spec.planes[0].tilt_deg, 24 if revision else tilt)
+                self.assertRegex(text, rf"(?m)^\s*PLimGrid={re.escape(str(float(limit)))}0*\s*$")
                 self.assertIn("Flags=$05000000", text)
             readings = {item.variable: item.samples for item in receipt.readback.series}
             grid, ac = readings["E_Grid"], readings["EOutInv"]
@@ -161,10 +164,30 @@ class OriginalStudyTests(unittest.TestCase):
                          for export, output in zip(grid, ac, strict=True))
             self.assertEqual(excess, 0)
             if not roof:
-                self.assertLessEqual(max(grid), 27.501)
-                self.assertGreaterEqual(max(grid), 27.49)
+                self.assertLessEqual(max(grid), limit + .001)
+                self.assertGreaterEqual(max(grid), limit - .01)
             print(f"{model.spec.family} {binding.candidate_id}: {math.fsum(grid):.6f} kWh, AC excess {excess} h, "
                   f"planes={len(model.spec.planes)}, PLimGrid={model.spec.intent.export_limit_kw}", flush=True)
+
+    def test_composite_instruments_and_shuffled_registers_replay_from_audit(self):
+        scope = "Alder-" + uuid4().hex
+        sources = write_composite(self.root, scope, seed=7183)
+        packet = self.call(self.root, "pv_inspect", project=scope, sources=sources, mcp=True)
+        owner, = [item for item in packet["facts"] if item["field"] == "authorization"]
+        self.assertEqual(owner["source_id"], "Mandate.txt")
+        self.assertEqual(set(packet["candidate_ids"]), {"Reed", "Juniper"})
+        plan = self.call(self.root, "pv_plan_comparison", case_id=scope, authority_id=owner["fact_id"],
+                         evidence_id=packet["evidence_id"], policy_id=packet["policy_id"], budget=2,
+                         candidate_ids=packet["candidate_ids"])
+        result, archive = self.execute(self.root, plan, 2)
+        self.assertEqual(result["outcome"].get("selected_id"), "Juniper", result["outcome"])
+        self.assertEqual(len(result["settlement"]), 2)
+        with ZipFile(BytesIO(archive)) as package:
+            for source in sources:
+                original = self.root / source
+                self.assertEqual(package.read("evidence/source/" + original.name), original.read_bytes())
+        self.check_native(archive, tilt=20, limit=26)
+        self.replay(archive)
 
     def test_ground_export_control_and_child(self):
         scope = "Flint-" + uuid4().hex
