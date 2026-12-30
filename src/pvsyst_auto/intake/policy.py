@@ -39,6 +39,20 @@ def _authority(claim, instrument):
     return instrument.role != "reviewer"
 
 
+def _authority_hint(claim):
+    body = claim.body
+    if isinstance(body, (domain.GrantClaim, domain.OptionDeltaSpec)):
+        return "Cite owner authority for this claim."
+    if claim.grid:
+        roles = "installer or grid" if claim.grid.field == "controller_limit" else "grid"
+        return f"Cite {roles} authority for {claim.grid.field}."
+    if isinstance(body, domain.TariffBand):
+        return "Cite commercial, owner, or grid authority for tariff bands."
+    if isinstance(body, domain.CandidateFact):
+        return f"Cite {domain.FIELD_SPECS[body.field].authority} authority for {body.field}."
+    return "Cite authority for this quantity."
+
+
 def _context(claim):
     body = claim.body
     if isinstance(body, domain.GrantClaim):
@@ -158,7 +172,7 @@ def _authorized(active, instruments, obligations):
             continue
         if not _authority(claim, issuer):
             obligations.block("scope_mismatch", claim.claim_id, scope, sources,
-                              "Cite authority for this quantity.", uses, evidence=(claim.claim_id,))
+                              _authority_hint(claim), uses, evidence=(claim.claim_id,))
             continue
         if isinstance(body, domain.GrantClaim):
             if body.disposition != "grant":

@@ -57,7 +57,8 @@ class FieldSpec(Value):
 
     def validate(self, fact):
         require(fact.unit == self.unit, "incompatible_units")
-        require(fact.scope in self.scopes and fact.condition in self.conditions, "wrong field context")
+        require(fact.scope in self.scopes and fact.condition in self.conditions,
+                f"wrong field context for {self.key}: expected scope in {self.scopes} and condition in {self.conditions}")
         allowed = {"text": (str,), "count": (int,), "number": (float, int)}
         require(type(fact.normalized) in allowed[self.value_type], "incorrect field type")
         if self.minimum is not None:

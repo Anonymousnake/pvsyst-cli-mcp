@@ -684,6 +684,24 @@ class ServiceVerificationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not match cited DXF rings"):
             self.service.plan_design(forged, components(self.service, forged))
 
+        # Regression: putting a .txt anchor before DXF anchors must NOT bypass DXF ring verification.
+        docs = documents(roof=True) + (dxf_doc(5000),)
+        read = self.service.inspect("campus", docs)
+        payload = plant.bind_payload(read, roof=True)
+        txt_block = [b.block_id for b in read.blocks if b.source_id == "Survey.txt"][1]
+        dxf_blocks = [b.block_id for b in read.blocks if b.source_id == "Roof.dxf"]
+        payload["claims"].append(dict(
+            id="roof-footprint-txt-first", instrument="surveyor",
+            at=[dict(block=txt_block), *(dict(block=b) for b in dxf_blocks)],
+            body=dict(kind="datum", field="roof_footprint", subject="South", scope="plane",
+                      condition="declared",
+                      value=json.dumps(dict(unit="m", boundary=[[0, 0], [20, 0], [20, 22], [0, 22]],
+                                            cutouts=[[[1, 1], [2, 1], [2, 2], [1, 2]]],
+                                            setback_m=0.0, cutout_clearance_m=0.5), separators=(",", ":")))))
+        txt_first = self.service.bind_inspection(read, payload)
+        with self.assertRaisesRegex(ValueError, "does not match cited DXF rings"):
+            self.service.plan_design(txt_first, components(self.service, txt_first))
+
     def test_packet_load_series_unifies_execution_export_and_verify_settlement(self):
         rows = station().decode().splitlines()[1:]
         load_csv = "timestamp,load_kW\n" + "\n".join(f"{row.partition(',')[0]},3.0" for row in rows) + "\n"

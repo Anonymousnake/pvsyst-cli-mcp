@@ -776,7 +776,7 @@ def _footprint(ledger, candidate, plane_id):
     setback = finite_number(data.get("setback_m", 0.0))
     clearance = finite_number(data.get("cutout_clearance_m", 0.0))
     require(setback >= 0 and clearance >= 0, "negative roof setback or clearance")
-    dxf_rings = [f for f in ledger.facts if f.field == "dxf_ring" and f.source_id == citation.source_id]
+    dxf_rings = [f for f in ledger.facts if f.field == "dxf_ring"]
     if dxf_rings:
         allowed = {_ring_key(_polygon(json.loads(item.normalized)["vertices"])) for item in dxf_rings}
         require(_ring_key(boundary) in allowed and all(_ring_key(hole) in allowed for hole in cutouts),

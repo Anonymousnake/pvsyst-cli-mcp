@@ -2,7 +2,7 @@
 
 **English** · [简体中文](README.zh-CN.md) · [Migration from v0.109.0](docs/v2/migration-guide.md) · [MIT license](LICENSE)
 
-**V2 (0.211.1)**
+**V2 (0.211.2)**
 
 The CLI and MCP server share one study service for structured intake, simulation and review. The [V2 contract](docs/v2/v2-contracts.md) defines the release architecture. The [capability ledger](docs/v2/capability-ledger.json) tracks verification.
 
@@ -25,7 +25,7 @@ The Windows x64 `cp310-abi3` wheel includes the Rust kernel. CI tests CPython 3.
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install ".\pvsyst_cli_mcp-0.211.1-cp310-abi3-win_amd64.whl[pdf]"
+python -m pip install ".\pvsyst_cli_mcp-0.211.2-cp310-abi3-win_amd64.whl[pdf]"
 pvsyst status
 pvsyst catalog --kind components
 pvsyst inspect --action read --sources survey.txt --project campus

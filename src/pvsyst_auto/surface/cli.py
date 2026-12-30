@@ -104,7 +104,9 @@ def _arguments(options: dict[str, JsonValue]) -> dict[str, JsonValue]:
     if len(options) != 1:
         raise ValueError("--json - cannot be combined with request flags")
     stream = getattr(sys.stdin, "buffer", sys.stdin)
-    return decode_object(stream.read())
+    raw = stream.read()
+    raw = raw.removeprefix(b"\xef\xbb\xbf") if isinstance(raw, (bytes, bytearray)) else raw.removeprefix("\ufeff")
+    return decode_object(raw)
 
 
 def main(service: ServiceProtocol, argv: Sequence[str] | None = None) -> int:
