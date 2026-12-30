@@ -3,20 +3,28 @@
 from dataclasses import replace
 from hashlib import sha256
 import json
+import math
 import random
-from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from typing import NamedTuple
+from unittest.mock import patch
 
-from pvsyst_auto import decision, domain
-from pvsyst_auto.intake.circuits import Circuit, Conductor
-from pvsyst_auto.intake.packet import Document, Inspection, Station
+from pvsyst_auto import domain
+from pvsyst_auto.modeling import refresh_plan_with_review
 from pvsyst_auto.modeling.project import (
-    Field, evidence_holds, field_geometry, placement, signed_topology, solve, validate_conductor_register,
+    Field, approval, evidence_holds, field_geometry, placement, signed_topology, solve, validate_conductor_register,
 )
-from pvsyst_auto.service import StudyService, document_review
-from pvsyst_auto.verify import document_holds, grid_energy
 from tests.support.electrical import SurveyCase, known_kernel
-from tests.support.plant import inverter_sample, panel_sample
+
+
+class Cable(NamedTuple):
+    metal: str
+    length_m: float
+    area_mm2: float
+
+
+class Member(NamedTuple):
+    endpoint: tuple[str, str, str, str]
+    conductor: Cable
 
 
 class ProjectOptionsTests(SurveyCase):
@@ -27,8 +35,8 @@ class ProjectOptionsTests(SurveyCase):
         super().setUp()
         self.source = domain.Source("survey-notes", "C2", "7" * 64, "8" * 64)
         self.facts = []
-        self.components = panel_sample("Sable").snapshot, inverter_sample("Oak-20").snapshot
-        self.add("issuer", "authorization", "Signed design comparison of Jet-9 and ElmBlue", condition="approved")
+        self.components = self.snapshots()
+        self.add("issuer", "authorization", "order", condition="approved")
         self.add("ceiling", "start_limit", 3, condition="approved")
         self.add("permit", "approved_capacity", 20, condition="approved")
         self.add("main", "site", "Basin retail")
@@ -48,9 +56,23 @@ class ProjectOptionsTests(SurveyCase):
             assignment = domain.StringAssignment("string-7", "Bay", "Sable", count, "TR", 1)
             self.registers[identifier] = domain.Topology(identifier + "-route", (assignment,))
 
+    def snapshots(self):
+        def values(path, **ratings):
+            return tuple(domain.NativeField(path, key, str(value)) for key, value in ratings.items())
+
+        module = values(("pvModule",), Technol="mtSiMono", NCelS=60, LargApp=1, LongApp=1.8, GRef=1000, TRef=25,
+                        PNom=361, VMaxIEC=1500, ISC=10, Voc=45, Imp=9.5, Vmp=38, MuISC=5, RShunt=500,
+                        Rp_0=2000, Rp_Exp=5.5, RSerie=0.2, Gamma=1.04977, muGamma=-0.0004)
+        converter = values(("pvGInverter", "Converter"), PMaxOUT=20, VMppMin=200, VMPPMax=950,
+                           VAbsMax=1100, ModeOper="MPPT", IDCMax=40)
+        root = values(("pvGInverter",), NbInputs=3, NbMPPT=1, IscMax=48)
+        return (domain.NativeComponentSnapshot("PAN", "a" * 64, module, "Sable",
+                                              operating_current_a=9.5, short_circuit_current_a=10),
+                domain.NativeComponentSnapshot("OND", "b" * 64, converter + root, "Oak-20", 1, 3, 40, 48))
+
     def add(self, identity, key, data, *, condition="declared", scope="project", subject="basin", option=None):
         column = "candidate=" + option if option else "project"
-        self.facts.append(domain.CandidateFact(identity, "table #" + identity, self.source.source_id, "C2", key,
+        self.facts.append(domain.CandidateFact(identity, "table #" + identity, self.source.source_id, self.source.revision, key,
                                                str(data), data, domain.FIELD_SPECS[key].unit, column,
                                                condition, subject, scope))
 
@@ -62,11 +84,49 @@ class ProjectOptionsTests(SurveyCase):
         random.Random(834).shuffle(facts)
         return domain.ExtractionBatch((self.source,), tuple(facts))
 
-    def solve(self, identifier="Jet-9", **parameters):
+    def ledger(self, *ops, purpose="design", candidate="Jet-9", locked=(), restriction=None,
+               base=("survey", "survey-notes"), tariffs=()):
+        src = self.source
+        block = domain.SourceBlock(1, src.source_id, src.revision, "0" * 64, "row:1", 0, 12, "c" * 64)
+        anchors = (domain.Anchor(1, src.source_id, 0, 12, block.content_sha256, True),)
+        instrument = domain.Instrument("order", "basin", "owner", "client", src.revision, "issued", True, anchors)
+        grants = tuple(domain.GrantClaim("grant-" + name, "order", "basin", purpose, "grant",
+                                         ("launch", "compare", "recommend", "construct"), anchors,
+                                         start_limit=2, candidates=(name,)) for name in self.layouts)
+        deltas, restrictions = (), ()
+        if ops:
+            deltas = (domain.OptionDeltaSpec("change", candidate, "grant-" + candidate, *base, ops, locked, anchors),)
+        if restriction:
+            restrictions = (domain.RestrictionClaim("retain", "order", "basin", "project", "preserve",
+                                                     (), anchors, candidate, restriction),)
+        owners = tuple(f.fact_id for f in self.facts if f.field in ("authorization", "study_only_authority"))
+        doc = domain.SourceDocument(src.source_id, "Survey", "text", src.revision, src.sha256, "text/plain")
+        disposition = domain.BlockDisposition(1, "claimed", 0, 12, owners)
+        return domain.EvidenceLedger((src,), tuple(self.facts), purpose, "basin", owners,
+                                     tuple(f.fact_id for f in self.facts), (), (), (), (), (), domain.HoldSet(()),
+                                     assurance_level="operator_interpreted", documents=(doc,), blocks=(block,),
+                                     instruments=(instrument,), grants=grants, restrictions=restrictions,
+                                     deltas=deltas, tariffs=tariffs, dispositions=(disposition,))
+
+    def reviewed(self, ledger, method="engineer"):
+        review = domain.ReviewAttestation("review", ledger.bundle_id, ledger.claim_set_sha256,
+                                          ledger.disposition_sha256, ("recommend", "construct"),
+                                          "reviewer", method, "agree", True, "signed-proof")
+        return replace(ledger, reviews=(review,), assurance_level="independently_reviewed")
+
+    def execution(self, model):
+        spec = model.spec
+        hashes = {"MET": spec.intent.weather_sha256, "PAN": spec.equipment[0].sha256, "OND": spec.equipment[1].sha256}
+        deps = tuple(domain.Dependency(role, role, hashes.get(role, "4" * 64), True)
+                     for role in ("PRJ", "variant", "SIT", "MET", "scene", "SFI", "PAN", "OND"))
+        output = domain.OutputContract(hashes["MET"], model.required_observations, "gregorian", 0, 3600, 1, False)
+        return domain.NativeExecutionPlan(model, deps, "3" * 64, domain.Runtime("2" * 64, 1), output)
+
+    def solve(self, identifier="Jet-9", *, source=None, **parameters):
         settings = dict(scope="basin", purpose="design", components=self.components,
                         topology=self.registers.get(identifier, self.registers["Jet-9"]), weather_digest="5" * 64,
                         mapped_wind=False, budget=2, authority_id="issuer", candidate_id=identifier)
-        return solve(self.batch(), **{**settings, **parameters})
+        return solve(source or self.batch(), **{**settings, **parameters})
 
     def test_scoped_quantities_corroboration_and_sealed_geometry_survive_reordering(self):
         first, second = self.solve(), self.solve("ElmBlue")
@@ -108,12 +168,9 @@ class ProjectOptionsTests(SurveyCase):
         self.assertEqual(self.solve(budget=3)[0].budget, 3)
         with self.assertRaisesRegex(ValueError, "owner authorization"):
             self.solve(authority_id="permit")
-        self.amend("issuer", raw="Signed reconstruction only")
-        with self.assertRaisesRegex(ValueError, "does not cover design"):
-            self.solve()
-        self.amend("issuer", raw="Signed options; do not launch")
-        with self.assertRaisesRegex(ValueError, "prohibited owner action"):
-            self.solve()
+        with self.assertRaisesRegex(ValueError, "start limit"):
+            self.solve(source=self.ledger(), budget=3)
+        self.assertEqual(self.solve(source=self.ledger())[0].budget, 2)
 
     def test_common_and_installed_totals_cannot_be_overridden_by_option_labels(self):
         self.add("common", "total_quantity", 12)
@@ -174,17 +231,17 @@ class ProjectOptionsTests(SurveyCase):
         self.assertEqual(model.spec.intent.export_limit_kw, 8.5)
         self.assertFalse(any(item.field == "approved_capacity" for item in policy.ledger.facts))
 
-    def test_named_study_authorization_accepts_action_synonyms_but_not_prohibitions(self):
-        for action in ("study", "options", "alternatives", "evaluation", "comparison", "evaluate"):
-            text = f"Authorized {action} for Jet-9 and ElmBlue"
-            self.amend("issuer", raw=text, normalized=text)
-            with self.subTest(action=action):
-                self.assertEqual(self.solve()[3], "issuer")
-        for text in ("Unsigned study", "Draft evaluation", "Comparison denied", "Study prohibited",
-                     "No evaluation", "Authorized study; do not launch", "Reconstruction only", "Revision only"):
-            self.amend("issuer", raw=text)
-            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "authorization|prohibited"):
-                self.solve()
+    def test_typed_grant_requires_active_signed_matching_instrument_and_candidate(self):
+        source = self.ledger()
+        grant = source.grants[0]
+        owner, = source.instruments
+        denied = replace(grant, claim_id="withdrawn", disposition="deny", supersedes=grant.claim_id, granted_uses=())
+        for changed in (replace(source, instruments=(replace(owner, state="draft"),)),
+                        replace(source, instruments=(replace(owner, signed=False),)),
+                        replace(source, grants=(grant, denied)), replace(source, grants=source.grants[1:]),
+                        replace(source, grants=(replace(grant, purpose="revision"),))):
+            with self.subTest(changed=changed.grants), self.assertRaisesRegex(ValueError, "issued grant"):
+                self.solve(source=changed)
 
     def test_study_only_holds_follow_both_named_options_in_the_common_ledger(self):
         for identifier, layout in self.layouts.items():
@@ -305,41 +362,72 @@ class ProjectOptionsTests(SurveyCase):
             with self.assertRaisesRegex(ValueError, r"incomplete single-diode matrix.*-18"):
                 self.solve("ElmBlue", comparison=True)
 
-    def test_group_and_range_changes_preserve_every_other_terminal(self):
-        runs = tuple(domain.StringAssignment(name, plane, "Sable", 12, "Hearth", 1)
-                     for name, plane in (("R07", "Ridge"), ("R08", "Ridge"), ("C11", "Canal")))
-        basis = domain.Topology("yard", runs)
-        current = {run.string_id: ("Hearth", "1", "pin" + str(index)) for index, run in enumerate(runs)}
+    def test_transfer_and_new_inverter_require_exact_sockets_model_and_authority(self):
+        first, = self.registers["Jet-9"].strings
+        second = replace(first, string_id="retained")
+        original = domain.Topology("existing", (first, second))
+        destination = domain.Topology("changed", (replace(first, inverter_id="Tide"), second))
+        start, end = domain.Socket("TR", 1, "A"), domain.Socket("Tide", 1, "C")
+        sockets = {first.string_id: start, second.string_id: domain.Socket("TR", 1, "B")}
+        proposed = {**sockets, first.string_id: end}
+        add = domain.DeltaOp("add", "Tide", component_model="Oak-20")
+        move = domain.DeltaOp("transfer", first.string_id, source_socket=start, destination_socket=end)
 
-        def route(text, proposed=None, endpoints=None):
-            directive = "Signed design comparison. Jet-9: " + text + "; ElmBlue: retain existing connections."
-            self.amend("issuer", raw=directive, normalized=directive)
-            return signed_topology(self.batch(), proposed or basis, endpoints or current, "issuer", "Jet-9", None,
-                                   specific=bool(proposed), reference=(basis, current) if proposed else None)
+        def check(source, pins=proposed):
+            return signed_topology(source, destination, pins, "issuer", "Jet-9", None,
+                                   reference=(original, sockets), specific=True)
 
-        moved = route("add a second inverter unit Tide and transfer plane Ridge to inverter Tide")
-        self.assertEqual({run.string_id for run in moved.strings if run.inverter_id == "Tide"}, {"R07", "R08"})
-        self.assertEqual(route("disconnect circuits R07 through R08").strings, (runs[-1],))
-        self.assertEqual(route("isolate group Ridge").strings, (runs[-1],))
-        with self.assertRaisesRegex(ValueError, "range"):
-            route("disconnect circuits R07 through R09")
-        proposed = {**current, "R07": ("Tide", "1", "East"), "R08": ("Tide", "1", "West")}
-        instruction = "add a second inverter and transfer group Ridge per proposed register"
-        self.assertEqual(route(instruction, moved, proposed).strings, moved.strings)
-        self.assertEqual(route("add a second inverter per proposed register", moved, proposed).strings, moved.strings)
-        with self.assertRaisesRegex(ValueError, "untouched endpoints"):
-            route(instruction, moved, {**proposed, "C11": ("Hearth", "1", "Other")})
+        self.assertEqual(check(self.ledger(add, move)), destination)
+        for ops in ((), (add,), (move,), (add, replace(move, source_socket=replace(start, terminal="X"))),
+                    (replace(add, component_model="wrong"), move), (add, move, domain.DeltaOp("lock", "TR", "wiring")),
+                    (add, move, domain.DeltaOp("keep", first.string_id))):
+            with self.subTest(ops=ops), self.assertRaises(ValueError):
+                check(self.ledger(*ops))
+        with self.assertRaises(ValueError):
+            check(self.ledger(add, move, restriction="wiring"))
+        with self.assertRaises(ValueError):
+            check(self.ledger(add, move), {**proposed, "retained": domain.Socket("TR", 1, "D")})
+        self.assertEqual(signed_topology(self.batch(), original, sockets, "issuer", "Jet-9", None,
+                                         reference=(original, sockets)), original)
 
-    def test_authorized_inactive_plane_is_not_a_phantom_unwired_array(self):
-        instruction = "Design comparison. Jet-9: disconnect plane Terrace. ElmBlue: retain all connections."
-        self.amend("issuer", raw=instruction, normalized=instruction)
+    def test_register_replacement_additions_disconnect_and_resize_have_distinct_operands(self):
+        original = self.registers["Jet-9"]
+        run, = original.strings
+        new = replace(run, string_id="extra")
+        sockets = {run.string_id: domain.Socket("TR", 1, "A")}
+        before = replace(original, strings=(run, new))
+        both = {**sockets, "extra": domain.Socket("TR", 1, "B")}
+
+        def check(base, prior, strings, pins, *ops):
+            proposal = domain.Topology("proposed", strings)
+            return signed_topology(self.ledger(*ops), proposal, pins, "issuer", "Jet-9", None,
+                                   specific=True, reference=(base, prior))
+
+        register = domain.DeltaOp("register", "wiring", register_source_id=self.source.source_id)
+        add = domain.DeltaOp("add", "extra", component_model="Sable")
+        for op in (register, add):
+            self.assertEqual(check(original, sockets, (run, new), both, op).strings, (run, new))
+        with self.assertRaises(ValueError):
+            check(original, sockets, (run, new), both, replace(register, register_source_id="unknown"))
+        with self.assertRaises(ValueError):
+            check(original, sockets, (run, new), both, replace(add, target="other"))
+        disconnect = domain.DeltaOp("disconnect", "extra", source_socket=both["extra"])
+        self.assertEqual(check(before, both, (run,), sockets, disconnect).strings, (run,))
+        for wrong in (register, replace(disconnect, source_socket=sockets[run.string_id])):
+            with self.assertRaises(ValueError):
+                check(before, both, (run,), sockets, wrong)
+        resized = replace(run, module_count=14)
+        resize = domain.DeltaOp("resize", run.string_id, "module_count", 12, 14, "count")
+        self.assertEqual(check(original, sockets, (resized,), sockets, resize).strings, (resized,))
+        for wrong in (register, replace(resize, before_value=11), replace(resize, after_value=15)):
+            with self.assertRaises(ValueError):
+                check(original, sockets, (resized,), sockets, wrong)
+
+    def test_unused_survey_plane_cannot_be_silently_removed(self):
         self.add("terrace", "geometry", domain.canonical_bytes(self.layouts["Jet-9"]).decode(),
                  scope="plane", subject="Terrace")
-        policy, model, _, _ = self.solve(comparison=True)
-        self.assertEqual([plane.plane_id for plane in model.spec.planes], ["Bay"])
-        self.assertIn("capacity", {change.key for change in policy.changes})
         with self.assertRaisesRegex(ValueError, "survey and register plane mismatch"):
-            self.solve("ElmBlue", comparison=True)
+            self.solve(source=self.ledger())
 
     def test_tracker_terminal_and_total_current_limits_exclude_only_the_overloaded_option(self):
         self.amend("count-ElmBlue", normalized=24)
@@ -361,113 +449,84 @@ class ProjectOptionsTests(SurveyCase):
                 self.assertTrue(any(item.status == "hard_infeasible" and reason in item.detail and limit in item.detail
                                     for item in model.findings))
 
-    def test_fixed_route_copper_energy_only_comparison_scales_loss_without_repricing(self):
-        text = ("Signed conductor-only design comparison on fixed routes with unchanged endpoints. "
-                "Jet-9 uses 6 mm² copper and ElmBlue uses 15 mm2 copper. No retrofit quote.")
-        self.amend("issuer", raw=text, normalized=text)
-        self.add("reference", "reference_candidate", "Jet-9", condition="approved")
-        self.add("energy", "objective", "E_Grid", condition="approved")
-        self.facts = [item for item in self.facts if item.field not in ("geometry", "total_quantity", "plane_origin")]
-        self.add("quantity", "total_quantity", 12)
-        self.add("shared", "geometry", domain.canonical_bytes(self.layouts["Jet-9"]).decode(), scope="plane", subject="Bay")
-        self.registers["ElmBlue"] = self.registers["Jet-9"]
-        first = self.solve()[1]
-        policy, second, field, _ = self.solve("ElmBlue")
-        self.assertEqual({change.key for change in policy.changes}, {"wiring", "losses"})
-        self.assertEqual(first.spec.wiring, second.spec.wiring)
-        self.assertAlmostEqual(second.losses[0].fraction, first.losses[0].fraction * 6 / 15)
-        self.assertEqual(field, field_geometry(self.batch(), model=second))
-        run, = first.spec.wiring.topology.strings
-        cable = Conductor("Cu", 54, 6, "Spur")
-        original = Circuit(run, "T2", "declared", None, conductor=cable)
-        proposed = replace(original, conductor=replace(cable, area_mm2=15))
-        validate_conductor_register(self.batch(), "issuer", "ElmBlue", (proposed,), (original,))
-        for invalid in (replace(proposed, terminal="T4"), replace(proposed, conductor=replace(cable, length_m=59)), original):
-            with self.assertRaisesRegex(ValueError, "endpoint|route lengths|cross-section"):
-                validate_conductor_register(self.batch(), "issuer", "ElmBlue", (invalid,), (original,))
-        self.assertFalse(policy.holds.prohibits("compare"))
-        self.assertFalse(any(hold.code == "commercial_gap" and "recommend" in hold.prohibited_uses
-                             for hold in policy.holds.holds))
-        metal_change = text.replace("15 mm2 copper", "15 mm2 aluminium")
-        self.amend("issuer", raw=metal_change, normalized=metal_change)
-        with self.assertRaisesRegex(ValueError, "unchanged conductor material"):
-            self.solve("ElmBlue")
+    def test_adjust_and_set_bind_the_exact_base_plane_field_and_unit(self):
+        base = self.layouts["Jet-9"]
+        self.add("survey", "geometry", domain.canonical_bytes(base).decode(), scope="plane", subject="Bay")
+        changed = replace(base, tilt_deg=20, wiring_loss=0.01)
+        self.amend("plot-Jet-9", normalized=domain.canonical_bytes(changed).decode())
+        tilt = domain.DeltaOp("adjust", "Bay", "tilt_deg", 17, 20, "deg")
+        loss = domain.DeltaOp("set", "Bay", "wiring_loss", after_value=0.01, unit="fraction")
+        policy, model, actual, owner = self.solve(source=self.ledger(tilt, loss))
+        self.assertEqual(actual, changed)
+        self.assertTrue({"geometry", "losses"} <= {item.key for item in policy.changes})
+        self.assertEqual(approval(model, policy, owner, self.execution(model), None).policy, policy)
+        for source in (self.ledger(), self.ledger(tilt), self.ledger(loss), self.ledger(replace(tilt, unit="m"), loss),
+                       self.ledger(replace(tilt, before_value=15), loss), self.ledger(replace(tilt, target="East"), loss),
+                       self.ledger(tilt, replace(loss, after_value=0.02)), self.ledger(tilt, loss, locked=("geometry",)),
+                       self.ledger(tilt, loss, restriction="tilt_deg"), self.ledger(tilt, loss, restriction="losses"),
+                       self.ledger(tilt, loss, domain.DeltaOp("keep", "Bay"))):
+            with self.subTest(deltas=source.deltas), self.assertRaises(ValueError):
+                self.solve(source=source)
+        self.amend("plot-Jet-9", normalized=domain.canonical_bytes(replace(changed, mismatch=0.02)).decode())
+        with self.assertRaisesRegex(ValueError, "mismatch"):
+            self.solve(source=self.ledger(tilt, loss))
 
-    def test_delta_only_quote_checks_each_replacement_term_not_retained_vendor_metadata(self):
-        self.add("investment", "objective", "incremental_npv", condition="approved")
-        self.add("reference", "reference_candidate", "Jet-9", condition="approved")
-        for column, field in enumerate(("incremental_cost", "incremental_opex"), start=2):
-            self.add("zero-" + field, field, 0, scope="commercial", option="Jet-9")
-            self.amend("zero-" + field, locator=f"line:3:column:{column}")
-        terms = {"incremental_cost": 1230, "incremental_opex": -48, "currency": "CHF", "offer_status": "firm",
-                 "issue_date": "2031-02-07", "valid_until": "2031-06-30"}
-        for field, value in terms.items():
-            self.add("offer-" + field, field, value, scope="commercial", option="ElmBlue")
-        issues = tuple(f"commercial: missing_value at line:3:column:{column} | line:1:column:{column}={label} [survey-notes]"
-                       for column, label in enumerate(("Issue date", "Valid until", "Offer status", "Quote ID"), start=4))
-        complete = replace(self.batch(), diagnostics=issues)
-        self.assertEqual(evidence_holds(complete, "basin").holds, ())
-        labels = {"incremental_cost": "upfront cost", "incremental_opex": "annual operating cost", "offer_status": "firm status"}
-        for field in terms:
-            with self.subTest(absent=field):
-                facts = tuple(item for item in complete.facts if item.fact_id != "offer-" + field)
-                gap, = evidence_holds(replace(complete, facts=facts), "basin").holds
-                self.assertEqual((gap.code, gap.subject), ("commercial_gap", "ElmBlue"))
-                self.assertIn(labels.get(field, field), gap.remedy)
-                self.assertIn("compare", gap.prohibited_uses)
-        self.amend("offer-incremental_cost", raw="0", normalized=0)
-        self.amend("offer-incremental_opex", raw="0", normalized=0)
-        self.amend("offer-offer_status", raw="indicative", normalized="indicative")
-        gap, = evidence_holds(self.batch(), "basin").holds
-        self.assertEqual(gap.subject, "ElmBlue")
-        self.assertIn("firm status", gap.remedy)
+    def test_keep_and_replace_bind_the_actual_equipment_digest(self):
+        base = self.layouts["Jet-9"]
+        self.add("survey", "geometry", domain.canonical_bytes(base).decode(), scope="plane", subject="Bay")
+        keep = domain.DeltaOp("keep", "Bay")
+        self.assertTrue(self.solve(source=self.ledger(keep))[1].feasible)
+        self.add("swap", "equipment", "Ash-20", scope="inverter", option="Jet-9")
+        panel, device = self.components
+        self.components = panel, replace(device, model="Ash-20", sha256="9" * 64)
+        swap = domain.DeltaOp("replace", "inverter", component_model="Ash-20", component_sha256="9" * 64)
+        policy, model, _, owner = self.solve(source=self.ledger(keep, swap))
+        self.assertIn("equipment", {item.key for item in policy.changes})
+        self.assertEqual(model.inverters[0].model, "Ash-20")
+        self.assertEqual(approval(model, policy, owner, self.execution(model), None).authority_id, "issuer")
+        for ops in ((keep,), (replace(swap, component_model="Oak-20"),), (replace(swap, component_sha256="8" * 64),),
+                    (swap, domain.DeltaOp("lock", "Bay", "equipment"))):
+            with self.subTest(ops=ops), self.assertRaises(ValueError):
+                self.solve(source=self.ledger(*ops))
 
-    def test_zero_start_preserves_all_controller_readings_and_only_missing_replacement_quote(self):
-        self.add("investment", "objective", "incremental_npv", condition="approved")
+    def test_conductor_delta_preserves_other_properties_and_checks_positive_values(self):
+        original = Member(("string-7", "TR", "1", "A"), Cable("Cu", 54, 6))
+        resize = domain.DeltaOp("resize", "string-7", "area_mm2", 6, 15, "mm2")
+
+        def check(source, cable, prior=(original,)):
+            validate_conductor_register(source, "issuer", "Jet-9", (original._replace(conductor=cable),), prior)
+
+        cable = Cable("Cu", 54, 15)
+        check(self.ledger(resize), cable)
+        check(self.ledger(resize), cable, ())
+        with self.assertRaises(ValueError):
+            check(self.ledger(), cable)
+        for invalid in (Cable("Al", 54, 15), Cable("Cu", 55, 15), original.conductor):
+            with self.assertRaises(ValueError):
+                check(self.ledger(resize), invalid)
+        for invalid in (Cable("Cu", 0, 15), Cable("Cu", 54, math.inf), Cable("Cu", 54, 14)):
+            with self.assertRaises(ValueError):
+                check(self.ledger(resize), invalid, ())
+
+    def test_incremental_offer_requires_valid_commercial_terms_and_reference(self):
+        self.add("objective", "objective", "incremental_npv", condition="approved")
         self.add("reference", "reference_candidate", "Jet-9", condition="approved")
         for field in ("incremental_cost", "incremental_opex"):
             self.add("zero-" + field, field, 0, scope="commercial", option="Jet-9")
-        self.add("utility", "export_limit", 17, condition="approved")
-        self.add("plant-a", "controller_limit", 19, condition="installed")
-        self.add("plant-b", "controller_limit", 19, condition="installed")
-        controller = domain.Source("commissioning-log", "C2", "2" * 64, "8" * 64)
-        for key in ("plant-a", "plant-b"):
-            self.amend(key, source_id=controller.source_id)
-        issues = ("commercial: missing_value candidate=Jet-9 at line:3:column:4 | line:1:column:4=Issue date [survey-notes]",
-                  "commercial: missing_value candidate=ElmBlue at line:4:column:6 | line:1:column:6=Offer status [survey-notes]")
-        for budget, maximum in ((0, 3), (2, 0)):
-            self.amend("ceiling", normalized=maximum)
-            batch = domain.ExtractionBatch((self.source, controller), tuple(self.facts), issues)
-            packet = Inspection("basin", (), batch)
-            review = document_review(packet, "issuer", budget)
-            self.assertIsInstance(review, domain.Withheld)
-            grid, = [hold for hold in document_holds(packet).holds if hold.code == "grid_authority"]
-            self.assertEqual(set(grid.evidence_ids), {"utility", "plant-a", "plant-b"})
-            gap, = [hold for hold in document_holds(packet).holds if hold.code == "commercial_gap"]
-            self.assertEqual(gap.subject, "ElmBlue")
-            self.assertIn("ElmBlue", gap.evidence_ids)
-            reasons = " ".join(review.required_evidence)
-            for token in ("survey-notes", "commissioning-log", "17", "19", "grid_authority", "commercial_gap",
-                          "ElmBlue", "firm status", "line:4:column:6"):
-                self.assertIn(token, reasons)
-            self.assertNotIn("Jet-9", reasons)
-            fixed = tuple(replace(item, raw="19", normalized=19) if item.fact_id == "utility" else item for item in batch.facts)
-            corrected = replace(packet, batch=replace(batch, facts=fixed))
-            self.assertEqual(document_holds(corrected).holds, (gap,))
-            remaining = document_review(corrected, "issuer", budget)
-            self.assertEqual(remaining.required_evidence, ("document_only", "commercial_gap: " + gap.remedy))
-        self.amend("zero-incremental_opex", normalized=1)
-        changed = replace(batch, facts=tuple(self.facts))
-        self.assertEqual({hold.subject for hold in evidence_holds(changed, "basin").holds}, set(self.layouts))
-
-    def compile_sample(self, model, field, origins, station, weather, met, sit, panel, inverter, *, parent_variant):
-        output = domain.OutputContract(model.spec.intent.weather_sha256, model.required_observations,
-                                       "gregorian", 0, 3600, 1, False)
-        sfi = "VarIdentWr=" + ",".join(output.sfi_variables) + ","
-        files = {"PRJ": b"study", "variant": model.model_id.encode(), "SIT": sit, "MET": met,
-                 "scene": b"tables", "SFI": sfi.encode(), "PAN": panel, "OND": inverter}
-        deps = tuple(domain.Dependency(role, role, sha256(data).hexdigest(), True) for role, data in files.items())
-        return SimpleNamespace(dependencies=deps, inputs=files, output=output, materialization_sha256="b" * 64)
+        terms = dict(incremental_cost=1230, incremental_opex=-48, currency="CHF", offer_status="firm",
+                     issue_date="2031-02-07", valid_until="2031-06-30", valuation_date="2031-03-01")
+        for field, value in terms.items():
+            self.add("offer-" + field, field, value, scope="commercial", option="ElmBlue")
+        source = self.ledger(tariffs=(domain.TariffBand("account", "export", "CHF", 0.10),))
+        self.assertFalse(evidence_holds(source, "basin").holds)
+        for key in terms:
+            with self.subTest(missing=key):
+                facts = tuple(f for f in source.facts if f.field != key or f.model_column != "candidate=ElmBlue")
+                gap, = evidence_holds(domain.ExtractionBatch(source.sources, facts), "basin").holds
+                self.assertEqual((gap.code, gap.subject), ("commercial_gap", "ElmBlue"))
+                self.assertIn("compare", gap.prohibited_uses)
+        self.amend("offer-valuation_date", normalized="2031-07-01")
+        self.assertTrue(evidence_holds(self.batch(), "basin").prohibits("quote"))
 
     def receipt(self, execution, *, request_id, original_request_sha256, effective_request_sha256):
         model, output = execution.model, execution.output
@@ -484,86 +543,3 @@ class ProjectOptionsTests(SurveyCase):
         return domain.NativeReceipt(execution, original_request_sha256, effective_request_sha256,
                                     (domain.Attempt(request_id, "success", "d" * 64),), result, saved, readback,
                                     findings, model.holds)
-
-    def synthetic_service(self):
-        samples = (panel_sample("Sable"), inverter_sample("Oak-20"))
-        documents = (Document("survey-notes", "text", "C2", b"independent survey"),
-                     Document("module.PAN", "PAN", "C2", samples[0].data),
-                     Document("device.OND", "OND", "C2", samples[1].data))
-        sources = tuple(item.source("basin") for item in documents)
-        packet = Inspection("basin", documents, domain.ExtractionBatch(sources, tuple(self.facts)))
-        station = Station("Basin retail", 41, 7, 300, "IT", 0)
-        weather = domain.WeatherSeries("a" * 64, (0,), 3600, (500,), (18,))
-        components = {item.kind: item for item in self.components}
-        provider = Mock(runtime=domain.Runtime("a" * 64, 1))
-        provider.convert.return_value = b"hour", b"TimeZone=0"
-        provider.compile.side_effect = self.compile_sample
-        provider.results.return_value = self.intervals
-        session = Mock()
-        session.run.side_effect = self.receipt
-        service = StudyService(provider, Mock(return_value=session))
-
-        def inspect(scope, docs):
-            self.assertEqual((scope, docs), (packet.scope, documents))
-            return packet
-
-        for target, replacement in (("pvsyst_auto.service.decode_component", lambda data, kind: components[kind]),
-                                    ("pvsyst_auto.verify.decode_component", lambda data, kind: components[kind]),
-                                    ("pvsyst_auto.verify.inspect_documents", inspect),
-                                    ("pvsyst_auto.intake.packet.Inspection.weather", lambda packet: weather),
-                                    ("pvsyst_auto.intake.packet.Inspection.site", lambda packet: station),
-                                    ("pvsyst_auto.intake.packet.Inspection.register",
-                                     lambda packet, installed, candidate_id: (self.registers[candidate_id], ()))):
-            replacement_patch = patch(target, replacement)
-            replacement_patch.start()
-            self.addCleanup(replacement_patch.stop)
-        return service, packet, session
-
-    def test_service_excludes_only_the_proven_option_and_reconstructs_it_without_dispatch(self):
-        self.temperatures()
-        self.add("energy", "objective", "E_Grid", condition="approved")
-        service, packet, session = self.synthetic_service()
-        plan = service.plan_evidence(packet, authority_id="issuer", purpose="design", budget=2, comparison=True)
-        excluded, feasible = plan.candidates
-        self.assertEqual(excluded.candidate_id, "ElmBlue")
-        self.assertIsInstance(excluded.plan, domain.ModelPlan)
-        self.assertFalse(excluded.model.feasible)
-        self.assertEqual(decision.next_candidates(plan, (), scores=()), ("Jet-9",))
-        session.run.assert_not_called()
-        self.assertEqual(service.provider.compile.call_count, 1)
-        result = service.execute_plan(plan, plan_sha256=plan.plan_sha256)
-        self.assertEqual([item.candidate_id for item in result.receipts], [feasible.candidate_id])
-        self.assertTrue(service.verify_study(service.export_study(result), replay=False)["verified"])
-        session.run.assert_called_once()
-
-    def test_project_and_plane_study_permits_keep_verified_numbers_through_zip(self):
-        required = {"sensitivity_only", "recommendation_restricted", "construction_restricted", "quotation_restricted"}
-        self.add("energy", "objective", "E_Grid", condition="approved")
-        for name, layout in self.layouts.items():
-            roof = replace(layout, family="ci_roof", pitch_m=0)
-            self.amend("plot-" + name, normalized=domain.canonical_bytes(roof).decode())
-        self.add("study", "study_only_authority", "Authorized for analysis only", condition="study_only",
-                 scope="plane", subject="Bay")
-        for subject in ("Bay", "basin"):
-            with self.subTest(subject=subject):
-                self.amend("study", applicability=subject)
-                if subject == "basin":
-                    self.add("section", "roof_section", "Beam schedule Q7", scope="plane", subject="Bay")
-                service, packet, session = self.synthetic_service()
-                plan = service.plan_evidence(packet, authority_id="issuer", purpose="design", budget=2, comparison=True)
-                result = service.execute_plan(plan, plan_sha256=plan.plan_sha256)
-                self.assertEqual(session.run.call_count, 2)
-                receipts = service.get_results(result)
-                self.assertEqual([grid_energy(receipt) for receipt in receipts], [6, 6])
-                for record in (plan.policy, result, *receipts):
-                    self.assertTrue(required <= {hold.code for hold in record.holds.holds})
-                    self.assertFalse(record.holds.prohibits("launch"))
-                    self.assertFalse(record.holds.prohibits("compare"))
-                self.assertIsNone(getattr(result.outcome, "selected_id", None))
-                self.assertIsInstance(result.outcome, domain.Withheld)
-                self.assertNotIn("comparison_terms", " ".join(result.outcome.required_evidence))
-                archive = service.export_study(result)
-                verified = service.verify_study(archive, replay=False)
-                self.assertTrue(verified["verified"])
-                self.assertIsNone(verified["selected_id"])
-                self.assertTrue(required <= set(verified["holds"]))

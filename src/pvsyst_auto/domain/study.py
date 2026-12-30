@@ -1,8 +1,10 @@
 """Sealed study inputs and structural proof obligations, not a ranking engine."""
 
-from dataclasses import dataclass, field, replace
-from typing import Literal
+from dataclasses import dataclass, field, fields, replace
+from typing import Literal, get_args
 
+from .claims import AssuranceLevel
+from .evidence import EvidenceLedger
 from .execution import NativeExecutionPlan, NativeReceipt
 from .physical import ConstraintPolicy, ModelPlan
 from .values import Digest, HoldSet, Use, Value, Version, distinct, fingerprint, logical_name_key, require
@@ -16,6 +18,23 @@ class CandidatePlan(Value):
     @property
     def model(self) -> ModelPlan:
         return self.plan.model if type(self.plan) is NativeExecutionPlan else self.plan
+
+
+def _unchanged_except(original: Value, reviewed: Value, exceptions: tuple[str, ...]) -> bool:
+    return all(getattr(original, member.name) == getattr(reviewed, member.name)
+               for member in fields(original) if member.name not in exceptions)
+
+
+def _review_extension(original: EvidenceLedger, reviewed: EvidenceLedger) -> bool:
+    prior = len(original.reviews)
+    added = reviewed.reviews[prior:]
+    return (
+        reviewed.assurance_level == "independently_reviewed"
+        and reviewed.bundle_id == original.bundle_id
+        and reviewed.reviews[:prior] == original.reviews
+        and bool(added) and all(item.trusted and item.verdict == "agree" for item in added)
+        and _unchanged_except(original, reviewed, ("reviews", "assurance_level"))
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,7 +55,8 @@ class StudyPlan(Value):
                 "unauthorized candidate set or subset")
         reference = self.baseline.execution.model if self.baseline else self.candidates[0].model
         for candidate in self.candidates:
-            require(candidate.model.spec.ledger == ledger, "candidate ledger mismatch")
+            prior = candidate.model.spec.ledger
+            require(prior == ledger or _review_extension(prior, ledger), "candidate ledger mismatch")
             self._check_variation(reference, candidate.model)
             if type(candidate.plan) is NativeExecutionPlan:
                 require(not self.policy.holds.prohibits("launch"), "policy prohibits launch")
@@ -97,6 +117,53 @@ class StudyPlan(Value):
     @property
     def plan_sha256(self) -> str:
         return fingerprint("approved-plan", self)
+
+
+def _same_execution_inputs(original, reviewed) -> bool:
+    """Allow refreshed documentary bindings while comparing every other field exactly."""
+    if original == reviewed:
+        return True
+    if type(original) is not type(reviewed):
+        return False
+    if type(original) is NativeExecutionPlan:
+        if original.execution_id != reviewed.execution_id:
+            return False
+        original, reviewed = original.model, reviewed.model
+    if original.model_id != reviewed.model_id:
+        return False
+    if not _review_extension(original.spec.ledger, reviewed.spec.ledger):
+        return False
+    spec = replace(original.spec, ledger=reviewed.spec.ledger)
+    return replace(original, spec=spec) == reviewed
+
+
+def _accountability_preserved(prior: ConstraintPolicy, current: ConstraintPolicy) -> bool:
+    previous = set(prior.accountable_uses)
+    requested = set(current.accountable_uses)
+    if not previous <= requested:
+        return False
+    added = current.ledger.reviews[len(prior.ledger.reviews):]
+    endorsed = {use for review in added
+                if review.trusted and review.verdict == "agree"
+                and review.method in ("engineer", "external_attestation")
+                for use in review.reviewed_uses}
+    return requested - previous <= endorsed
+
+
+def review_lineage_compatible(original_plan: StudyPlan, reviewed_plan: StudyPlan) -> bool:
+    """Check review-only changes against the complete prior approval, including policy holds."""
+    prior, current = original_plan.policy, reviewed_plan.policy
+    if not _review_extension(prior.ledger, current.ledger):
+        return False
+    if not set(prior.reviewed_uses) <= set(current.reviewed_uses):
+        return False
+    return (
+        _accountability_preserved(prior, current)
+        and _unchanged_except(prior, current, ("ledger", "reviewed_uses", "accountable_uses"))
+        and _unchanged_except(original_plan, reviewed_plan, ("policy", "candidates"))
+        and all(a.candidate_id == b.candidate_id and _same_execution_inputs(a.plan, b.plan)
+                for a, b in zip(original_plan.candidates, reviewed_plan.candidates, strict=True))
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,12 +227,43 @@ class Recommended(Value):
                 "material restriction prohibits recommendation")
 
 
+Outcome = Withheld | NeedsVerification | Tie | Recommended
+
+
+def effective_permitted_uses(
+    outcome: Outcome, granted_uses: tuple[Use, ...], holds: HoldSet, assurance: AssuranceLevel,
+    reviewed_uses: tuple[Use, ...] = (), accountable_uses: tuple[Use, ...] = (),
+) -> tuple[Use, ...]:
+    """Intersect outcome eligibility with positive authority, review and restrictions."""
+    require(type(outcome) in get_args(Outcome), "unknown outcome")
+    require(assurance in get_args(AssuranceLevel), "unknown assurance level")
+    require(type(holds) is HoldSet, "expected HoldSet")
+    for uses in (granted_uses, reviewed_uses, accountable_uses):
+        require(type(uses) is tuple and all(use in get_args(Use) for use in uses), "invalid uses")
+        distinct(uses, "uses", required=False)
+    eligible = ("compare",)
+    if type(outcome) is Recommended and assurance != "operator_interpreted":
+        eligible += ("recommend", "construct", "quote")
+    return tuple(
+        use for use in eligible
+        if use in granted_uses
+        and (use == "compare" or assurance != "independently_reviewed" or use in reviewed_uses)
+        and (use not in ("construct", "quote") or use in accountable_uses)
+        and not holds.prohibits(use)
+    )
+
+
+def _policy_uses(policy: ConstraintPolicy, outcome: Outcome, holds: HoldSet) -> tuple[Use, ...]:
+    return effective_permitted_uses(outcome, policy.granted_uses, holds, policy.ledger.assurance_level,
+                                    policy.reviewed_uses, policy.accountable_uses)
+
+
 @dataclass(frozen=True, slots=True)
 class Adjudication(Value):
     plan: StudyPlan
     receipts: tuple[ReceiptBinding, ...]
     settlement: tuple[Settlement, ...]
-    outcome: Withheld | NeedsVerification | Tie | Recommended
+    outcome: Outcome
     uncertainty: float
     permitted_uses: tuple[Use, ...]
     holds: HoldSet
@@ -200,9 +298,16 @@ class Adjudication(Value):
         require(self.budget_used <= self.plan.policy.budget, "budget exceeded")
         require(not any(self.holds.prohibits(use) for use in self.permitted_uses), "prohibited use")
         self._check_outcome(feasible.keys() - verified, verified)
+        require(self.permitted_uses == _policy_uses(self.plan.policy, self.outcome, self.holds),
+                "permitted uses disagree with positive authority")
 
-    def _check_receipts(self, feasible):
-        distinct((item.candidate_id for item in self.receipts), "receipt bindings", required=False)
+    def with_review(self, reviewed_plan: StudyPlan, outcome: Outcome) -> "Adjudication":
+        """Recheck a decision using the original receipts, settlements, uncertainty and all holds."""
+        require(review_lineage_compatible(self.plan, reviewed_plan), "incompatible review lineage")
+        uses = _policy_uses(reviewed_plan.policy, outcome, self.holds)
+        return replace(self, plan=reviewed_plan, outcome=outcome, permitted_uses=uses)
+
+    def _priced_runs(self):
         distinct((item.run_id for item in self.settlement), "settlements", required=False)
         priced = {item.run_id for item in self.settlement}
         require(priced <= {item.receipt.run_id for item in self.receipts}, "unknown settlement run")
@@ -212,6 +317,11 @@ class Adjudication(Value):
             require(all(item.incremental_npv_minor is None for item in self.settlement), "unapproved NPV")
         require(len({(item.currency, item.tariff_sha256, item.settlement_version)
                      for item in self.settlement}) <= 1, "mixed settlement terms")
+        return priced
+
+    def _check_receipts(self, feasible):
+        distinct((item.candidate_id for item in self.receipts), "receipt bindings", required=False)
+        priced = self._priced_runs()
         launches = []
         if self.plan.baseline:
             launches.extend(attempt.launch_id for attempt in self.plan.baseline.attempts)
@@ -223,6 +333,8 @@ class Adjudication(Value):
             require(receipt.execution.execution_id == candidate.plan.execution_id, "wrong native execution")
             require(receipt.original_request_sha256 == self.plan.physical_request_sha256, "wrong request")
             self.holds.includes(receipt.holds)
+            if receipt.execution.model.spec.ledger != candidate.model.spec.ledger:
+                require(_same_execution_inputs(receipt.execution, candidate.plan), "incompatible receipt evidence")
             launches.extend(attempt.launch_id for attempt in receipt.attempts)
             if "settlement" not in self.required_evidence or receipt.run_id in priced:
                 verified.add(binding.candidate_id)
@@ -231,9 +343,6 @@ class Adjudication(Value):
 
     def _check_outcome(self, missing, verified):
         outcome = self.outcome
-        if type(outcome) is not Recommended:
-            require(not set(self.permitted_uses).intersection(("recommend", "construct", "quote")),
-                    "claim requires recommendation")
         if type(outcome) is Withheld:
             return
         require(not self.holds.prohibits("recommend") and not self.holds.prohibits("compare"),

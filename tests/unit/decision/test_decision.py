@@ -8,7 +8,7 @@ from hashlib import sha256
 import unittest
 
 from pvsyst_auto import domain
-from pvsyst_auto.decision import bound_schedule
+from pvsyst_auto.decision import bound_schedule, re_adjudicate_with_review
 from pvsyst_auto.decision.adjudicate import adjudicate
 from pvsyst_auto.decision.diagnostics import diagnose_simulation_csv
 from pvsyst_auto.decision.economics import financial_values
@@ -140,7 +140,11 @@ class DecisionCase(unittest.TestCase):
         cls.first = domain.NativeExecutionPlan(model, dependencies, "a" * 64, domain.Runtime("b" * 64, 1), output)
         other = replace(model, losses=(domain.Loss("dc_wiring", 0.02),))
         cls.second = replace(cls.first, model=other, materialization_sha256="7" * 64)
-        cls.policy = domain.ConstraintPolicy(ledger, (), (), ("native_readback",), 3, ("a", "b"), None, CLEAR)
+        cls.policy = domain.ConstraintPolicy(
+            ledger, (), (), ("native_readback",), 3, ("a", "b"), None, CLEAR,
+            granted_uses=("launch", "compare", "recommend", "construct", "quote"),
+            accountable_uses=("construct", "quote"),
+        )
         candidates = domain.CandidatePlan("a", cls.first), domain.CandidatePlan("b", cls.second)
         cls.plan = domain.StudyPlan(REQUEST, cls.policy, candidates, "approval", None)
         cls.bindings = (domain.ReceiptBinding("a", cls.receipt(cls.first, "one", (4, 1, 3))),
@@ -189,8 +193,8 @@ class DecisionCase(unittest.TestCase):
 
 class CommercialTests(DecisionCase):
     meter = "account=Reed|period=2025"
-    rates = (("settlement_boundary", meter, "E_Grid"), ("settlement_deduction", meter, "included"),
-             ("tariff", "tariff:import:USD", 0.25), ("tariff", "tariff:export:USD", 1))
+    clauses = (("settlement_boundary", meter, "E_Grid"), ("settlement_deduction", meter, "included"))
+    flat = (domain.TariffBand("Reed", "import", "USD", 0.25), domain.TariffBand("Reed", "export", "USD", 1))
     dune = "candidate=Dune"
     marsh = "candidate=Marsh"
     valuation = (("reference_candidate", "project", "Marsh"), ("discount_rate", "project", 0.1),
@@ -207,7 +211,18 @@ class CommercialTests(DecisionCase):
                 ("currency", dune, "USD"), ("offer_status", dune, "firm"),
                 ("issue_date", dune, "2026-05-15"), ("valid_until", dune, "2026-07-15"))
 
-    def commercial_ledger(self, rows):
+    @staticmethod
+    def hourly_window(band, month, start, end, rate):
+        others = tuple(number for number in range(1, 13) if number != month)
+        bands = [replace(band, months=others)]
+        if start:
+            bands.append(replace(band, months=(month,), end_minute=start * 60))
+        bands.append(replace(band, months=(month,), start_minute=start * 60, end_minute=end * 60, rate=rate))
+        if end < 24:
+            bands.append(replace(band, months=(month,), start_minute=end * 60))
+        return tuple(bands)
+
+    def commercial_ledger(self, rows, *, tariffs=None):
         ledger = self.policy.ledger
         facts = []
         for index, (field, column, value) in enumerate(rows):
@@ -215,12 +230,13 @@ class CommercialTests(DecisionCase):
             facts.append(domain.CandidateFact(f"term-{index}", f"line:{index + 1}", "inputs", "current", field,
                                               str(value), value, spec.unit, column, spec.conditions[0], "site",
                                               spec.scopes[0]))
-        return replace(ledger, facts=ledger.facts + tuple(facts),
+        return replace(ledger, facts=ledger.facts + tuple(facts), tariffs=self.flat if tariffs is None else tariffs,
                        resolved_ids=ledger.resolved_ids + tuple(fact.fact_id for fact in facts))
 
-    def example(self, objective="incremental_npv", *, amend=None, extra=(), grid=(125, 100), required=None, terms=None):
+    def example(self, objective="incremental_npv", *, amend=None, extra=(), grid=(125, 100), required=None,
+                terms=None, tariffs=None, assurance="machine_structured"):
         rows = (("candidate", self.dune, "Dune"), ("candidate", self.marsh, "Marsh"),
-                ("objective", "project", objective), *self.rates)
+                ("objective", "project", objective), *self.clauses)
         evidence = ("native_readback",)
         if objective != "E_Grid":
             evidence += ("settlement",)
@@ -229,9 +245,11 @@ class CommercialTests(DecisionCase):
             evidence += ("incremental_npv",)
         changes = amend or {}
         revised = tuple((field, column, changes.get((field, column), value)) for field, column, value in rows)
-        ledger = self.commercial_ledger(tuple(row for row in revised if row[-1] is not None) + extra)
+        active = tuple(row for row in revised if row[-1] is not None) + extra
+        ledger = replace(self.commercial_ledger(active, tariffs=tariffs), assurance_level=assurance)
         options = ("Dune", "Marsh")
-        policy = replace(self.policy, ledger=ledger, required_evidence=required or evidence, allowed_candidates=options)
+        policy = replace(self.policy, ledger=ledger, required_evidence=required or evidence,
+                         allowed_candidates=options)
         candidates = []
         bindings = []
         for key, execution, total in zip(options, (self.first, self.second), grid, strict=True):
@@ -245,17 +263,17 @@ class CommercialTests(DecisionCase):
         return plan, tuple(bindings), prices
 
     def test_calendar_pairs_independent_directions_preserves_zero_and_equivalent_facts(self):
-        rows = (*self.rates, self.rates[2], ("tariff", "tariff:export:m2:h0-2:USD", 0),
-                ("tariff", "tariff:import:m2:h0-1:USD", 0.5))
-        schedule = bound_schedule(self.commercial_ledger(rows[::-1]), utc_offset_minutes=60)
+        rows = (*self.clauses, self.clauses[0])
+        tariffs = self.hourly_window(self.flat[1], 2, 0, 2, 0) + self.hourly_window(self.flat[0], 2, 0, 1, 0.5)
+        schedule = bound_schedule(self.commercial_ledger(rows[::-1], tariffs=tariffs), utc_offset_minutes=60)
         self.assertEqual(schedule.periods, (RatePeriod((2,), (0,), "all", 0.5, 0),
                                             RatePeriod((2,), (1,), "all", 0.25, 0)))
         run = self.receipt(self.first, "net-flow", (1, -1, 4))
         self.assertEqual(settle_columnar_year1(run, schedule=schedule, load=None).amount_minor, 50)
 
     def test_signed_local_year_start_rebinds_non_utc_tariff_without_a_second_price_basis(self):
-        extra = (("tariff", "tariff:export:m1:h0-1:USD", 0.02),)
-        plan, bindings, prices = self.example("year1_revenue", extra=extra)
+        tariffs = (self.flat[0], *self.hourly_window(self.flat[1], 1, 0, 1, 0.02))
+        plan, bindings, prices = self.example("year1_revenue", tariffs=tariffs)
         start = int(datetime(2024, 12, 31, 18, 30, tzinfo=timezone.utc).timestamp())
         candidates = tuple(replace(item, plan=replace(item.plan, output=replace(item.plan.output, start_utc=start)))
                            for item in plan.candidates)
@@ -278,29 +296,32 @@ class CommercialTests(DecisionCase):
         self.assertIn("discount_rate", result.outcome.required_evidence[0])
 
     def test_all_bands_must_cover_year_without_gaps_or_overlap(self):
-        bands = tuple(("tariff", f"tariff:export:m{month}:h0-24:USD", 0.01 * month) for month in range(1, 13))
-        rows = self.rates[:-1] + bands
-        self.assertIsNotNone(bound_schedule(self.commercial_ledger(rows), utc_offset_minutes=0))
-        for invalid in (rows[:-1], rows + (("tariff", "tariff:export:m2:h1-3:USD", 0.1),),
-                        rows + (("tariff", "tariff:import:m0:h0-24:USD", 0.1),)):
+        monthly = tuple(replace(self.flat[1], months=(month,), rate=0.01 * month) for month in range(1, 13))
+        bands = (self.flat[0], *monthly)
+        ledger = self.commercial_ledger(self.clauses, tariffs=bands)
+        self.assertIsNotNone(bound_schedule(ledger, utc_offset_minutes=0))
+        overlap = replace(self.flat[1], months=(2,), start_minute=60, end_minute=180)
+        for invalid in (bands[:-1], bands + (overlap,), bands[1:]):
             with self.subTest(count=len(invalid)):
-                self.assertIsNone(bound_schedule(self.commercial_ledger(invalid), utc_offset_minutes=0))
+                self.assertIsNone(bound_schedule(replace(ledger, tariffs=invalid), utc_offset_minutes=0))
+        with self.assertRaises(ValueError):
+            replace(self.flat[0], months=(0,))
 
     def test_missing_unresolved_mismatched_or_unsupported_meter_terms_do_not_bind(self):
-        for index, replacement in ((0, "EOutInv"), (1, "deduct_external_service"), (2, -0.1), (3, None)):
-            rows = list(self.rates)
+        for index, replacement in ((0, "EOutInv"), (1, "deduct_external_service"), (0, None), (1, None)):
+            rows = list(self.clauses)
             field, column, value = rows.pop(index)
             if replacement is not None:
                 rows.append((field, column, replacement))
             with self.subTest(field=field, replacement=replacement):
                 self.assertIsNone(bound_schedule(self.commercial_ledger(rows), utc_offset_minutes=0))
-        for column in ("tariff:export:EUR", "tariff:total:USD", "tariff:export:m1:tier:USD", "tariff:USD"):
-            ledger = self.commercial_ledger(self.rates[:-1] + (("tariff", column, 1),))
-            self.assertIsNone(bound_schedule(ledger, utc_offset_minutes=0))
-        rows = (self.rates[0], ("settlement_deduction", "account=Reed|period=2024", "included"), *self.rates[2:])
+        for changes in ({"direction": "total"}, {"rate": -0.1}, {"currency": "US"}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                replace(self.flat[0], **changes)
+        rows = (self.clauses[0], ("settlement_deduction", "account=Reed|period=2024", "included"))
         self.assertIsNone(bound_schedule(self.commercial_ledger(rows), utc_offset_minutes=0))
-        ledger = self.commercial_ledger(self.rates + (("tariff", "tariff:import:m1:h1-2:USD", 2),))
-        unresolved = replace(ledger, resolved_ids=tuple(key for key in ledger.resolved_ids if key != "term-4"))
+        ledger = self.commercial_ledger(self.clauses)
+        unresolved = replace(ledger, resolved_ids=tuple(key for key in ledger.resolved_ids if key != "term-1"))
         self.assertIsNone(bound_schedule(unresolved, utc_offset_minutes=0))
 
     def test_discounted_cash_flows_reverse_energy_ranking_and_replace_stored_npv(self):
@@ -315,6 +336,24 @@ class CommercialTests(DecisionCase):
                          [(10000, 0), (12500, -1215)])
         self.assertEqual(adjudicate(plan, bindings, settlement=result.settlement, uncertainty=0), result)
         self.assertEqual(domain.decode_record(domain.encode_record(result)), result)
+
+    def test_review_reuses_enriched_settlements_and_exact_discounted_margin(self):
+        plan, bindings, prices = self.example(assurance="operator_interpreted")
+        prior = adjudicate(plan, bindings, settlement=prices, uncertainty=0)
+        self.assertEqual(prior.outcome, domain.Withheld(("independent_review_required",)))
+        self.assertEqual([item.incremental_npv_minor for item in prior.settlement], [-1215, 0])
+        ledger = plan.policy.ledger
+        review = domain.ReviewAttestation("audit", ledger.bundle_id, ledger.claim_set_sha256,
+                                          ledger.disposition_sha256, ("recommend",), "reviewer",
+                                          "independent_agent", "agree", True, "proof")
+        ledger = replace(ledger, reviews=(review,), assurance_level="independently_reviewed")
+        policy = replace(plan.policy, ledger=ledger, reviewed_uses=review.reviewed_uses)
+        result = re_adjudicate_with_review(prior, replace(plan, policy=policy))
+        self.assertEqual(result.permitted_uses, ("compare", "recommend"))
+        self.assertEqual(result.outcome.selected_id, "Marsh")
+        self.assertEqual(result.outcome.margin, float(4000 - Fraction(22000, 11) - Fraction(95000, 121)))
+        self.assertEqual(result.settlement, prior.settlement)
+        self.assertEqual(result.receipts, prior.receipts)
 
     def test_signed_delta_without_duplicate_full_cost_and_zero_discount(self):
         amend = {("incremental_cost", self.dune): -10, ("capital_cost", self.dune): None,
@@ -520,10 +559,13 @@ class CommercialTests(DecisionCase):
         self.assertEqual(winner.outcome, domain.Recommended("Dune", "site", 0.09, holds=CLEAR))
         tied = adjudicate(plan, bindings, settlement=prices, uncertainty=0.09)
         self.assertIsInstance(tied.outcome, domain.Tie)
-        for wrong in (prices[:1], (replace(prices[0], amount_minor=101), prices[1]),
+        missing = adjudicate(plan, bindings, settlement=prices[:1], uncertainty=0)
+        self.assertIsInstance(missing.outcome, domain.Withheld)
+        self.assertEqual(missing.settlement, prices[:1])
+        for wrong in ((replace(prices[0], amount_minor=101), prices[1]),
                       tuple(replace(item, tariff_sha256="a" * 64) for item in prices)):
             result = adjudicate(plan, bindings, settlement=wrong, uncertainty=0)
-            self.assertIsInstance(result.outcome, domain.Withheld)
+            self.assertEqual(result.outcome, domain.Withheld(("commercial_terms",)))
             self.assertEqual(result.settlement, wrong)
 
     def test_owner_tolerance_uses_absolute_signed_score_or_explicit_reference(self):
@@ -572,7 +614,7 @@ class CommercialTests(DecisionCase):
         self.assertEqual([item.incremental_npv_minor for item in result.settlement], [-1215, 0])
         plan, bindings, prices = self.example(required=("native_readback", "settlement"))
         mismatch = adjudicate(plan, bindings, settlement=prices, uncertainty=0)
-        self.assertIsInstance(mismatch.outcome, domain.Withheld)
+        self.assertEqual(mismatch.outcome, domain.Withheld(("comparison_terms",)))
         self.assertEqual(mismatch.settlement, prices)
 
     def test_exact_relative_subcent_boundary_uses_unrounded_leading_revenue(self):
@@ -590,9 +632,9 @@ class CommercialTests(DecisionCase):
     def test_explicit_objective_changes_rank_on_same_signed_intervals(self):
         for objective, expected in (("E_Grid", "Dune"), ("year1_revenue", "Marsh"), ("incremental_npv", "Dune")):
             with self.subTest(objective=objective):
-                extra = (("tariff", "tariff:export:m1:h22-23:USD", 0.1),)
+                tariffs = (self.flat[0], *self.hourly_window(self.flat[1], 1, 22, 23, 0.1))
                 amend = {("capital_cost", self.dune): 30, ("incremental_cost", self.dune): -70}
-                plan, bindings, prices = self.example(objective, grid=(12, 10), amend=amend, extra=extra)
+                plan, bindings, prices = self.example(objective, grid=(12, 10), amend=amend, tariffs=tariffs)
                 other = self.receipt(plan.candidates[1].plan, "Marsh", (0, 11, -1))
                 bindings = bindings[0], domain.ReceiptBinding("Marsh", other)
                 schedule = bound_schedule(plan.policy.ledger, utc_offset_minutes=0)
@@ -917,9 +959,20 @@ class ComparisonTests(DecisionCase):
         with self.assertRaisesRegex(ValueError, "unapproved execution"):
             next_candidates(plan, self.bindings, scores=self.scores)
         decision = adjudicate(plan, self.bindings[:1], settlement=(), uncertainty=0)
-        self.assertIsInstance(decision.outcome, domain.Withheld)
-        self.assertIn("comparison_reference_required", decision.outcome.required_evidence[0])
+        self.assertEqual(decision.outcome, domain.Withheld(("comparison_reference_required: no verified margin",)))
         self.assertEqual(decision.holds, CLEAR)
+
+    def test_machine_structured_decisions_default_deny_each_use(self):
+        for grants in ((), ("compare",)):
+            policy = replace(self.policy, granted_uses=grants, accountable_uses=())
+            result = adjudicate(replace(self.plan, policy=policy), self.bindings, settlement=(), uncertainty=0)
+            self.assertEqual(result.outcome, domain.Withheld(("recommendation_authority_required",)))
+            self.assertEqual(result.permitted_uses, grants)
+        for accountable in ((), ("construct",), ("quote",), ("construct", "quote")):
+            policy = replace(self.policy, accountable_uses=accountable)
+            result = adjudicate(replace(self.plan, policy=policy), self.bindings, settlement=(), uncertainty=0)
+            self.assertEqual(result.outcome.selected_id, "a")
+            self.assertEqual(result.permitted_uses, ("compare", "recommend", *accountable))
 
     def test_construction_and_quote_are_independent_of_review_and_recommendation(self):
         model = self.first.model

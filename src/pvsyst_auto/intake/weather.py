@@ -17,8 +17,6 @@ import math
 import re
 
 from pvsyst_auto.domain import LoadSeries, WeatherSeries
-from .sheets import PROVENANCE, labels, material, number, one, unit_value
-from .tokens import cited
 
 
 _EPOCH = datetime(1970, 1, 1)
@@ -86,11 +84,11 @@ def _metadata_rows(reader, cadence):
         if not cells or not cells[0].startswith("#"):
             break
         key = cells[0]
-        if reader.line_num == 1 and key in ("#Weather data hourly data", "#Meteo hourly data",
-                                            "#TMY hourly data", "#Weather data sub-hourly data",
-                                            "#Meteo sub-hourly data", "#Weather data subhourly data",
-                                            "#Meteo subhourly data"):
-            if (cadence and ("sub" in key) != (cadence < 3600)) or any(cells[1:]):
+        hourly = {"#Weather data hourly data", "#Meteo hourly data", "#TMY hourly data"}
+        subhourly = {"#Weather data sub-hourly data", "#Meteo sub-hourly data",
+                     "#Weather data subhourly data", "#Meteo subhourly data"}
+        if reader.line_num == 1 and key in hourly | subhourly:
+            if (cadence and (key in subhourly) != (cadence < 3600)) or any(cells[1:]):
                 raise ValueError("station identifier conflicts with cadence")
             continue
         if key not in _TAGS or key in tags or len(cells) != 2 or not cells[1]:
@@ -104,18 +102,18 @@ def _metadata_rows(reader, cadence):
 
 
 def _metadata(reader, offset, cadence):
-    cells, tags, lines = _metadata_rows(reader, cadence)
+    cells, tags, _ = _metadata_rows(reader, cadence)
     _check_clock(tags, offset, cadence)
     return cells, int(tags["#Year"]) if "#Year" in tags else None
 
 
 def station_metadata(data, offset, cadence, year=None):
     """Read only the validated CSV preamble, never infer location from observations."""
-    reader = _reader(data, offset, cadence or 3600)
+    reader = _reader(data, offset, 3600 if cadence is None else cadence)
     try:
-        header, tags, lines = _metadata_rows(reader, cadence)
+        _, tags, lines = _metadata_rows(reader, cadence)
         _check_clock(tags, offset, cadence)
-        if year and "#Year" in tags and int(tags["#Year"]) != year:
+        if year is not None and "#Year" in tags and int(tags["#Year"]) != year:
             raise ValueError("weather year differs from station metadata")
         return {key: (value, lines[key]) for key, value in tags.items()}
     except (csv.Error, ValueError) as error:
@@ -145,7 +143,7 @@ def _check_clock(tags, offset, cadence):
             allowed.update(("hour", "hourly", "1h", "1 h"))
         if " ".join(tags["#Time step"].lower().split()) not in allowed:
             raise ValueError("#Time step must match cadence_seconds")
-    if "#Year" in tags and not re.fullmatch(r"[0-9]{4}", tags["#Year"]):
+    if "#Year" in tags and (not re.fullmatch(r"[0-9]{4}", tags["#Year"]) or tags["#Year"] == "0000"):
         raise ValueError("expected a four-digit #Year")
 
 
@@ -154,57 +152,6 @@ _CAPTIONS = {
     'horizontal global w/m2': ('ghi', 'W/m2'), 'horizontal diffuse w/m2': ('dhi', 'W/m2'),
     'ambient degc': ('temperature', 'degC'), 'wind m/s': ('wind', 'm/s'),
 }
-STATION_IDS = {"station", "station id", "weather station", "weather station id", "station code", "station identifier"}
-OFFSETS = {"utc offset", "utc offset minutes", "timezone offset", "time zone offset", "fixed utc offset",
-           "fixed offset", "time zone", "timezone"}
-OPTIONAL_CHANNELS = {"wind channel": "wind", "diffuse channel": "dhi"}
-CHANNEL_NAMES = {"wind", "wind speed", "windvel", "wind velocity", "dhi", "diffuse", "diffuse irradiance",
-                 "diffuse horizontal irradiance"}
-CHANNEL_UNITS = {"wind unit": "wind", "diffuse unit": "dhi"}
-_CHANNEL = r"(?:wind(?:vel| speed| velocity)?|dhi|diffuse(?: horizontal)?(?: irradiance)?)"
-_DECLARATION = re.compile(
-    rf"(?:the )?({_CHANNEL})(?: (?:data|channel|column|measurements?))?\s*"
-    r"(?:\(([^)]+)\)|\[([^]]+)\])?\s*(?:(?:is|was|are|were) )?"
-    r"(not (?:provided|measured|supplied|recorded|available|mapped|included)|omitted|absent|unavailable|none|"
-    r"present|mapped|included|available|measured|recorded|provided|supplied)(?: (?:in|from) (?:the )?(?:weather )?CSV)?", re.I)
-
-
-def channel_statement(text, token):
-    measured = re.fullmatch(r"(windvel|dhi) is measured (wind speed|diffuse irradiance) in (\S+)", text, re.I)
-    if measured:
-        wind = measured[1].casefold() == "windvel"
-        if wind != (measured[2].casefold() == "wind speed"):
-            raise ValueError("contradictory channel declaration at " + token.locator)
-        text = f"{measured[1]} [{measured[3]}] measured"
-    match = _DECLARATION.fullmatch(text)
-    if not match:
-        return ()
-    role = "wind" if match[1].casefold().startswith("wind") else "diffuse"
-    state = match[4].casefold()
-    absent = state.startswith("not ") or state in {"omitted", "absent", "unavailable", "none"}
-    entries = [(role + " channel", cited(token.part("absent" if absent else "present"), token))]
-    if unit := match[2] or match[3]:
-        try:
-            _scale(OPTIONAL_CHANNELS[role + " channel"], unit, 3600)
-        except ValueError as error:
-            raise ValueError(f"{error} at {token.locator}") from error
-        if not absent:
-            entries.append((role + " unit", cited(token.part(_canonical_unit(unit)), token)))
-    return tuple(entries)
-
-
-def check_channel_units(entries, data, offset, cadence, legend):
-    declarations = [(CHANNEL_UNITS[name], token) for name, token in entries if name in CHANNEL_UNITS]
-    if not declarations:
-        return
-    reader = _reader(data, offset, cadence)
-    header, year = _metadata(reader, offset, cadence)
-    headings = _headings(header, legend)
-    units = _units(headings, reader, {"ghi", "temperature", "wind", "dhi"})
-    actual = {role: _canonical_unit(unit) for (role, caption), unit in zip(headings, units) if unit}
-    for role, token in declarations:
-        if role in actual and token.value != actual[role]:
-            raise ValueError(f"{role} declaration conflicts with CSV units at {token.locator}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,141 +162,42 @@ class WeatherLegend:
     channels: tuple[tuple[str, str, str | None], ...]
 
 
-def fixed_offset(entries):
-    offsets = set()
-    for name, token in entries:
-        if name == "time basis" and token.key not in {"local standard time", "fixed local time", "local standard", "no daylight saving"}:
-            raise ValueError(f"unsupported station time basis {token.value}: require fixed time without DST at {token.locator}")
-        if name not in OFFSETS:
-            continue
-        try:
-            offsets.add(_offset(unit_value(token, "min") if name == "utc offset minutes" else token))
-        except ValueError as error:
-            raise ValueError(f"{error} at {token.locator}") from error
-    if not offsets:
-        raise ValueError("missing fixed UTC offset")
-    if len(offsets) > 1:
-        locations = ", ".join(token.locator for name, token in entries if name in OFFSETS)
-        raise ValueError("conflicting fixed UTC offset at " + locations)
-    return offsets.pop()
-
-
-def _offset(token):
-    text = re.sub(r"^(?:fixed )?(?:(?:local )?standard time )?", "", token.value, flags=re.I)
-    if text.startswith("(") and text.endswith(")"):
-        text = text[1:-1].strip()
-    if text.casefold() == "utc":
-        return 0
-    match = re.fullmatch(r"(UTC\s*)?([+-]?)([0-9]{1,2})(?::([0-9]{2}))?", text, re.I)
-    if match:
-        if not (match[4] or match[1] and match[2]):
-            raise ValueError("missing_unit for UTC offset")
-        if int(match[4] or 0) >= 60:
-            raise ValueError("invalid UTC offset")
-        minutes = (-1 if match[2] == "-" else 1) * (int(match[3]) * 60 + int(match[4] or 0))
-    else:
-        minutes = number(token.part(text), {"min": "1", "mins": "1", "minute": "1", "minutes": "1",
-                                            "h": "60", "hr": "60", "hour": "60", "hours": "60"})
-    if not -720 <= minutes <= 840 or int(minutes) != minutes or not minutes and "-" in text:
+def _legend_row(row):
+    if len(row) != 5:
+        raise ValueError("incomplete weather legend row")
+    station, offset, name, role, unit = row
+    if not station.strip() or not name.strip() or not re.fullmatch(r"[+-]?[0-9]{1,3}", offset):
+        raise ValueError("invalid station, offset or column")
+    if not -720 <= int(offset) <= 840 or offset.startswith("-") and int(offset) == 0:
         raise ValueError("invalid UTC offset")
-    return int(minutes)
+    role, unit = _legend_entry((role, unit or None))
+    if role not in _STAMPS | {"station"}:
+        _scale(role, unit or "", 3600)
+    return (station, int(offset)), (name.strip().casefold(), role, unit)
 
 
 def extract_weather_legend(data: bytes) -> WeatherLegend:
-    """Read explicit station, standard-time offset and channel captions from an instruction sheet."""
-    if type(data) is not bytes or b'\0' in data:
-        raise ValueError('expected weather instruction bytes')
-    entries = []
-    for name, token in labels(data.decode('utf-8-sig')):
-        text = (name + " " + token.value).strip()
-        entries.extend(channel_statement(text, token) or [(name, token)])
-    allowed = PROVENANCE | STATION_IDS | OFFSETS | OPTIONAL_CHANNELS.keys() | CHANNEL_UNITS.keys() | {
-        "channel legend", "weather channels", "weather legend", "station zone", "time basis"}
-    for name, token in entries:
-        if not name and token.key in {"weather legend", "channel legend", "weather instructions"}:
-            continue
-        if name not in allowed and material(name, token):
-            raise ValueError("unknown weather legend clause at " + token.locator)
-    identity = one(entries, STATION_IDS, required=True)
-    channels = declared_channels(entries)
-    if not identity.value or not channels:
-        raise ValueError("missing station or channel legend")
-    return WeatherLegend(sha256(data).hexdigest(), identity.value, fixed_offset(entries), channels)
-
-
-def channel_declarations(entries):
-    for name, role in OPTIONAL_CHANNELS.items():
-        token = one(entries, {name})
-        if token is None:
-            continue
-        if token.key not in {"present", "absent"}:
-            raise ValueError("unsupported channel declaration at " + token.locator)
-        yield role, token
-
-
-def declared_channels(entries):
-    legends = [token for name, token in entries if name in {"channel legend", "weather channels", "weather legend"}]
+    """Read an explicit station_id,utc_offset_minutes,column,role,unit mapping table."""
+    reader = _reader(data, 0, 3600)
     try:
-        channels = legend_channels(";".join(token.value for token in legends)) if legends else ()
-    except ValueError as error:
-        raise ValueError(f"{error} at " + ", ".join(token.locator for token in legends)) from error
-    declared = {role for name, role, unit in channels}
-    for name, role in CHANNEL_UNITS.items():
-        unit = one(entries, {name})
-        if unit and any(mapped == role and _canonical_unit(symbol) != unit.value for heading, mapped, symbol in channels):
-            raise ValueError(f"{role} declared units differ from channel legend at {unit.locator}")
-    for role, token in channel_declarations(entries):
-        if token.key == "absent" and role in declared:
-            raise ValueError(f"{role} declared both mapped and absent at {token.locator}")
-        if token.key == "present" and channels and role not in declared:
-            raise ValueError(f"{role} declared present but missing from channel legend at {token.locator}")
-    return channels
-
-
-def _caption(text):
-    caption = " ".join(text.split()).replace("²", "2")
-    if caption.casefold() in _CAPTIONS:
-        return _CAPTIONS[caption.casefold()]
-    if caption.casefold() in {"station identifier", "station code", "station_id"}:
-        return "station", None
-    if re.fullmatch(r"(?:local )?(?:interval start|timestamp)(?: local)?(?: yyyy-mm-dd[ t]hh:mm)?", caption, re.I):
-        return "timestamp", None
-    if re.fullmatch(r"(?:utc (?:interval start|timestamp)|(?:interval start|timestamp) utc)(?: yyyy-mm-dd[ t]hh:mm)?", caption, re.I):
-        return "timestamp_utc", None
-    match = re.fullmatch(r"(.+?)(?:\s+in)?\s*(?:\[([^]]+)\]|\(([^)]+)\)|\s+(\S+))", caption)
-    if not match:
-        return None
-    unit = match[2] or match[3] or match[4]
-    subject = match[1].casefold().replace(" ", "_")
-    aliases = {"horizontal_global": "ghi", "global_horizontal": "ghi", "horizontal_diffuse": "dhi",
-               "diffuse_horizontal": "dhi", "ambient": "temperature"}
-    role = aliases.get(subject) or _ROLES.get(subject)
-    if role in {"ghi", "dhi", "wind", "temperature"}:
-        _scale(role, unit, 3600)
-        return role, unit
-    return None
-
-
-def legend_channels(line):
-    channels = []
-    for entry in re.split(r"[;,|]", line.strip().removesuffix('.')):
-        parts = re.split(r"\s*[:=]\s*", entry.strip(), maxsplit=1)
-        if len(parts) != 2:
-            raise ValueError('unknown weather channel or unit in legend')
-        name, caption = parts
-        binding = _caption(caption)
-        if not binding:
-            binding, name = _caption(name), caption
-        if not binding or not re.fullmatch(r'"[^";|]+"|[\w.-]+(?: [\w.-]+)*', name):
-            raise ValueError('unknown weather channel or unit in legend')
-        channels.append((name.strip('"').casefold(), *binding))
-    if len({name for name, role, unit in channels}) != len(channels):
-        raise ValueError('ambiguous duplicate channel in weather legend')
-    roles = {role for name, role, unit in channels}
+        if next(reader, None) != ["station_id", "utc_offset_minutes", "column", "role", "unit"]:
+            raise ValueError("expected structured weather legend header")
+        channels = []
+        identities = set()
+        for row in reader:
+            identity, channel = _legend_row(row)
+            identities.add(identity)
+            channels.append(channel)
+    except (csv.Error, ValueError) as error:
+        raise ValueError(f"CSV line {reader.line_num}: {error}") from None
+    if len(identities) != 1 or len({name for name, _, _ in channels}) != len(channels):
+        raise ValueError("missing or ambiguous station, offset or column")
+    roles = {role for _, role, _ in channels}
     if (len(roles) != len(channels) or len(roles & _STAMPS) != 1
-            or not {'station', 'ghi', 'temperature'} <= roles):
-        raise ValueError('incomplete or ambiguous weather legend')
-    return tuple(channels)
+            or not {"station", "ghi", "temperature"} <= roles):
+        raise ValueError("incomplete or ambiguous weather legend")
+    station, offset = identities.pop()
+    return WeatherLegend(sha256(data).hexdigest(), station, offset, tuple(channels))
 
 
 def _heading(name):
@@ -381,9 +229,20 @@ def _heading(name):
 
 
 def weather_header(names):
-    roles = {_heading(name)[0] for name in names}
-    clock = roles & _STAMPS or {"day", "month", "hour"} <= roles
-    return bool(clock and roles & {"station", "ghi", "temperature", "dhi", "wind"})
+    """Recognize a complete weather schema, allowing a subsequent units row and metadata year."""
+    try:
+        headings = _headings(names, None)
+        roles, measures = _schema_roles(headings, weather=True)
+        _check_axis(roles - measures - {"station"}, has_year=True, cadence=3600)
+        declared = [unit for role, unit in headings if role in measures]
+        if any(declared) and not all(declared):
+            return False
+        for role, unit in headings:
+            if unit:
+                _scale(role, unit, 3600)
+    except ValueError:
+        return False
+    return True
 
 
 def _legend_entry(entry):
@@ -391,7 +250,7 @@ def _legend_entry(entry):
         binding = _CAPTIONS.get(entry.casefold()) or _heading(entry)
         if binding[0]:
             return binding
-    if isinstance(entry, Mapping) and 'role' in entry:
+    if isinstance(entry, Mapping) and 'role' in entry and set(entry) <= {'role', 'unit'}:
         entry = entry['role'], entry.get('unit')
     if isinstance(entry, (tuple, list)) and len(entry) == 2:
         role, unit = entry
@@ -422,6 +281,8 @@ def _headings(header, legend):
     bindings = _channel_bindings(header, legend)
     result = []
     for name in header:
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError('blank or invalid CSV column')
         role, unit = _heading(name)
         declared = bindings.pop(name.casefold(), None)
         if declared:
@@ -467,8 +328,7 @@ def _scale(role, unit, cadence):
     return scales[unit]
 
 
-def _schema(header, reader, year, cadence, weather, channel_legend):
-    headings = _headings(header, channel_legend)
+def _schema_roles(headings, weather):
     names = [role for role, unit in headings]
     roles = set(names)
     if len(roles) != len(names):
@@ -479,7 +339,14 @@ def _schema(header, reader, year, cadence, weather, channel_legend):
             raise ValueError("expected GHI, ambient temperature and optional DHI and WindVel")
     elif 'station' in roles or measures not in ({"load"}, {"power"}):
         raise ValueError("expected one demand column")
-    _check_axis(roles - measures - {"station"}, year, cadence)
+    return roles, measures
+
+
+def _schema(header, reader, year, cadence, weather, channel_legend):
+    headings = _headings(header, channel_legend)
+    names = [role for role, unit in headings]
+    roles, measures = _schema_roles(headings, weather)
+    _check_axis(roles - measures - {"station"}, year is not None, cadence)
     units = _units(headings, reader, measures)
     scales = {role: _scale(role, unit, cadence)
               for role, unit in zip(names, units) if role in measures}
@@ -498,12 +365,12 @@ def _units(headings, reader, measures):
     return units
 
 
-def _check_axis(axis, year, cadence):
+def _check_axis(axis, has_year, cadence):
     if axis == {"timestamp"} or axis == {"timestamp_utc"}:
         return
     if axis & _STAMPS or not {"month", "day", "hour"} <= axis:
         raise ValueError("supply one timestamp or an unambiguous local calendar")
-    if "year" not in axis and year is None:
+    if "year" not in axis and not has_year:
         raise ValueError("supply Year or #Year for calendar columns")
     if cadence < 3600 and "minute" not in axis:
         raise ValueError("subhourly calendar requires Minute")
@@ -542,6 +409,16 @@ def _sample(row, scales):
     return result
 
 
+def _station(row, expected):
+    if "station" not in row:
+        return expected
+    if not row["station"]:
+        raise ValueError("station_id must not be blank")
+    if expected is not None and row["station"] != expected:
+        raise ValueError("station_id changes within a weather file")
+    return row["station"]
+
+
 def _columns(reader, year, names, scales, delta, cadence, station_id):
     stamps = []
     columns = {role: [] for role in scales}
@@ -549,13 +426,7 @@ def _columns(reader, year, names, scales, delta, cadence, station_id):
         if len(cells) != len(names):
             raise ValueError("CSV row width differs from header")
         row = dict(zip(names, (cell.strip() for cell in cells)))
-        station = row.get("station", "")
-        if "station" in row and not station:
-            raise ValueError("station_id must not be blank")
-        if "station" in row and station_id is None:
-            station_id = station
-        if station_id is not None and station != station_id:
-            raise ValueError("station_id changes within a weather file")
+        station_id = _station(row, station_id)
         local = _local_time(row, year, delta)
         if year is None:
             year = local.year

@@ -53,6 +53,46 @@
     "dispatch_require_unique_keys_and_exhaustive_tests": true, "dispatch_owners": {}
   },
   "tests": {"max_test_to_test_imports": 0, "support_package": "tests.support", "allow_version_names": false},
+  "prose_guards": {
+    "enforce": true,
+    "banned_modules": [
+      "intake.authority", "intake.text", "intake.sheets", "intake.survey", "intake.offers",
+      "intake.equipment", "intake.station", "intake.extract", "intake.commercial", "intake.circuits"
+    ],
+    "downstream_no_raw_prose_packages": ["modeling", "decision", "delivery", "service", "verify", "surface"],
+    "additional_diagnostic_packages": ["domain"],
+    "forbid_language_keyword_sets": true,
+    "native_exit_messages": [
+      "no license", "license expired", "unknown command", "invalid command",
+      "not found", "cannot open", "does not exist", "invalid file", "access violation"
+    ],
+    "machine_regex_allowlist": {
+      "sha256": ["[0-9a-f]{64}", "[a-f0-9]{64}", "[0-9A-Fa-f]{64}", "[0-9a-fA-F]{64}", "[a-fA-F0-9]{64}"],
+      "currency": ["[A-Z]{3}"],
+      "iso_date": ["\\d{4}-\\d{2}-\\d{2}", "[0-9]{4}-[0-9]{2}-[0-9]{2}"],
+      "iso_timestamp": [
+        "\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z",
+        "\\d{4}-\\d\\d-\\d\\d[T ]\\d\\d:\\d\\d(:\\d\\d)?(Z|[+-]\\d\\d:\\d\\d)?",
+        "\\d{4}-\\d\\d-\\d\\d[T ]\\d\\d:\\d\\d(?::\\d\\d)?(?:Z|[+-]\\d\\d:\\d\\d)?"
+      ],
+      "semver": [
+        "\\d+\\.\\d+\\.\\d+", "[0-9]+\\.[0-9]+\\.[0-9]+",
+        "(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)"
+      ],
+      "control_characters": ["[\\x00-\\x1f\\x7f]", "[\\x00-\\x1f]", "[\\x00-\\x1F\\x7F]"],
+      "number": [
+        "(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?",
+        "-?(?:0|[1-9][0-9]*)", "[1-9]", "[+-]?[0-9]{1,15}(?:\\.[0-9]{1,15})?",
+        "[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?",
+        "[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[Ee][+-]?[0-9]+)?"
+      ],
+      "windows_filename": [
+        "[\\x00-\\x1f\\x7f<>\"|?*]",
+        "(?:aux|con|conin\\$|conout\\$|nul|prn|(?:com|lpt)[0-9¹²³])"
+      ],
+      "csv": ["line:\\d+", "^\\s*\"?(date|timestamp)\"?\\s*;", "^\\s*\"?(?:date|timestamp)\"?\\s*([;,])"]
+    }
+  },
   "mcp": {
     "max_tools": 16, "target_bytes": 30000, "max_bytes": 32000, "max_schema_depth": 10,
     "tools": ["pv_status", "pv_catalog", "pv_inspect", "pv_component", "pv_weather", "pv_load",

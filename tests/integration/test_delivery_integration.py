@@ -116,7 +116,9 @@ def decision_example(*, study_only=False):
     candidates = (domain.CandidatePlan("east", east), domain.CandidatePlan("west", west),
                   domain.CandidatePlan("north", blocked))
     policy = domain.ConstraintPolicy(east.model.spec.ledger, (), (), ("native_readback",), 5,
-                                     ("east", "west", "north"), None, CLEAR)
+                                     ("east", "west", "north"), None, CLEAR,
+                                     granted_uses=("launch", "compare", "recommend", "construct", "quote"),
+                                     reviewed_uses=(), accountable_uses=("construct", "quote"))
     plan = domain.StudyPlan("8" * 64, policy, candidates, "permit", native_receipt(east, "anchor"))
     bindings = (domain.ReceiptBinding("east", native_receipt(east, "east")),)
     bindings += (domain.ReceiptBinding("west", native_receipt(west, "west", 5.0)),)
@@ -245,7 +247,12 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(verify_archive(repack(self.members)), self.artifact)
         self.assertEqual(verify_archive(reindexed(self.members)), self.artifact)
         self.assertEqual(self.members["evidence/study.json"], domain.encode_record(self.artifact))
-        self.assertEqual(self.members["decision.json"], domain.encode_record(self.artifact.adjudication))
+        decision = json.loads(self.members["decision.json"])
+        self.assertEqual(decision.pop("adjudication"), json.loads(domain.encode_record(self.artifact.adjudication)))
+        self.assertEqual(decision, {k: v for k, v in json.loads(self.members["package.json"]).items() if k != "files"})
+        self.assertEqual(decision["assurance_level"], "machine_structured")
+        self.assertEqual(decision["documentary_review_status"], "not_requested")
+        self.assertEqual(decision["permitted_uses"], ["compare", "recommend", "construct", "quote"])
         self.assertEqual(self.members["decision.md"], render_report(self.artifact).encode())
         self.assertEqual(self.members["package.json"], build_manifest(self.artifact))
         package = json.loads(self.members["package.json"])

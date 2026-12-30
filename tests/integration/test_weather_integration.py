@@ -4,7 +4,8 @@ from dataclasses import replace
 from hashlib import sha256
 import unittest
 
-from pvsyst_auto.domain import WeatherSeries
+from pvsyst_auto.domain import WeatherSeries, canonical_bytes
+from pvsyst_auto.intake import Document, Station, inspect_documents
 from pvsyst_auto.intake.weather import extract_weather
 from pvsyst_auto.native import weather
 from tests.support.weather_fixtures import annual
@@ -26,6 +27,14 @@ class CalendarIntegrationTests(unittest.TestCase):
         self.assertEqual(lines[-1], b"2023;12;31;23;0;250.0;100.0;-2.0;1.25")
         parsed = extract_weather(data, utc_offset_minutes=330, cadence_seconds=3600)
         self.assertEqual(parsed, replace(self.common, source_sha256=sha256(data).hexdigest()))
+        site = Station("East", 24, 80, 125, 330, country="IN")
+        sources = (Document("Station.json", "station", "A", canonical_bytes(site)),
+                   Document("Weather.csv", "weather", "A", data))
+        packet = inspect_documents("East", sources)
+        self.assertEqual((packet.intake_state, packet.assurance_level), ("ready", "machine_structured"))
+        self.assertEqual(packet.site(), site)
+        self.assertEqual(packet.weather(), parsed)
+        self.assertEqual(packet.coverage_summary()["machine_decoded"], len(packet.blocks))
 
     def test_station_offset_must_match_exactly_even_on_subhourly_grid(self):
         for offset in (0, 329, 390, 330.0, True):

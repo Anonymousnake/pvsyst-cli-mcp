@@ -1,7 +1,7 @@
 """Source-local tokens, strict measurements and cited candidate construction."""
 
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Context, Decimal, DecimalException, localcontext
 import math
 import re
 
@@ -35,7 +35,7 @@ class Token:
 
 
 def key(text):
-    return re.sub(r'[\s_\-]+', ' ', text.strip().casefold())
+    return text.strip().casefold()
 
 
 def cited(token, *bases):
@@ -72,7 +72,8 @@ class Evidence:
         return ExtractionBatch((self.source,), tuple(self.facts), tuple(self.diagnostics))
 
 
-NUMBER = re.compile(r'([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)\s*(.*)')
+DECIMAL = re.compile(r'[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?')
+NUMBER = re.compile(rf'({DECIMAL.pattern})\s*([^\s]*)')
 SCALES = {
     'm': {'mm': '0.001', 'cm': '0.01', 'm': '1'},
     'W': {'W': '1', 'Wp': '1', 'kW': '1000', 'kWp': '1000', 'MW': '1000000'},
@@ -101,13 +102,17 @@ def measurement(field, raw, units):
     return scaled(number, factors.pop())
 
 
-def scaled(number, factor):
-    require(len(number) <= 64, 'invalid_number')
+def scaled(number: str, factor: str) -> float:
+    """Multiply two finite decimal literals exactly before the single float conversion."""
+    for literal in (number, factor):
+        require(type(literal) is str and len(literal) <= 64 and DECIMAL.fullmatch(literal), 'invalid_number')
     try:
-        value = Decimal(number)
-    except InvalidOperation as error:
+        with localcontext(Context(prec=128)):
+            value, multiplier = Decimal(number), Decimal(factor)
+            require(all(-324 <= item.adjusted() <= 314 for item in (value, multiplier)), 'number_out_of_range')
+            product = value * multiplier
+            result = float(product)
+    except DecimalException as error:
         raise ValueError('invalid_number') from error
-    require(-324 <= value.adjusted() <= 314, 'number_out_of_range')
-    result = float(value * Decimal(factor))
-    require(math.isfinite(result) and (result or not value), 'number_out_of_range')
+    require(math.isfinite(result) and (result or not product), 'number_out_of_range')
     return result

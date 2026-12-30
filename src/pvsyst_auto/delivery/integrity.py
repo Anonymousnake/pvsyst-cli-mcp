@@ -1,8 +1,9 @@
 """Check canonical projections and their claims against the packaged evidence."""
 
+from collections import defaultdict
 import csv
 from datetime import datetime, timedelta, timezone
-from decimal import Context, Decimal, localcontext
+from decimal import Context, Decimal, InvalidOperation, localcontext
 from hashlib import sha256
 from io import BytesIO, StringIO
 import json
@@ -14,12 +15,14 @@ import struct
 from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 import zlib
 
+from .. import domain
 from ..domain import (
-    LoadSeries, NativeExecutionPlan, NeedsVerification, Recommended, StudyArtifact, Tie, Withheld,
-    canonical_bytes, decode_record, decode_value, fingerprint, require,
+    LoadSeries, NativeExecutionPlan, NeedsVerification, Recommended, ReviewAttestation, StudyArtifact, Tie, Withheld,
+    canonical_bytes, decode_value, fingerprint, require,
 )
 from .archive import check_sizes
 from .manifest import STUDY, check_names, documents
+from .views import comparison_grants, grid_total
 
 
 def _inventory(archive: ZipFile, data: bytes) -> dict[str, tuple[ZipInfo, memoryview]]:
@@ -99,8 +102,8 @@ def _comparison_values(decision):
             amounts = {item.run_id: item.amount_minor for item in decision.settlement}
         return {item.candidate_id: amounts[identifier] for item in decision.receipts
                 if (identifier := item.receipt.run_id) in amounts}
-    totals = {item.candidate_id: sum(Decimal(str(value)) for value in series.samples)
-              for item in decision.receipts for series in item.receipt.readback.series if series.variable == "E_Grid"}
+    totals = {item.candidate_id: total for item in decision.receipts
+              if (total := grid_total(item.receipt)) is not None}
     require(all(map(isfinite, totals.values())), "inconsistent_results: grid total overflow")
     return totals
 
@@ -109,32 +112,50 @@ def _comparison_gaps(plan, feasible):
     reasons = []
     outputs = [item.plan.output for item in feasible if type(item.plan) is NativeExecutionPlan]
     if any("E_Grid" not in output.required_variables for output in outputs):
-        reasons.append("required_channel_missing: E_Grid")
+        reasons.append(("required_channel_missing", "E_Grid"))
     if plan.baseline:
         outputs.append(plan.baseline.execution.output)
     if len({(item.calendar, item.start_utc, item.cadence_seconds, item.interval_count) for item in outputs}) > 1:
-        reasons.append("missing_coverage: align comparison intervals")
+        reasons.append(("missing_coverage", "align comparison intervals"))
     if not feasible:
-        reasons.append("no_feasible_option")
+        reasons.append(("no_feasible_option", None))
     return reasons
 
 
-def _withholding_reasons(decision, feasible, missing):
-    reasons = [f"{hold.code}: {hold.remedy}" for hold in decision.holds.holds
-               if not {"launch", "compare"}.isdisjoint(hold.prohibited_uses)]
-    reasons.extend(_comparison_gaps(decision.plan, feasible))
+def _comparison_blockers(decision, feasible):
+    blockers = [(hold.code, hold.remedy) for hold in decision.holds.holds
+                if not {"launch", "compare"}.isdisjoint(hold.prohibited_uses)]
+    blockers.extend(_comparison_gaps(decision.plan, feasible))
     priority = {"required_channel_missing": 0, "inconsistent_results": 1, "baseline_loss_not_observed": 2}
-    reasons.sort(key=lambda reason: priority.get(reason.partition(":")[0], 3))
-    reasons.extend(f"{hold.code}: {hold.remedy}" for hold in decision.holds.holds if "recommend" in hold.prohibited_uses)
-    recorded = ()
-    if type(decision.outcome) is Withheld:
-        recorded = decision.outcome.required_evidence
-    prefixes = ("comparison_terms: ", "comparison_precision: ")
+    blockers.sort(key=lambda item: priority.get(item[0], 3))
+    blockers.extend((hold.code, hold.remedy) for hold in decision.holds.holds if "recommend" in hold.prohibited_uses)
+    return [f"{code}: {text}" if text else code for code, text in blockers]
+
+
+def _authority_gaps(policy):
+    """Review and positive authority are independent prerequisites, even for a purported tie."""
+    assurance = policy.ledger.assurance_level
+    if assurance == "operator_interpreted" or (
+            assurance == "independently_reviewed" and "recommend" not in policy.reviewed_uses):
+        yield "independent_review_required"
+    if "recommend" not in policy.granted_uses:
+        yield "recommendation_authority_required"
+
+
+def _withholding_reasons(decision, feasible, missing):
+    reasons = _comparison_blockers(decision, feasible)
+    # Only the adjudicator evaluates terms and unrounded financial precision.
+    allowed = {"comparison_terms"}
+    if not missing and len(feasible) >= 2:
+        allowed.add("comparison_precision: margin indistinguishable from uncertainty")
     if "settlement" in decision.required_evidence:
-        prefixes += ("commercial_terms: ",)
-    evidence = [reason for reason in recorded if reason.startswith(prefixes)]
+        allowed.add("commercial_terms")
+    recorded = decision.outcome.required_evidence if type(decision.outcome) is Withheld else ()
+    evidence = [code for code in recorded if code in allowed]
     reasons.extend(evidence)
-    if missing and not evidence and decision.budget_used == decision.plan.policy.budget:
+    policy = decision.plan.policy
+    reasons.extend(_authority_gaps(policy))
+    if missing and not evidence and decision.budget_used == policy.budget:
         reasons.append("budget_exhausted")
     if not reasons and not missing and len(feasible) < 2:
         reasons.append("comparison_reference_required: no verified margin")
@@ -161,13 +182,18 @@ def _check_disclosure(outcome, values, threshold):
     require(gap >= 0 and abs(float(gap) - outcome.margin) <= 1, "inconsistent disclosed recommendation or margin")
 
 
+def _financial_objective(policy):
+    ledger = policy.ledger
+    if any(grant.objective in ("year1_revenue", "incremental_npv") for grant in comparison_grants(policy)):
+        return True
+    return any(fact.field == "objective" and fact.applicability == ledger.scope and fact.fact_id in ledger.resolved_ids
+               for fact in ledger.facts)
+
+
 def _check_margin(decision, values):
     outcome = decision.outcome
     threshold = Decimal(str(decision.uncertainty))
-    ledger = decision.plan.policy.ledger
-    if "settlement" in decision.required_evidence and any(
-            fact.field == "objective" and fact.applicability == ledger.scope and fact.fact_id in ledger.resolved_ids
-            for fact in ledger.facts):
+    if "settlement" in decision.required_evidence and _financial_objective(decision.plan.policy):
         _check_disclosure(outcome, values, threshold)
         return
     if type(outcome) is Tie:
@@ -199,9 +225,13 @@ def _check_conclusion(decision):
     outcome = decision.outcome
     feasible = tuple(item for item in decision.plan.candidates if item.model.feasible)
     _check_hold_sources(decision, feasible)
-    uses = ("compare", "recommend", "construct", "quote") if type(outcome) is Recommended else ("compare",)
-    require(decision.permitted_uses == tuple(use for use in uses if not decision.holds.prohibits(use)),
-            "inconsistent permitted uses")
+    policy = decision.plan.policy
+    uses = domain.effective_permitted_uses(
+        outcome, policy.granted_uses, decision.holds, policy.ledger.assurance_level,
+        reviewed_uses=policy.reviewed_uses, accountable_uses=policy.accountable_uses,
+    )
+    require(decision.permitted_uses == uses, "inconsistent permitted uses")
+    require(type(outcome) is not Recommended or "recommend" in uses, "unauthorized recommendation")
     with localcontext(Context(prec=680)):
         values = _comparison_values(decision)
         missing = tuple(item.candidate_id for item in feasible if item.candidate_id not in values)
@@ -215,24 +245,91 @@ def _check_conclusion(decision):
             _check_margin(decision, values)
 
 
+def _register_value(token, fact):
+    kind = domain.FIELD_SPECS[fact.field].value_type
+    if kind == "text":
+        return token == fact.normalized
+    if kind == "count":
+        return re.fullmatch(r"-?(?:0|[1-9][0-9]*)", token) and int(token) == fact.normalized
+    if not re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", token):
+        return False
+    try:
+        return Decimal(token) == Decimal(str(fact.normalized))
+    except InvalidOperation:
+        return False
+
+
 def _check_register(data, facts, *, csv_source):
     fields = ("id", "field", "value", "condition", "scope", "subject")
-    first = BytesIO(data).readline().lower()
-    if not all(key.encode() in first for key in fields):
+    first = BytesIO(data).readline().decode("utf-8-sig")
+    if not set(fields).issubset(next(csv.reader([first]), [])):
         require(not csv_source or not any(re.fullmatch(r"line:\d+", fact.locator) for fact in facts),
                 "missing register header")
         return
     rows = csv.reader(StringIO(data.decode("utf-8-sig"), newline=""), strict=True)
     header = next(rows, [])
     require(sorted(header) == sorted(fields), "invalid evidence register")
-    expected = {fact.locator: (fact.fact_id, fact.field, fact.raw, fact.condition, fact.scope, fact.applicability)
-                for fact in facts}
+    expected = {fact.locator: fact for fact in facts}
     require(len(expected) == len(facts), "ambiguous register citation")
     for line, row in enumerate(rows, 2):
         record = dict(zip(header, row, strict=True))
-        require(expected.pop(f"line:{line}", None) == tuple(record[key] for key in fields),
+        fact = expected.pop(f"line:{line}", None)
+        require(fact is not None and record["id"] == fact.fact_id and record["field"] == fact.field
+                and record["condition"] == fact.condition and record["scope"] == fact.scope
+                and record["subject"] == fact.applicability and _register_value(record["value"], fact),
                 "source register contradicts sealed evidence")
     require(not expected, "missing register evidence")
+
+
+def _check_span(view, span, digest):
+    require(span.end_utf8 <= len(view), "evidence span outside source view")
+    content = view[span.start_utf8:span.end_utf8]
+    content.decode("utf-8")
+    require(sha256(content).hexdigest() == digest, "source evidence span hash mismatch")
+
+
+def _check_blocks(ledger, evidence, read, prefix="evidence/"):
+    """Check citation bytes against the bound UTF-8 views, including partial anchors."""
+    anchors = defaultdict(list)
+    for item in ledger.instruments + ledger.grants + ledger.restrictions + ledger.deltas:
+        for anchor in item.anchors:
+            anchors[anchor.block_id].append(anchor)
+    blocks = defaultdict(list)
+    for block in ledger.blocks:
+        blocks[block.source_id, block.revision].append(block)
+    revisions = {doc.logical_id: doc.revision for doc in ledger.documents}
+    for (source_id, revision), group in blocks.items():
+        require(revisions.get(source_id, revision) == revision, "source view revision mismatch")
+        name = f"{prefix}views/{source_id}.txt"
+        require(name in evidence, "missing source view")
+        view = read(name)
+        view.decode("utf-8")
+        for block in group:
+            require(block.view_sha256 == evidence[name], "source view hash mismatch")
+            _check_span(view, block, block.content_sha256)
+            for anchor in anchors[block.block_id]:
+                _check_span(view, anchor, anchor.quote_sha256)
+
+
+def _check_sources(ledger, evidence, read, prefix="evidence/"):
+    by_digest = defaultdict(list)
+    for name, digest in evidence.items():
+        by_digest[digest].append(name)
+    documents = {(item.logical_id, item.revision) for item in ledger.documents}
+    for source in ledger.sources:
+        names = by_digest[source.sha256]
+        require(names, "missing original evidence source")
+        if (source.source_id, source.revision) in documents:
+            name = f"{prefix}source/{source.source_id}"
+            require(evidence.get(name) == source.sha256, "source document hash mismatch")
+        else:
+            name = next((item for item in names if item.lower().endswith(".csv")), names[0])
+        facts = [fact for fact in ledger.facts if fact.source_id == source.source_id
+                 and fact.revision == source.revision]
+        csv_source = name.lower().endswith(".csv") or source.source_id.lower().endswith(".csv")
+        if csv_source or any(re.fullmatch(r"line:\d+", fact.locator) for fact in facts):
+            _check_register(read(name), facts, csv_source=csv_source)
+    _check_blocks(ledger, evidence, read, prefix=prefix)
 
 
 def _check_load(artifact, document):
@@ -405,7 +502,7 @@ def _asset_index(artifact, read):
             identifier = asset.name.split("/", 2)[1]
             native.setdefault(identifier, {})[asset.sha256] = asset.name
         elif asset.role == "evidence":
-            sources[asset.sha256] = asset.name
+            sources[asset.name] = asset.sha256
         elif asset.role == "settlement":
             content = read(asset.name)
             if not asset.name.lower().endswith(".json") and not content.lstrip().startswith(b"{"):
@@ -431,23 +528,23 @@ def _check_evidence(artifact, members):
     specs.update(receipt.execution.model.spec for receipt in receipts)
     for spec in specs:
         _check_roof_claims(spec)
-    for ledger in {spec.ledger for spec in specs}:
-        for source in ledger.sources:
-            name = sources[source.sha256]
-            facts = [fact for fact in ledger.facts if fact.source_id == source.source_id
-                     and fact.revision == source.revision]
-            csv_source = name.lower().endswith(".csv")
-            if csv_source or any(re.fullmatch(r"line:\d+", fact.locator) for fact in facts):
-                _check_register(read(name), facts, csv_source=csv_source)
+    baseline = decision.plan.baseline.execution.model.spec.ledger if decision.plan.baseline else None
+    has_parent = any(name.startswith("evidence/parent/") for name in sources)
+    ledgers = {spec.ledger for spec in specs}
+    ledgers.add(decision.plan.policy.ledger)
+    for ledger in ledgers:
+        prefix = "evidence/parent/" if has_parent and ledger == baseline and ledger != decision.plan.policy.ledger else "evidence/"
+        _check_sources(ledger, sources, read, prefix=prefix)
     for receipt in receipts:
         _check_run(receipt, native[receipt.run_id], read)
 
 
-def _verify(members: dict[str, tuple[ZipInfo, memoryview]]) -> StudyArtifact:
+def _verify(members: dict[str, tuple[ZipInfo, memoryview]], *,
+            trusted_reviews: tuple[ReviewAttestation, ...]) -> StudyArtifact:
     for name in (STUDY, "decision.json", "decision.md", "decision.csv", "package.json", "SHA256SUMS"):
         require(name in members and members[name][0].file_size, "missing or empty handover document: " + name)
     sealed = b"".join(_checked_chunks(*members[STUDY]))
-    artifact = decode_record(sealed)
+    artifact = domain.decode_record(sealed, trusted_reviews=trusted_reviews)
     require(type(artifact) is StudyArtifact, "expected sealed StudyArtifact")
     expected = documents(artifact)
     names = expected.keys() | {asset.name for asset in artifact.assets}
@@ -466,13 +563,16 @@ def _verify(members: dict[str, tuple[ZipInfo, memoryview]]) -> StudyArtifact:
     return artifact
 
 
-def verify_archive(data: bytes) -> StudyArtifact:
+def verify_archive(data: bytes, *, trusted_reviews: tuple[ReviewAttestation, ...] = ()) -> StudyArtifact:
+    """Recover a study using only review attestations authenticated by the receiving host."""
     require(type(data) is bytes, "expected handover ZIP bytes")
+    require(type(trusted_reviews) is tuple and all(type(item) is ReviewAttestation for item in trusted_reviews),
+            "expected independently authenticated review attestations")
     require(data[-22:-18] == b"PK\x05\x06" and data[-2:] == b"\0\0", "invalid handover ZIP ending")
     try:
         with ZipFile(BytesIO(data)) as archive:
             require(not archive.comment, "unbound ZIP comment")
-            return _verify(_inventory(archive, data))
+            return _verify(_inventory(archive, data), trusted_reviews=trusted_reviews)
     except (BadZipFile, EOFError, OSError, RuntimeError, struct.error, zlib.error, csv.Error, TypeError,
             AttributeError, LookupError, OverflowError, UnicodeError) as error:
         raise ValueError("invalid handover ZIP or sealed study") from error

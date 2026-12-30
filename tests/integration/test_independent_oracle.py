@@ -123,8 +123,6 @@ def corrupt_decision(decision, fault):
         return replace(decision, settlement=settlement, outcome=replace(decision.outcome, margin=float(gap)))
     if fault == "wrong_tie":
         return replace(decision, outcome=domain.Tie(("ridge", "annex"), 0), permitted_uses=("compare",))
-    if fault == "wrong_uses":
-        return replace(decision, permitted_uses=("compare", "recommend"))
     if fault == "unbound_hold":
         hold = domain.Hold("quotation_restricted", "annex", "plane", ("quote",), ("annex-map",), "Obtain clearance")
         holds = domain.HoldSet((hold,))
@@ -150,7 +148,9 @@ def produce(*, trial=True, pending=False, budget=2, uncertainty=0, omit=None, fa
         native["SFI"] = native["SFI"].replace(b"viWindVel,", b"viWindVel,\r  VarIdentWr=viE_Grid,")
     dependencies = tuple(domain.Dependency(role, role, digest(data), True) for role, data in native.items())
     policy = domain.ConstraintPolicy(ledger, (), (), ("native_readback", "settlement"), budget,
-                                     ("ridge", "annex"), None, EMPTY)
+                                     ("ridge", "annex"), None, EMPTY,
+                                     granted_uses=("launch", "compare", "recommend", "construct", "quote"),
+                                     reviewed_uses=(), accountable_uses=("construct", "quote"))
     candidates = tuple(domain.CandidatePlan(name, compile_design(ledger, name, dependencies, output, omit))
                        for name in policy.allowed_candidates)
     change = domain.AuthorizedChange("wiring", "approval", candidates[1].model.spec.wiring.topology.topology_id)
@@ -170,7 +170,29 @@ def produce(*, trial=True, pending=False, budget=2, uncertainty=0, omit=None, fa
     roles = {REGISTER: "evidence", TARIFF: "settlement"}
     inventory = tuple(domain.Asset(name, digest(content), roles.get(name, "native")) for name, content in assets.items())
     artifact = domain.StudyArtifact(request, plan.plan_sha256, decision, inventory)
-    return build_archive(artifact, assets=assets)
+    archive = build_archive(artifact, assets=assets)
+    return forge_permissions(archive) if fault == "wrong_uses" else archive
+
+
+def forge_permissions(archive):
+    """Change every projection after encoding so domain construction cannot preempt the receiver test."""
+    files = members(archive)
+    study = parse_json(files[STUDY])
+    uses = ["compare", "recommend"]
+    study["adjudication"]["permitted_uses"] = uses
+    files[STUDY] = json_bytes(study)
+    study_id = identity("sealed-study", study)
+    for name in ("package.json", "decision.json"):
+        projection = parse_json(files[name])
+        original = projection["study_id"]
+        projection.update(permitted_uses=uses, study_id=study_id)
+        if name == "decision.json":
+            projection["adjudication"] = study["adjudication"]
+        files[name] = json_bytes(projection)
+    for name in ("decision.md", "decision.csv"):
+        report = files[name].replace(original.encode(), study_id.encode())
+        files[name] = report.replace(b"compare, recommend, construct, quote", b"compare, recommend", 1)
+    return rehash(files)
 
 
 def unique_pairs(pairs):
@@ -485,12 +507,14 @@ class IndependentReceiverTests(unittest.TestCase):
             prices[name] = int(value.quantize(Decimal(1), rounding=ROUND_HALF_UP))
             payment = dict(run_id=identifier, amount_minor=prices[name], currency=tariff["currency"],
                            incremental_npv_minor=None, tariff_sha256=identity("year-one-tariff", tariff, None))
-            sections["Settlement"].append(dict(candidate_id=name, settlement_version="1.0.0", **payment))
+            deltas = dict(amount_delta_minor=None, incremental_npv_delta_minor=None)
+            sections["Settlement"].append(dict(candidate_id=name, settlement_version="1.0.0", **payment, **deltas))
             run_links.append(dict(candidate_id=name, run_id=identifier, receipt=path, grid_kwh=float(grid),
-                                  holds=hold_set(proofs[name]), loss_totals=[],
+                                  holds=hold_set(proofs[name]), loss_totals=[], grid_delta_kwh=None, **deltas,
                                   settlement=dict(type="Settlement", settlement_version="1.0.0", **payment)))
             sections["Runs"].append(dict(role="candidate", candidate_id=name, run_id=identifier,
-                                         result_sha256=receipt["result_sha256"], interval_count=1, grid_kwh=float(grid)))
+                                         result_sha256=receipt["result_sha256"], interval_count=1, grid_kwh=float(grid),
+                                         grid_delta_kwh=None))
             self.assertEqual(len(receipt["attempts"]), 1)
             attempt = receipt["attempts"][0]
             self.assertEqual((attempt["status"], attempt["launch_id"]), ("success", "launch-" + name))
@@ -526,13 +550,15 @@ class IndependentReceiverTests(unittest.TestCase):
         files = members(data)
         package = self.check_checksums(files)
         sealed = parse_json(files[STUDY])
-        decision = parse_json(files["decision.json"])
+        projection = parse_json(files["decision.json"])
+        decision = projection.pop("adjudication")
         tariff = parse_json(files[TARIFF])
         self.assertEqual(sealed["request"]["tariff_sha256"], identity("year-one-tariff", tariff, None), "tariff digest")
         self.assertEqual((tariff["minor_digits"], tariff["currency"], tariff["export_limit_kw"]), (2, "USD", 9))
         proofs = restrictions_from_register(files[REGISTER])
         holds = [hold for group in proofs.values() for hold in group]
-        self.assertEqual(decision["holds"], hold_set(holds), "decision restrictions")
+        for item in (projection, decision):
+            self.assertEqual(item["holds"], hold_set(holds), "decision restrictions")
         self.assertEqual(package["holds"], hold_set(holds), "package restrictions")
         prices, sections = self.check_bindings(files, package, decision, proofs, tariff)
         restrictions = hold_rows("decision", None, holds) + self.check_candidates(package, decision, proofs, sections)
@@ -547,19 +573,28 @@ class IndependentReceiverTests(unittest.TestCase):
         self.assertGreaterEqual(remaining, 0)
         outcome, details = expected_outcome(holds, prices, remaining, decision["uncertainty"])
         uses = ["compare", "recommend", "construct", "quote"] if outcome["type"] == "Recommended" else ["compare"]
-        for projection in (decision, package):
-            self.assertEqual(projection["outcome"], outcome, "outcome or reason")
-            self.assertEqual(projection["permitted_uses"], uses, "permitted uses")
-            self.assertFalse({"selected_id", "candidate_ids", "missing"}.intersection(projection), "second verdict")
+        disclosure = dict(assurance_level="machine_structured", documentary_review_status="not_requested",
+                          granted_uses=["launch", "compare", "recommend", "construct", "quote"],
+                          reviewed_uses=[], accountable_uses=["construct", "quote"])
+        for key in ("granted_uses", "reviewed_uses", "accountable_uses"):
+            self.assertEqual(policy[key], disclosure[key])
+        self.assertEqual(policy["ledger"]["assurance_level"], disclosure["assurance_level"])
+        for key, value in disclosure.items():
+            self.assertEqual(package[key], value)
+        for item in (decision, package, projection):
+            self.assertEqual(item["outcome"], outcome, "outcome or reason")
+            self.assertEqual(item["permitted_uses"], uses, "permitted uses")
+            self.assertFalse({"selected_id", "candidate_ids", "missing"}.intersection(item), "second verdict")
         sections["Evidence"] = [self.check_seal(files, package, sealed, decision)]
+        self.assertEqual(projection, {key: value for key, value in package.items() if key != "files"})
         sections["Sources"] = [dict(source_id="design", revision="C", sha256=digest(files[REGISTER]))]
-        metrics = dict(objective="year1_revenue", reference_candidate=None, uncertainty=decision["uncertainty"],
+        metrics = dict(objective="year1_revenue", offer_status=None, reference_candidate=None, uncertainty=decision["uncertainty"],
                        budget_used=len(prices), budget=policy["budget"], parent_charges=0, remaining_budget=remaining)
         for key, value in metrics.items():
             self.assertEqual(package[key], value, "package decision metrics")
         sections["Decision"] = [dict(outcome=outcome["type"], scope="campus", purpose="design", permitted_uses=uses,
                                      required_evidence=policy["required_evidence"], study_id=package["study_id"],
-                                     **(metrics | details))]
+                                     **(metrics | disclosure | details))]
         expected = {title: [{key: cell(value) for key, value in row.items()} for row in rows]
                     for title, rows in sections.items()}
         self.assertEqual(markdown_sections(files["decision.md"]), expected, "Markdown projection")
@@ -599,7 +634,7 @@ class IndependentReceiverTests(unittest.TestCase):
             ("wrong_total", "verified prices", "inconsistent recommendation"),
             ("rounded_margin", "verified prices", "inconsistent recommendation"),
             ("wrong_tie", "outcome or reason", "inconsistent tie"),
-            ("wrong_uses", "permitted uses", "inconsistent permitted uses"),
+            ("wrong_uses", "permitted uses", "permitted uses disagree with positive authority"),
             ("unbound_hold", "decision restrictions", "unbound decision hold"),
             ("stale_plane", "saved circuit evidence", "saved circuit evidence mismatch"),
             ("stale_grid", "observed intervals", "inconsistent interval sample"),
@@ -613,7 +648,7 @@ class IndependentReceiverTests(unittest.TestCase):
                 sealed = parse_json(files[STUDY])
                 self.assertEqual(package["study_id"], identity("sealed-study", sealed))
                 self.assertEqual(package["outcome"], sealed["adjudication"]["outcome"])
-                self.assertEqual(parse_json(files["decision.json"]), sealed["adjudication"])
+                self.assertEqual(parse_json(files["decision.json"])["adjudication"], sealed["adjudication"])
                 self.assertEqual(markdown_sections(files["decision.md"]), csv_sections(files["decision.csv"]))
                 self.check_inventory(files, package, sealed)
                 self.assert_resealed_rejected(forged, reason, integrity_reason)
@@ -658,7 +693,7 @@ class IndependentReceiverTests(unittest.TestCase):
                 files = members(data)
                 self.check_checksums(files)
                 self.assertEqual(markdown_sections(files["decision.md"]), csv_sections(files["decision.csv"]))
-                self.assertEqual(parse_json(files["decision.json"]), parse_json(files[STUDY])["adjudication"])
+                self.assertEqual(parse_json(files["decision.json"])["adjudication"], parse_json(files[STUDY])["adjudication"])
                 self.assert_resealed_rejected(data, "decision restrictions", "missing study-only claim restrictions")
         forged = produce(fault="lost_consent")
         files = members(forged)
@@ -686,11 +721,11 @@ class IndependentReceiverTests(unittest.TestCase):
         self.assertNotEqual(files[first], files[second])
         self.assert_corrupt({**files, first: files[second], second: files[first]}, "candidate receipt")
         decision = parse_json(files["decision.json"])
-        best, other = decision["receipts"]
+        best, other = decision["adjudication"]["receipts"]
         best["receipt"], other["receipt"] = other["receipt"], best["receipt"]
         self.assert_corrupt({**files, "decision.json": json_bytes(decision)}, "candidate execution")
         decision = parse_json(files["decision.json"])
-        first_saved, second_saved = [item["receipt"]["saved_model"] for item in decision["receipts"]]
+        first_saved, second_saved = [item["receipt"]["saved_model"] for item in decision["adjudication"]["receipts"]]
         first_saved["model_id"] = second_saved["model_id"]
         self.assert_corrupt({**files, "decision.json": json_bytes(decision)}, "stale physical result")
 
@@ -702,7 +737,7 @@ class IndependentReceiverTests(unittest.TestCase):
                 altered = json_bytes({**terms, field: value})
                 self.assert_corrupt({**files, TARIFF: altered}, "tariff digest")
         decision = parse_json(files["decision.json"])
-        decision["settlement"][0]["amount_minor"] *= 100
+        decision["adjudication"]["settlement"][0]["amount_minor"] *= 100
         self.assert_corrupt({**files, "decision.json": json_bytes(decision)}, "verified prices")
         csv_data = files["decision.csv"].replace(b",currency,USD", b",currency,EUR")
         self.assert_corrupt({**files, "decision.csv": csv_data}, "CSV projection")

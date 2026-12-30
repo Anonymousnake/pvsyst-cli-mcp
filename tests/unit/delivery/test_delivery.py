@@ -22,6 +22,8 @@ from pvsyst_auto.delivery.views import ReportViews, build_views
 REGISTER = b"synthetic roof survey, revision 2\n"
 SOURCE = "evidence/survey-Δ.txt"
 CLEAR = domain.HoldSet(())
+GRANTS = ("launch", "compare", "recommend", "construct", "quote")
+ACCOUNTABLE = ("construct", "quote")
 NATIVE = {"SIT": b"TimeZone=0\n", "SFI": b"VarIdentWr=viEArray,viIL_Imax,viE_Grid,\n"}
 
 
@@ -115,7 +117,8 @@ def decision_example(*, study_only=False, pending=False, tied=False):
     candidates = (domain.CandidatePlan("east", east), domain.CandidatePlan("west", west.model if pending else west),
                   domain.CandidatePlan("north", blocked))
     policy = domain.ConstraintPolicy(east.model.spec.ledger, (), (), ("native_readback",), 5,
-                                     ("east", "west", "north"), None, CLEAR)
+                                     ("east", "west", "north"), None, CLEAR,
+                                     granted_uses=GRANTS, accountable_uses=ACCOUNTABLE)
     plan = domain.StudyPlan("8" * 64, policy, candidates, "permit", native_receipt(east, "anchor"))
     bindings = (domain.ReceiptBinding("east", native_receipt(east, "east")),)
     if not pending:
@@ -178,7 +181,8 @@ def investment_ledger(ledger, status):
         terms.append(domain.CandidateFact(f"offer-{index}", f"line:{index}", source.source_id, source.revision,
                                           field, str(value), value, spec.unit, column, spec.conditions[0], "test",
                                           spec.scopes[0]))
-    return replace(ledger, sources=(*ledger.sources, source), facts=ledger.facts + tuple(terms),
+    bands = (domain.TariffBand("Mill", "import", "EUR", 0.18), domain.TariffBand("Mill", "export", "EUR", 0.1))
+    return replace(ledger, sources=(*ledger.sources, source), facts=ledger.facts + tuple(terms), tariffs=bands,
                    resolved_ids=ledger.resolved_ids + tuple(item.fact_id for item in terms)), content
 
 
@@ -190,7 +194,8 @@ def investment(*, restricted=False, pending=False, uncertainty=0.25, status="fir
     second = replace(first, model=replace(model, losses=(domain.Loss("soiling", 0.02),)))
     candidates = (domain.CandidatePlan("Aster", first), domain.CandidatePlan("Juniper", second))
     policy = domain.ConstraintPolicy(ledger, (), (), ("native_readback", "settlement", "incremental_npv"), 4,
-                                     ("Aster", "Juniper"), None, CLEAR)
+                                     ("Aster", "Juniper"), None, CLEAR,
+                                     granted_uses=GRANTS, accountable_uses=ACCOUNTABLE)
     plan = domain.StudyPlan("8" * 64, policy, candidates, "permit", native_receipt(first, "prior"))
     receipt = native_receipt(first, "Aster", 7.0)
     if restricted:
@@ -201,7 +206,11 @@ def investment(*, restricted=False, pending=False, uncertainty=0.25, status="fir
         bindings += (domain.ReceiptBinding("Juniper", native_receipt(second, "Juniper", 5.0)),)
     schedule = bound_schedule(ledger, utc_offset_minutes=0)
     prices = tuple(settle_columnar_year1(item.receipt, schedule=schedule, load=None) for item in bindings)
-    decision = adjudicate(plan, bindings, settlement=prices, uncertainty=uncertainty)
+    if status == "indicative":
+        decision = domain.Adjudication(plan, bindings, prices, domain.Withheld(("commercial_terms",)),
+                                       uncertainty, ("compare",), CLEAR)
+    else:
+        decision = adjudicate(plan, bindings, settlement=prices, uncertainty=uncertainty)
     return seal(decision, schedule=schedule, offer=offer)
 
 
@@ -274,7 +283,8 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(verify_archive(data), artifact)
         members = unpack(data)
         self.assertEqual(members["evidence/offer.txt"], assets["evidence/offer.txt"])
-        self.assertEqual(domain.decode_record(members["decision.json"]), decision)
+        projection = json.loads(members["decision.json"])
+        self.assertEqual(domain.decode_value(domain.Adjudication, projection["adjudication"]), decision)
         views = build_views(artifact)
         self.assertEqual(views.decision.holds, expected)
         self.assertEqual([run.grid_kwh for run in views.runs], [7, 7, 5])
@@ -297,6 +307,8 @@ class DeliveryTests(unittest.TestCase):
         rows = list(csv.DictReader(StringIO(members["decision.csv"].decode(), newline="")))
         self.assertEqual([row["value"] for row in rows if row["field"] == "grid_kwh"], ["7.0", "7.0", "5.0"])
         self.assertEqual([row["value"] for row in rows if row["field"] == "incremental_npv_minor"], ["-1", "0"])
+        self.assertEqual([row["value"] for row in rows if row["field"] == "amount_delta_minor"], ["20", "0"])
+        self.assertEqual([row["value"] for row in rows if row["field"] == "incremental_npv_delta_minor"], ["-1", "0"])
         self.assertIn(b"| grid_kwh |", members["decision.md"])
         self.assertIn(b"objective: incremental_npv", members["decision.md"])
 
@@ -321,6 +333,27 @@ class DeliveryTests(unittest.TestCase):
                     self.assertEqual([item.amount_minor for item in decision.settlement], [70, 50])
                     self.assertTrue(all(item.incremental_npv_minor is None for item in decision.settlement))
                     self.assertIn(b"indicative", members["decision.md"])
+
+    def test_commercial_reason_requires_an_exact_code_even_with_a_settlement(self):
+        artifact, assets = investment(status="indicative")
+        self.assertEqual(artifact.adjudication.outcome.required_evidence, ("commercial_terms",))
+        forged = domain.Withheld(("commercial_terms: forged",))
+        decision = replace(artifact.adjudication, outcome=forged)
+        changed = build_archive(replace(artifact, adjudication=decision), assets=assets)
+        with self.assertRaisesRegex(ValueError, "inconsistent withholding"):
+            verify_archive(changed)
+
+    def test_one_verified_candidate_requires_a_comparison_reference(self):
+        example = decision_example(pending=True)
+        policy = replace(example.plan.policy, allowed_candidates=("east",))
+        plan = replace(example.plan, policy=policy, candidates=example.plan.candidates[:1])
+        outcome = domain.Withheld(("comparison_reference_required: no verified margin",))
+        withheld = replace(example, plan=plan, outcome=outcome)
+        artifact, assets = seal(withheld)
+        self.assertEqual(verify_archive(build_archive(artifact, assets=assets)), artifact)
+        wrong = replace(withheld, outcome=domain.Withheld(("budget_exhausted",)))
+        with self.assertRaisesRegex(ValueError, "inconsistent withholding"):
+            verify_archive(build_archive(replace(artifact, adjudication=wrong), assets=assets))
 
     def test_archive_rejects_stripped_restrictions_wrong_disclosures_and_impossible_margins(self):
         artifact, assets = investment(restricted=True)

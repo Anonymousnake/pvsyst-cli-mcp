@@ -2,18 +2,20 @@
 
 from collections import defaultdict
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import Literal, get_args
 
 from pvsyst_auto.domain import (
-    FIELD_SPECS, AuthorizedChange, CandidateFact, ConflictRecord, ConstraintPolicy, Equipment,
-    EvidenceChoice, EvidenceLedger, ExtractionBatch, Hold, HoldSet, InstalledWiring, ParentLineage,
-    PhysicalIntent, Plane, ProjectSpec, ProposedWiring, ZeroLossBasis, fingerprint,
+    FIELD_SPECS, AuthorizedChange, BlockDisposition, CandidateFact, ConflictRecord, ConstraintPolicy, Equipment,
+    EvidenceChoice, EvidenceLedger, ExtractionBatch, ExtractionGap, GrantClaim, Hold, HoldSet,
+    InstalledWiring, Instrument, OptionDeltaSpec, ParentLineage, PhysicalIntent, Plane, ProjectSpec,
+    ProposedWiring, RestrictionClaim, ReviewAttestation, SourceBlock, SourceDocument, TariffBand,
+    TypedDiagnostic, ZeroLossBasis, fingerprint,
 )
 from pvsyst_auto.domain.evidence import (
     ISOLATED, SETTLEMENT_FIELDS, equivalent, grid_conflicts, has_incompatible_units, unbound_controllers,
 )
 from pvsyst_auto.domain.physical import ChangeField, Requirement
-from pvsyst_auto.domain.values import Purpose, Value, distinct, require
+from pvsyst_auto.domain.values import Digest, HoldCode, Purpose, Use, Value, distinct, require
 
 from .roof import roof_holds
 
@@ -43,6 +45,20 @@ class ReconciliationIntent(Value):
     changes: tuple[AuthorizedChange, ...] = ()
     required_evidence: tuple[Requirement, ...] = ("native_readback",)
     zero_loss_comparison_basis: ZeroLossBasis | None = None
+    documents: tuple[SourceDocument, ...] = ()
+    blocks: tuple[SourceBlock, ...] = ()
+    instruments: tuple[Instrument, ...] = ()
+    grants: tuple[GrantClaim, ...] = ()
+    restrictions: tuple[RestrictionClaim, ...] = ()
+    deltas: tuple[OptionDeltaSpec, ...] = ()
+    tariffs: tuple[TariffBand, ...] = ()
+    dispositions: tuple[BlockDisposition, ...] = ()
+    reviews: tuple[ReviewAttestation, ...] = ()
+    extraction_gaps: tuple[ExtractionGap, ...] = ()
+    typed_diagnostics: tuple[TypedDiagnostic, ...] = ()
+    assurance_level: Literal["machine_structured", "independently_reviewed", "operator_interpreted"] = "machine_structured"
+    granted_uses: tuple[Use, ...] = ()
+    disclosure_sha256: Digest | None = None
 
     def _check(self):
         require(all(len(pair) == 2 for pair in self.active_revisions), "provide source and revision pairs")
@@ -56,6 +72,9 @@ class ReconciliationIntent(Value):
         if self.wiring is not None:
             installed = type(self.wiring) is InstalledWiring
             require(installed == (self.purpose == "as_built"), "use installed or proposed wiring for purpose")
+        require(all(type(item) is GrantClaim for item in self.grants), "typed grants required")
+        require(all(type(item) is RestrictionClaim for item in self.restrictions), "typed restrictions required")
+        require(all(type(item) is TypedDiagnostic for item in self.typed_diagnostics), "typed diagnostics required")
 
 
 def _active_batch(batch, intent):
@@ -258,7 +277,9 @@ def _wiring_gaps(intent, resolved, authority_ids):
 
 def _missing_fields(intent, resolved, authority_ids):
     fields = {fact.field for fact in resolved.values()}
-    yield from {"site", "total_quantity", "geometry", "tariff"} - fields
+    yield from {"site", "total_quantity", "geometry"} - fields
+    if not intent.tariffs and "tariff" not in fields:
+        yield "tariff"
     yield from _physical_gaps(intent.physical_intent, fields, resolved)
     if any(unbound_controllers(resolved.values())):
         yield "export_limit"
@@ -310,6 +331,90 @@ def _check_inventory(intent):
         require(0 < counts[plane.plane_id] <= plane.module_capacity, "plane inventory mismatch")
 
 
+def _active_claims(claims):
+    superseded = {item.supersedes for item in claims if item.supersedes}
+    return tuple(item for item in claims if item.claim_id not in superseded)
+
+
+def _safe_hold(code, subject, scope, uses, evidence, remedy):
+    valid = code if code in get_args(HoldCode) else "unresolved_conflict"
+    try:
+        return Hold(valid, subject, scope, tuple(uses), tuple(evidence), remedy)
+    except ValueError:
+        return Hold("unresolved_conflict", subject, scope, tuple(uses), tuple(evidence), remedy)
+
+
+def _diagnostic_code(code, uses):
+    if code in ("incompatible_units", "grid_authority", "commercial_gap", "safety"):
+        return code
+    if code in ("coverage_incomplete", "extraction_gap", "missing_text_layer", "unsupported_format") \
+            and {"launch", "recommend"} <= set(uses):
+        return "missing_coverage"
+    return "unresolved_conflict"
+
+
+def _typed_holds(intent, sources):
+    holds = []
+    for claim in _active_claims(intent.restrictions):
+        if claim.prohibited_uses:
+            holds.append(_safe_hold(claim.code, claim.subject, claim.scope,
+                                    claim.prohibited_uses, (claim.claim_id,),
+                                    "Resolve the active typed restriction claim."))
+    for diagnostic in intent.typed_diagnostics:
+        if diagnostic.prohibited_uses:
+            code = _diagnostic_code(diagnostic.code, diagnostic.prohibited_uses)
+            ids = diagnostic.source_ids or tuple(source.source_id for source in sources)
+            holds.append(_safe_hold(code, diagnostic.subject, diagnostic.scope,
+                                    diagnostic.prohibited_uses, ids, diagnostic.detail))
+    for gap in intent.extraction_gaps:
+        if gap.blocks_launch:
+            holds.append(_safe_hold("missing_coverage", gap.locator, "project", _PHYSICAL,
+                                    (gap.source_id,), gap.detail))
+    return tuple(holds)
+
+
+def _granted_uses(ledger, intent):
+    requested = set(intent.granted_uses)
+    if not ledger.grants:
+        return requested
+    issued = {i.instrument_id for i in ledger.instruments if i.project_id == intent.scope
+              and i.signed and i.state == "issued"}
+    granted = set()
+    for claim in ledger.active_grants:
+        if (claim.disposition != "grant" or claim.project_id != intent.scope
+                or claim.purpose != intent.purpose or claim.instrument_id not in issued):
+            continue
+        if claim.candidates and set(claim.candidates) != set(intent.allowed_candidates):
+            continue
+        if claim.start_limit is None or intent.budget <= claim.start_limit:
+            granted.update(claim.granted_uses)
+    return granted & requested if requested else granted
+
+
+def _policy(ledger, intent, holds):
+    """Bind permissions and disclosure to the ledger that actually carries the reviews."""
+    granted = _granted_uses(ledger, intent)
+    reviewed = granted & ledger.trusted_uses
+    accountable = {use for review in ledger.reviews if review.trusted and review.verdict == "agree"
+                   and review.method in ("engineer", "external_attestation") for use in review.reviewed_uses}
+    uses = tuple(tuple(sorted(group)) for group in (granted, reviewed, reviewed & accountable))
+    disclosure = intent.disclosure_sha256 or fingerprint("disclosure", ledger.grants, ledger.restrictions,
+                                                         ledger.dispositions, ledger.reviews, *uses)
+    return ConstraintPolicy(ledger, intent.locked_fields, intent.changes, intent.required_evidence,
+                            intent.budget, intent.allowed_candidates, intent.zero_loss_comparison_basis,
+                            holds, *uses, disclosure)
+
+
+def _ledger_extras(intent):
+    return {
+        "documents": intent.documents, "blocks": intent.blocks, "instruments": intent.instruments,
+        "grants": intent.grants, "restrictions": intent.restrictions, "deltas": intent.deltas,
+        "tariffs": intent.tariffs, "dispositions": intent.dispositions, "reviews": intent.reviews,
+        "extraction_gaps": intent.extraction_gaps, "typed_diagnostics": intent.typed_diagnostics,
+        "assurance_level": intent.assurance_level,
+    }
+
+
 def reconcile(batch: ExtractionBatch, intent: ReconciliationIntent, choices: tuple[EvidenceChoice, ...]) -> tuple[
     EvidenceLedger, ProjectSpec | None, ConstraintPolicy
 ]:
@@ -325,20 +430,21 @@ def reconcile(batch: ExtractionBatch, intent: ReconciliationIntent, choices: tup
     authority_ids = _authorities(intent, facts, resolved, conflicts)
     gaps = set(_missing_fields(intent, resolved, authority_ids))
     restrictions.extend(_gap_hold(field, intent, facts, active.sources) for field in gaps)
-    if has_incompatible_units(active.diagnostics):
+    if has_incompatible_units(active.diagnostics) or has_incompatible_units(intent.typed_diagnostics):
         sources = tuple(source.source_id for source in active.sources)
         restrictions.append(Hold("incompatible_units", "incompatible_units", "project", _PHYSICAL, sources,
                                  "Correct the incompatible grid or electrical unit before launch."))
-    holds = HoldSet(tuple(restrictions))
+    typed_holds = _typed_holds(intent, active.sources)
+    holds = HoldSet(tuple(restrictions) + typed_holds)
     provenance = _provenance(batch, active, intent)
     ledger = EvidenceLedger(provenance.sources, provenance.facts, intent.purpose, intent.scope, authority_ids,
-                            tuple(resolved), conflicts, choices, (), tuple(gaps), active.diagnostics, holds)
+                            tuple(resolved), conflicts, choices, (), tuple(gaps), active.diagnostics, holds,
+                            **_ledger_extras(intent))
     covered = tuple(plane for plane in intent.planes if plane.geometry_fact_id in resolved)
     if intent.family == "ci_roof" and covered:
-        holds = roof_holds(ledger, covered)
+        holds = holds | roof_holds(ledger, covered)
         ledger = replace(ledger, holds=holds)
-    policy = ConstraintPolicy(ledger, intent.locked_fields, intent.changes, intent.required_evidence,
-                              intent.budget, intent.allowed_candidates, intent.zero_loss_comparison_basis, holds)
+    policy = _policy(ledger, intent, holds)
     if holds.prohibits("launch"):
         return ledger, None, policy
     _check_inventory(intent)

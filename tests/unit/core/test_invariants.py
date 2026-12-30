@@ -15,12 +15,13 @@ from pvsyst_auto.decision.adjudicate import adjudicate
 from pvsyst_auto.decision.diagnostics import diagnose_simulation_csv
 from pvsyst_auto.decision.settlement import TariffSchedule, settle_columnar_year1
 from pvsyst_auto.decision.study import next_candidates, prepare_study_plan
-from pvsyst_auto.intake.extract import extract
-from pvsyst_auto.intake.pdf import PositionedCell, extract_cells
+from pvsyst_auto.intake import Document, apply_review, bind_submission, inspect_documents
+from pvsyst_auto.intake.pdf import PdfPageReport, PositionedCell, page_rows
 from pvsyst_auto.modeling.reconcile import ReconciliationIntent, reconcile
 from pvsyst_auto.modeling.roof import roof_holds, validate_roof_revision
 from pvsyst_auto.modeling.wiring import propose_wiring
 from pvsyst_auto.native.codecs import decode_component
+from tests.support import plant
 
 
 CLEAR = domain.HoldSet(())
@@ -128,7 +129,7 @@ def receipt(compiled, launch, grid, *, losses=(0, 0), request=REQUEST, holds=Non
 
 def study(spec, *, baseline=None, changes=(), required=(), basis=None, holds=CLEAR, challenger=None):
     policy = domain.ConstraintPolicy(spec.ledger, (), changes, ("native_readback", *required), 3,
-                                     ("best", "other"), basis, holds)
+                                     ("best", "other"), basis, holds, granted_uses=("launch", "compare", "recommend"))
     alternative = challenger or execution(spec, 0.03)
     candidates = domain.CandidatePlan("best", execution(spec)), domain.CandidatePlan("other", alternative)
     return prepare_study_plan(REQUEST, policy, candidates, "permit", baseline)
@@ -431,6 +432,11 @@ class RestrictionProofTests(unittest.TestCase):
     def test_review_is_not_a_veto_and_independent_claim_limits_only_block_their_uses(self):
         plan = study(project())
         best, other = runs(plan)
+        self.assertEqual(adjudicate(plan, (best, other), settlement=(), uncertainty=0).permitted_uses,
+                         ("compare", "recommend"))
+        policy = replace(plan.policy, granted_uses=(*plan.policy.granted_uses, "construct", "quote"),
+                         accountable_uses=("construct", "quote"))
+        plan = replace(plan, policy=policy)
         review = domain.Finding("review", "east", ("east-map",), "needs_review")
         compiled = best.receipt.execution
         reviewed = replace(compiled.model, findings=compiled.model.findings + (review,))
@@ -527,13 +533,37 @@ class LineageTests(unittest.TestCase):
             replace(before, request=after.request)
 
 
-def document(kind, text, revision="B"):
-    data = text.encode()
-    return extract(data, source=source(data, revision), kind=kind, scope="works")
+def bind_rows(inspection, role, entries):
+    """Cite the heading and the exact rows supplying each observation."""
+    header = inspection.blocks[0]
+    instrument = dict(id=role, role=role, issuer="Works", revision=header.revision,
+                      state="issued", signed=True, at=[dict(block=header.block_id)])
+    claims = []
+    for index, (numbers, body) in enumerate(entries):
+        anchors = [dict(block=inspection.blocks[n - 1].block_id) for n in (1, *numbers)]
+        claims.append(dict(id=f"reading-{index}", instrument=role, at=anchors, body=body))
+    return bind_submission(inspection, dict(version="bind.v1", instruments=[instrument], claims=claims, remaining=[]))
+
+
+def register(text, role, entries, revision="B"):
+    inspection = inspect_documents("works", (Document("register.csv", "table", revision, text.encode()),))
+    return bind_rows(inspection, role, entries).batch
+
+
+def grid_register(rows, revision="B"):
+    lines = ["Permit ID,Approved capacity kW,Export limit kW"]
+    entries = []
+    for number, (name, capacity, limit) in enumerate(rows, 2):
+        lines.append(f"{name},{capacity},{'' if limit is None else limit}")
+        for field, value in (("approved_capacity", capacity), ("export_limit", limit)):
+            if value is not None:
+                entries.append(((number,), dict(kind="grid", field=field, meter="works", direction="export",
+                                                value=value, unit="kW")))
+    return register("\n".join(lines), "grid", entries, revision)
 
 
 def resolve(batch, revision="B"):
-    intent = ReconciliationIntent("design", "works", "fixed_ground", (("register", revision),), 2, ("first",))
+    intent = ReconciliationIntent("design", "works", "fixed_ground", (("register.csv", revision),), 2, ("first",))
     return reconcile(batch, intent, ())
 
 
@@ -541,30 +571,56 @@ class DocumentRegressionTests(unittest.TestCase):
     """Synthetic patterns only: BLIND-031/056/110/111/113/115/129/130/142, not historical packets."""
 
     def test_missing_stc_cell_cannot_borrow_a_sibling_or_noct_value(self):
-        rows = (("Model", "A STC", "A NOCT", "B STC", "B NOCT"),
+        condition = "Front glass. STC 1000 W/m\u00b2, AM1.5, 25 \u00b0C."
+        rows = ((condition, "A STC", "A NOCT", "B STC", "B NOCT"),
                 ("Pmax", "", "0.308", "0.465", "0.331"), ("Voc [V]", "46", "38", "49", "41"),
                 ("Units: Pmax=kW",))
         cells = tuple(PositionedCell(1, 100 * column, 12 * row, token)
                       for row, line in enumerate(rows, 1) for column, token in enumerate(line) if token)
-        batch = extract_cells(tuple(reversed(cells)), source=source(repr(rows).encode()), scope="works")
-        self.assertEqual([(fact.field, fact.model_column, fact.applicability, fact.condition, fact.normalized,
-                           fact.unit, fact.raw) for fact in batch.facts], [
-            ("rated_power", "B", "B", "STC", 465, "W", "0.465"),
-            ("open_circuit_voltage", "A", "A", "STC", 46, "V", "46"),
-            ("open_circuit_voltage", "B", "B", "STC", 49, "V", "49"),
+        page = PdfPageReport(1, tuple(reversed(cells)), len(cells), 0, True)
+        header, power, voltage, units = page_rows(page.cells)
+        self.assertEqual([(cell.x, cell.value) for cell in power],
+                         [(0, "Pmax"), (200, "0.308"), (300, "0.465"), (400, "0.331")])
+        self.assertEqual((header[3].value, power[2].locator, units[0].value),
+                         ("B STC", "page:1:x:300:y:24", "Units: Pmax=kW"))
+        with patch("pvsyst_auto.intake.pdf.extract_pdf_pages", return_value=(page,)):
+            inspection = inspect_documents("works", (Document("register.pdf", "pdf", "B", repr(rows).encode()),))
+        self.assertFalse(inspection.batch.facts)
+        self.assertEqual(inspection.intake_state, "needs_binding")
+        entries = []
+        for citations, row, field, unit in (((2, 4), power, "rated_power", "kW"),
+                                             ((3,), voltage, "open_circuit_voltage", "V")):
+            by_x = {cell.x: cell for cell in row}
+            for column, model in ((100, "A"), (300, "B")):
+                if column in by_x:
+                    body = dict(kind="datum", field=field, subject=model, scope="module", condition="STC",
+                                value=by_x[column].value, unit=unit)
+                    entries.append((citations, body))
+        bound = bind_rows(inspection, "manufacturer", entries)
+        self.assertCountEqual([(fact.field, fact.applicability, fact.condition, fact.normalized, fact.unit, fact.raw)
+                               for fact in bound.batch.facts], [
+            ("rated_power", "B", "STC", 465, "W", "0.465"),
+            ("open_circuit_voltage", "A", "STC", 46, "V", "46"),
+            ("open_circuit_voltage", "B", "STC", 49, "V", "49"),
         ])
-        power, voltage, _ = batch.facts
-        self.assertIn("page:1:x:300:y:24", power.locator)
-        self.assertIn("page:1:x:300:y:12=B", power.locator)
-        self.assertIn("Units: Pmax=kW", power.locator)
-        self.assertIn("Voc [V]", voltage.locator)
-        self.assertIn("missing_value at page:1:x:100:y:12", batch.diagnostics)
-        self.assertIn("unsupported_condition at page:1:x:200:y:24", batch.diagnostics)
+        self.assertEqual([a.block_id for a in bound.bound_claims[0].anchors], [1, 2, 4])
+        for claim in bound.bound_claims:
+            heading = claim.anchors[0]
+            self.assertTrue(heading.whole_block)
+            self.assertEqual(bound.block_texts[heading.block_id], "\t".join(rows[0]))
+        citations, rating = entries[0]
+        with self.assertRaisesRegex(ValueError, "wrong field context"):
+            bind_rows(inspection, "manufacturer", [(citations, dict(rating, condition="operating")), *entries[1:]])
 
     def test_offer_and_ond_keep_tracker_terminal_and_current_limits_independent(self):
-        offer = document("offer", "Model,MPPT count,Terminals per MPPT,Maximum operating current per MPPT (A),"
-                         "STC Isc per MPPT (A)\nInv,5,2,18,29")
-        self.assertEqual([(fact.field, fact.scope, fact.unit, fact.normalized) for fact in offer.facts], [
+        text = ("Model,MPPT count,Terminals per MPPT,Maximum operating current per MPPT (A),"
+                "STC Isc per MPPT (A)\nInv,5,2,18,29")
+        readings = (("mppt_count", "inverter", "declared", 5), ("terminal_count", "mppt", "declared", 2),
+                    ("operating_current", "mppt", "operating", 18), ("short_circuit_current", "mppt", "STC", 29))
+        offer = register(text, "manufacturer", [
+            ((2,), dict(kind="datum", field=key, scope=scope, subject="Inv", condition=condition, value=value))
+            for key, scope, condition, value in readings])
+        self.assertCountEqual([(fact.field, fact.scope, fact.unit, fact.normalized) for fact in offer.facts], [
             ("mppt_count", "inverter", "count", 5), ("terminal_count", "mppt", "count", 2),
             ("operating_current", "mppt", "A", 18), ("short_circuit_current", "mppt", "A", 29),
         ])
@@ -589,15 +645,21 @@ class DocumentRegressionTests(unittest.TestCase):
                 self.assertEqual(actual, tuple(expected))
 
     def test_local_strings_neither_fill_nor_conflict_with_project_inventory(self):
-        local = document("homeruns", "String,Modules\nred,12\nblue,15")
-        self.assertEqual([(fact.field, fact.scope, fact.applicability, fact.normalized) for fact in local.facts],
-                         [("local_quantity", "string", "red", 12), ("local_quantity", "string", "blue", 15)])
+        strings = [((row,), dict(kind="datum", field="local_quantity", scope="string", subject=name,
+                                condition="installed", value=quantity))
+                   for row, name, quantity in ((2, "red", 12), (3, "blue", 15))]
+        local = register("String,Modules\nred,12\nblue,15", "installer", strings)
+        self.assertCountEqual([(fact.field, fact.scope, fact.applicability, fact.normalized) for fact in local.facts],
+                              [("local_quantity", "string", "red", 12), ("local_quantity", "string", "blue", 15)])
         ledger, spec, policy = resolve(local)
         self.assertIsNone(spec)
         self.assertIn("total_quantity", ledger.gaps)
         self.assertTrue(any(hold.subject == "total_quantity" and "launch" in hold.prohibited_uses
                             for hold in policy.holds.holds))
-        total = document("homeruns", "String,Modules,Total modules\nred,12,144\nblue,15,")
+        inventory = dict(kind="datum", field="total_quantity", scope="project", subject="works",
+                         condition="installed", value=144)
+        total = register("String,Modules,Total modules\nred,12,144\nblue,15,", "installer",
+                         [*strings, ((2,), inventory)])
         ledger, _, _ = resolve(total)
         self.assertNotIn("total_quantity", ledger.gaps)
         self.assertFalse(ledger.conflicts)
@@ -605,13 +667,13 @@ class DocumentRegressionTests(unittest.TestCase):
                          [("project", 144)])
 
     def test_grid_approval_is_not_export_and_contradictory_caps_block_claims(self):
-        batch = document("permit", "Permit ID,Approved capacity kW,Export limit kW\nG1,63,27\nG2,63,0")
+        batch = grid_register((("G1", 63, 27), ("G2", 63, 0)))
         ledger, spec, policy = resolve(batch)
         self.assertIsNone(spec)
         active = [fact for fact in ledger.facts if fact.fact_id in ledger.resolved_ids]
         self.assertEqual([(fact.field, fact.normalized, fact.unit) for fact in active], [("approved_capacity", 63, "kW")] * 2)
         limits = [fact for fact in batch.facts if fact.field == "export_limit"]
-        self.assertEqual([fact.normalized for fact in limits], [27, 0])
+        self.assertCountEqual([fact.normalized for fact in limits], [27, 0])
         self.assertEqual({conflict.code for conflict in ledger.conflicts}, {"equivalent", "grid_authority"})
         conflict = next(item for item in ledger.conflicts if item.code == "grid_authority")
         self.assertCountEqual(conflict.candidate_ids, [fact.fact_id for fact in limits])
@@ -620,9 +682,8 @@ class DocumentRegressionTests(unittest.TestCase):
         self.assertCountEqual(hold.prohibited_uses, ("launch", "compare", "recommend", "construct", "quote"))
 
     def test_explicit_revision_not_sort_order_controls_blank_export_limit(self):
-        header = "Permit ID,Approved capacity kW,Export limit kW\n"
-        old = document("permit", header + "G1,61,27", "issue-9")
-        new = document("permit", header + "G2,63,", "issue-10")
+        old = grid_register((("G1", 61, 27),), "issue-9")
+        new = grid_register((("G2", 63, None),), "issue-10")
         combined = domain.ExtractionBatch(old.sources + new.sources, old.facts + new.facts)
         current, _, _ = resolve(combined, "issue-10")
         self.assertEqual(current.sources, new.sources)
@@ -633,3 +694,84 @@ class DocumentRegressionTests(unittest.TestCase):
         self.assertEqual([fact.normalized for fact in prior.facts if fact.field == "export_limit"], [27])
         with self.assertRaisesRegex(ValueError, "stale source"):
             resolve(combined, "unissued")
+
+
+class PlantBindingTests(unittest.TestCase):
+    def setUp(self):
+        samples = {"PAN": plant.panel_sample("Mono361"), "OND": plant.inverter_sample("Grid20")}
+
+        def decode(data, *, kind):
+            sample = samples[kind]
+            self.assertEqual(data, sample.data)
+            return sample.snapshot
+
+        decoder = patch("pvsyst_auto.native.codecs.decode_component", side_effect=decode)
+        decoder.start()
+        self.addCleanup(decoder.stop)
+
+    def test_plant_binding_uses_structured_terms_and_reviews_the_exact_target(self):
+        uses = ("launch", "compare", "recommend")
+        terms = dict(granted_uses=uses, start_limit=1)
+        targets = set()
+        for approval in ("Order 25A", "\u4e1a\u4e3b\u6279\u590d 25A"):
+            with self.subTest(approval=approval):
+                docs = plant.documents(authorization=approval)
+                read = inspect_documents("works", docs)
+                self.assertFalse(read.grants)
+                payload = plant.bind_payload(read, **terms)
+                self.assertEqual(payload["version"], "bind.v1")
+                bound = bind_submission(read, payload)
+                self.assertEqual(bound.intake_state, "ready")
+                grant, = bound.ledger.active_grants
+                self.assertEqual((grant.purpose, grant.granted_uses, grant.start_limit), ("as_built", uses, 1))
+                self.assertEqual(bound.block_texts[grant.anchors[0].block_id], approval)
+                review = plant.review_payload(bound, uses=("recommend",))
+                self.assertEqual((review["version"], review["target_sha256"]), ("review.v1", bound.review_target))
+                self.assertNotIn("trusted", review)
+                reviewed = apply_review(bound, review, trusted=True, reviewer_id="engineer-1")
+                self.assertEqual(reviewed.reviewed_uses, ("recommend",))
+                targets.add(bound.review_target)
+        self.assertEqual(len(targets), 2)
+
+    def test_review_preserves_roof_restrictions_and_complete_documentary_coverage(self):
+        options = dict(roof=True, sensitivity=True)
+        sources = plant.documents(**options)
+        bound = plant.bound_inspection("works", sources, **options)
+        reviewed = plant.bound_inspection("works", sources[::-1], reviewed=True, reviewer_id="engineer-2", **options)
+        self.assertEqual((reviewed.site().offset, reviewed.site().country), (-420, "US"))
+        self.assertEqual((bound.intake_state, bound.assurance_level), ("ready", "operator_interpreted"))
+        self.assertEqual(reviewed.assurance_level, "independently_reviewed")
+        self.assertEqual(reviewed.reviews[0].reviewer_id, "engineer-2")
+        self.assertEqual(reviewed.review_target, bound.review_target)
+        self.assertNotEqual(reviewed.evidence_id, bound.evidence_id)
+        self.assertEqual(reviewed.holds, bound.holds)
+        self.assertFalse(reviewed.holds.prohibits("launch"))
+        for use in ("construct", "quote", "recommend"):
+            self.assertTrue(reviewed.holds.prohibits(use))
+        self.assertEqual({b.block_id for b in bound.blocks}, {d.block_id for d in bound.dispositions})
+        self.assertEqual(bound.coverage_summary()["unresolved"], 0)
+        for claim in bound.bound_claims:
+            for anchor in claim.anchors:
+                block = bound.blocks[anchor.block_id - 1]
+                self.assertTrue(anchor.whole_block)
+                self.assertEqual((anchor.source_id, anchor.quote_sha256), (block.source_id, block.content_sha256))
+
+    def test_comparison_cites_the_common_survey_and_only_adjusts_the_challenger(self):
+        scope = "works"
+        sources = plant.comparison_documents(scope, None)
+        read = inspect_documents(scope, sources)
+        payload = plant.comparison_bind_payload(read, scope, None)
+        bound = bind_submission(read, payload)
+        self.assertEqual(bound.intake_state, "ready")
+        grant, = bound.ledger.active_grants
+        self.assertEqual((grant.candidates, grant.reference_candidate, grant.start_limit, grant.objective),
+                         (("candidate-1", "candidate-2"), "candidate-1", 2, "E_Grid"))
+        keep, change = bound.deltas
+        self.assertEqual((keep.candidate_id, keep.operations), ("candidate-1", (domain.DeltaOp("keep", "South"),)))
+        self.assertEqual((change.base_type, change.base_ref, change.candidate_id), ("option", "candidate-1", "candidate-2"))
+        self.assertEqual(change.operations, (domain.DeltaOp("adjust", "South", "wiring_loss", 0.015, 0.04, "fraction"),
+                                             domain.DeltaOp("adjust", "South", "tilt_deg", 18, 8, "deg")))
+        self.assertEqual(bound.register(False, candidate_id="candidate-1"), bound.register(False, candidate_id="candidate-2"))
+        self.assertEqual({band.direction: band.rate for band in bound.tariffs}, {"export": 0.08, "import": 0.18})
+        with self.assertRaisesRegex(ValueError, "scope"):
+            plant.comparison_bind_payload(read, "elsewhere", None)

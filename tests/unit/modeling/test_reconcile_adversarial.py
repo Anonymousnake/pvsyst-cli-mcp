@@ -1,20 +1,36 @@
 """Adversarial reconciliation of independently cited synthetic project documents."""
 
 from dataclasses import replace
-from hashlib import sha256
 import json
 import unittest
 
 from pvsyst_auto import domain
-from pvsyst_auto.intake.extract import extract
 from pvsyst_auto.modeling.reconcile import ReconciliationIntent, reconcile
 from pvsyst_auto.modeling.wiring import propose_wiring
 
 
-def sheet(path, text, *, revision="issued", kind="text", scope="array"):
-    data = text.encode()
-    source = domain.Source(path, revision, sha256(data).hexdigest(), domain.fingerprint("settings", kind))
-    return extract(data, source=source, kind=kind, scope=scope)
+def row(key, value, *, scope=None, subject="array", condition=None, column="project", raw=None, locator=None):
+    spec = domain.FIELD_SPECS[key]
+    return dict(field=key, raw=raw or str(value), normalized=value, unit=spec.unit, model_column=column,
+                condition=condition or spec.conditions[0], applicability=subject, scope=scope or spec.scopes[0],
+                locator=locator)
+
+
+def sheet(path, *rows, revision="issued"):
+    facts = tuple(domain.CandidateFact(f"{path}:{revision}:{n}", source_id=path, revision=revision,
+                                       **(item | {"locator": item["locator"] or f"row:{n}"}))
+                  for n, item in enumerate(rows, 1))
+    source = domain.Source(path, revision, domain.fingerprint("observations", facts), "0" * 64)
+    return domain.ExtractionBatch((source,), facts)
+
+
+def rating(key, value, raw, line=3):
+    return row(key, value, condition="STC", column="LM-54", raw=raw, locator=f"line:{line}:char:1")
+
+
+def endpoints(path, *assignments):
+    return sheet(path, *(row("installed_wiring", json.dumps([run, inv, str(port), pin]), condition="installed")
+                         for run, inv, port, pin in assignments))
 
 
 def combine(*documents):
@@ -27,13 +43,12 @@ def combine(*documents):
 
 class ReconciliationTests(unittest.TestCase):
     def setUp(self):
-        self.design = sheet(
-            "design/basis.txt", "Site: Plot-7\nModule model: LM-54\nInverter model: AC-3\n"
-            "Plane: Rack\nGeometry: Layout-A\nAuthorization: Order-7",
-        )
+        self.design = sheet("design/basis.txt", row("site", "Plot-7"),
+                            row("equipment", "LM-54", scope="module"), row("equipment", "AC-3", scope="inverter"),
+                            row("geometry", "Layout-A", subject="Rack"), row("authorization", "Order-7"))
         site, module, inverter, self.geometry, order = self.design.facts
         self.authority = order.fact_id
-        self.inventory = sheet("register/modules.txt", "Total modules: 24", revision="issue-9")
+        self.inventory = sheet("register/modules.txt", row("total_quantity", 24), revision="issue-9")
         total, = self.inventory.facts
         self.topology = domain.Topology("separate trackers", (
             domain.StringAssignment("R-01", "Rack", "LM-54", 12, "INV-1", 1),
@@ -75,9 +90,9 @@ class ReconciliationTests(unittest.TestCase):
         return ledger
 
     def test_electrical_conflict_keeps_both_full_paths_original_units_and_locators(self):
-        manual = sheet("factory/ratings.txt", "Model: LM-54\n[STC]\nIsc: 14.2 A", revision="print-3")
-        schedule = sheet("submittal/ratings.txt", "Model: LM-54\n[STC]\nVoc: 46.5 V\nIsc: 15100 mA",
-                         revision="issue-2")
+        manual = sheet("factory/ratings.txt", rating("short_circuit_current", 14.2, "14.2 A"), revision="print-3")
+        schedule = sheet("submittal/ratings.txt", rating("open_circuit_voltage", 46.5, "46.5 V"),
+                         rating("short_circuit_current", 15.1, "15100 mA", 4), revision="issue-2")
         voltage, current = schedule.facts
         batch, intent = self.case(manual, schedule)
         ledger = self.assertNonWaivable(batch, intent, "safety", (*manual.facts, current))
@@ -87,7 +102,7 @@ class ReconciliationTests(unittest.TestCase):
         disputed = [by_id[identity] for identity in replay.conflicts[0].candidate_ids]
         self.assertCountEqual(disputed, (*manual.facts, current))
         self.assertCountEqual(
-            [(fact.source_id, fact.revision, fact.raw, fact.normalized, fact.unit, fact.locator.split(" | ")[0])
+            [(fact.source_id, fact.revision, fact.raw, fact.normalized, fact.unit, fact.locator)
              for fact in disputed],
             [("factory/ratings.txt", "print-3", "14.2 A", 14.2, "A", "line:3:char:1"),
              ("submittal/ratings.txt", "issue-2", "15100 mA", 15.1, "A", "line:4:char:1")],
@@ -96,8 +111,8 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(reconcile(replace(batch, facts=batch.facts[::-1]), intent, ())[0], ledger)
 
     def test_equivalent_voltages_keep_both_source_units_without_a_safety_hold(self):
-        sheet_volts = sheet("ratings/table.txt", "Model: LM-54\n[STC]\nVmp: 40 V")
-        sheet_kilovolts = sheet("ratings/summary.txt", "Model: LM-54\n[STC]\nVmp: 0.04 kV")
+        sheet_volts = sheet("ratings/table.txt", rating("operating_voltage", 40, "40 V"))
+        sheet_kilovolts = sheet("ratings/summary.txt", rating("operating_voltage", 40, "0.04 kV"))
         batch, intent = self.case(sheet_volts, sheet_kilovolts)
         ledger, spec, policy = reconcile(batch, intent, ())
         conflict, = ledger.conflicts
@@ -113,9 +128,9 @@ class ReconciliationTests(unittest.TestCase):
             reconcile(batch, intent, (pick,))
 
     def test_current_tolerance_is_not_a_transitive_chain_of_near_matches(self):
-        sheets = tuple(sheet(f"ratings/{name}.txt", f"Model: LM-54\n[STC]\nIsc: {value}") for name, value in (
-            ("low", "14.20 A"), ("middle", "14209 mA"), ("high", "14211 mA"),
-        ))
+        sheets = tuple(sheet(f"ratings/{name}.txt", rating("short_circuit_current", value, token))
+                       for name, value, token in (("low", 14.2, "14.20 A"), ("middle", 14.209, "14209 mA"),
+                                                  ("high", 14.211, "14211 mA")))
         for pair in (sheets[:2], sheets[1:]):
             batch, intent = self.case(*pair)
             ledger, spec, _ = reconcile(batch, intent, ())
@@ -128,8 +143,8 @@ class ReconciliationTests(unittest.TestCase):
 
     def test_exact_decimal_current_tolerance_preserves_both_citations(self):
         """The inclusive decimal tolerance preserves both citations."""
-        first = sheet("ratings/first.txt", "Model: LM-54\n[STC]\nIsc: 14.20 A")
-        second = sheet("ratings/second.txt", "Model: LM-54\n[STC]\nIsc: 14210 mA")
+        first = sheet("ratings/first.txt", rating("short_circuit_current", 14.2, "14.20 A"))
+        second = sheet("ratings/second.txt", rating("short_circuit_current", 14.21, "14210 mA"))
         batch, intent = self.case(first, second)
         ledger, spec, _ = reconcile(batch, intent, ())
         self.assertEqual([conflict.code for conflict in ledger.conflicts], ["equivalent"])
@@ -137,8 +152,8 @@ class ReconciliationTests(unittest.TestCase):
         self.assertIsNotNone(spec)
 
     def test_equal_grid_numbers_remain_distinct_and_cannot_exchange_citations(self):
-        permit = sheet("grid/approval.txt", "Approved capacity: 0.008 MW", kind="permit")
-        controls = sheet("grid/controls.txt", "Export limit: 8 kW", kind="permit")
+        permit = sheet("grid/approval.txt", row("approved_capacity", 8, raw="0.008 MW"))
+        controls = sheet("grid/controls.txt", row("export_limit", 8))
         capacity, = permit.facts
         limit, = controls.facts
         batch, intent = self.case(permit, controls)
@@ -154,7 +169,7 @@ class ReconciliationTests(unittest.TestCase):
             reconcile(batch, replace(intent, physical_intent=swapped), ())
 
     def test_controller_and_utility_overlap_is_inclusive_and_not_an_authority_choice(self):
-        approval = sheet("grid/power.txt", "Export limit: 8 kW")
+        approval = sheet("grid/power.txt", row("export_limit", 8))
         limit = replace(approval.facts[0], model_column='meter:["A","2026-04-01","2026-06-01","export"]')
         setting = replace(limit, fact_id="saved", field="controller_limit", condition="installed", normalized=7,
                           model_column='meter:["A","2026-06-01","","export"]')
@@ -171,7 +186,7 @@ class ReconciliationTests(unittest.TestCase):
             self.assertTrue(any(hold.evidence_ids == (other.fact_id,) for hold in ledger.holds.holds))
 
     def test_controller_alone_cannot_resolve_a_missing_permit(self):
-        source = sheet("grid/saved.txt", "Export limit: 8 kW")
+        source = sheet("grid/saved.txt", row("export_limit", 8))
         setting = replace(source.facts[0], field="controller_limit", condition="installed")
         batch, intent = self.case(replace(source, facts=(setting,)))
         ledger, spec, policy = reconcile(batch, intent, ())
@@ -180,23 +195,23 @@ class ReconciliationTests(unittest.TestCase):
         self.assertIsNone(spec)
 
     def test_only_conflicting_export_limits_require_grid_correction(self):
-        approval = sheet("grid/connection.txt", "Approved capacity: 8 kW\nExport limit: 8 kW")
-        relay = sheet("grid/relay.txt", "Export limit: 0 kW")
+        approval = sheet("grid/connection.txt", row("approved_capacity", 8), row("export_limit", 8))
+        relay = sheet("grid/relay.txt", row("export_limit", 0))
         batch, intent = self.case(approval, relay)
         capacity, export = approval.facts
         ledger = self.assertNonWaivable(batch, intent, "grid_authority", (export, *relay.facts))
         self.assertEqual(ledger.cite(capacity.fact_id, "approved_capacity"), capacity)
 
     def test_divergent_site_identity_is_not_an_owner_selectable_alternative(self):
-        other = sheet("survey/site.txt", "Site: Plot-8")
+        other = sheet("survey/site.txt", row("site", "Plot-8"))
         batch, intent = self.case(other)
         self.assertNonWaivable(batch, intent, "missing_identity", (self.design.facts[0], *other.facts))
 
     def revised_inventory(self):
-        current = sheet("register/modules.txt", "Total modules:\nString: R-01\nModules per string: 24",
-                        revision="issue-10")
+        current = sheet("register/modules.txt", row("local_quantity", 24, subject="R-01"), revision="issue-10")
         active, intent = self.case(inventory=current)
-        return combine(active, self.inventory), intent
+        gap = domain.ExtractionGap("register/modules.txt", "missing_value", "row:2", "Missing total")
+        return combine(active, self.inventory), replace(intent, extraction_gaps=(gap,))
 
     def test_current_blank_cannot_use_a_superseded_total_or_an_equal_local_count(self):
         batch, intent = self.revised_inventory()
@@ -207,7 +222,7 @@ class ReconciliationTests(unittest.TestCase):
         self.assertIn(old, batch.facts)
         self.assertIn(local.fact_id, ledger.resolved_ids)
         self.assertNotIn(old.fact_id, ledger.resolved_ids)
-        self.assertIn("missing_value", " ".join(ledger.diagnostics))
+        self.assertEqual(ledger.extraction_gaps, intent.extraction_gaps)
         self.assertIn("total_quantity", ledger.gaps)
         self.assertIsNone(spec)
         self.assertTrue(policy.holds.prohibits("launch"))
@@ -215,7 +230,7 @@ class ReconciliationTests(unittest.TestCase):
             ledger.cite(old.fact_id, "total_quantity")
 
     def test_equal_local_count_is_not_a_substitute_citation_for_a_known_total(self):
-        runs = sheet("field/layout.txt", "String: R-01\nModules per string: 24")
+        runs = sheet("field/layout.txt", row("local_quantity", 24, subject="R-01"))
         local, = runs.facts
         batch, intent = self.case(runs)
         ledger, spec, _ = reconcile(batch, intent, ())
@@ -232,7 +247,7 @@ class ReconciliationTests(unittest.TestCase):
         self.assertIn(self.inventory.facts[0], ledger.facts)
 
     def survey_choice(self, *supplements):
-        survey = sheet("survey/setout.txt", "Plane: Rack\nGeometry: Layout-B")
+        survey = sheet("survey/setout.txt", row("geometry", "Layout-B", subject="Rack"))
         batch, intent = self.case(survey, *supplements)
         pending, spec, policy = reconcile(batch, intent, ())
         conflict, = pending.conflicts
@@ -244,7 +259,7 @@ class ReconciliationTests(unittest.TestCase):
         return batch, intent, pending, choice
 
     def test_selection_needs_an_eligible_candidate_correct_scope_and_cited_authority(self):
-        external = sheet("other/order.txt", "Authorization: Order-8", scope="other-array")
+        external = sheet("other/order.txt", row("authorization", "Order-8", subject="other-array"))
         batch, intent, pending, choice = self.survey_choice(external)
         ledger, spec, policy = reconcile(batch, intent, (choice,))
         self.assertFalse(policy.holds.prohibits("launch"))
@@ -300,9 +315,9 @@ class ReconciliationTests(unittest.TestCase):
             reconcile(batch, replace(intent, required_evidence=("settlement",)), (choice,))
 
     def test_commercial_choice_can_be_superseded_without_rewriting_physical_evidence(self):
-        initial = sheet("offers/first.txt", "Tariff: 0.11 USD/kWh", kind="commercial")
-        revised = sheet("offers/second.txt", "Tariff: 125 USD/MWh", kind="commercial")
-        copy = sheet("offers/summary.txt", "Tariff: 0.125 USD/kWh", kind="commercial")
+        initial = sheet("offers/first.txt", row("tariff", 0.11))
+        revised = sheet("offers/second.txt", row("tariff", 0.125, raw="125 USD/MWh"))
+        copy = sheet("offers/summary.txt", row("tariff", 0.125))
         batch, intent = self.case(initial, revised, copy)
         pending, original, policy = reconcile(batch, intent, ())
         conflict, = pending.conflicts
@@ -326,17 +341,21 @@ class ReconciliationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "broken supersession"):
             reconcile(batch, intent, (last,))
 
+    def incompatible_grid(self):
+        batch, intent, _, choice = self.survey_choice(sheet("grid/limit.txt"))
+        problem = domain.TypedDiagnostic("incompatible_units", "export_limit", "project",
+                                         ("grid/limit.txt",), "Provide active power.")
+        return batch, replace(intent, typed_diagnostics=(problem,)), choice
+
     def test_incompatible_export_units_cannot_supply_a_required_limit_after_selection(self):
-        grid = sheet("grid/limit.txt", "Export limit: 8 kVA")
-        self.assertFalse(grid.facts)
-        self.assertIn("incompatible_units", " ".join(grid.diagnostics))
-        batch, intent, _, choice = self.survey_choice(grid)
-        valid, = sheet("grid/limit.txt", "Export limit: 8 kW", revision="draft").facts
+        batch, intent, choice = self.incompatible_grid()
+        self.assertFalse(any(f.source_id == "grid/limit.txt" for f in batch.facts))
+        valid, = sheet("grid/limit.txt", row("export_limit", 8), revision="draft").facts
         missing = replace(self.physical, export_limit_kw=8, export_fact_id=valid.fact_id)
         ledger, spec, policy = reconcile(batch, replace(intent, physical_intent=missing), (choice,))
         self.assertIn(choice.candidate_id, ledger.resolved_ids)
         self.assertIn("export_limit", ledger.gaps)
-        self.assertEqual(ledger.diagnostics, grid.diagnostics)
+        self.assertEqual(ledger.typed_diagnostics, intent.typed_diagnostics)
         self.assertIsNone(spec)
         self.assertTrue(policy.holds.prohibits("launch"))
         with self.assertRaisesRegex(ValueError, "incompatible_units"):
@@ -344,12 +363,11 @@ class ReconciliationTests(unittest.TestCase):
 
     def test_selecting_geometry_cannot_clear_an_incompatible_grid_declaration(self):
         """An incompatible grid declaration remains a physical launch hold."""
-        grid = sheet("grid/limit.txt", "Export limit: 8 kVA")
-        batch, intent, _, choice = self.survey_choice(grid)
+        batch, intent, choice = self.incompatible_grid()
         ledger, spec, policy = reconcile(batch, intent, (choice,))
-        self.assertIn("incompatible_units", " ".join(ledger.diagnostics))
+        self.assertEqual(ledger.typed_diagnostics[0].code, "incompatible_units")
         hold, = [item for item in ledger.holds.holds if item.code == "incompatible_units"]
-        self.assertIn(grid.sources[0].source_id, hold.evidence_ids)
+        self.assertIn("grid/limit.txt", hold.evidence_ids)
         encoded = json.loads(domain.encode_record(ledger))
         holds = encoded["holds"]["holds"]
         holds.remove(next(item for item in holds if item["code"] == "incompatible_units"))
@@ -359,7 +377,7 @@ class ReconciliationTests(unittest.TestCase):
         self.assertIsNone(spec)
 
     def test_study_authority_restricts_each_claim_at_reconciliation(self):
-        study = sheet("owner/permit.txt", "Plane: Rack\nStudy only authority: Signed study S-14")
+        study = sheet("owner/permit.txt", row("study_only_authority", "S-14", subject="Rack"))
         authority, = study.facts
         batch, intent = self.case(study)
         plane = replace(intent.planes[0], roof_authority_id=authority.fact_id)
@@ -389,24 +407,22 @@ class ReconciliationTests(unittest.TestCase):
         incomplete.holds.includes(ledger.holds)
 
     def test_conflicting_installed_endpoints_for_one_run_are_not_selectable(self):
-        header = "HomeRun;Inverter;MPPT;Terminal\n"
-        first = sheet("field/HomeRuns.csv", header + "R-01;INV-1;1;A", kind="homeruns")
-        other = sheet("panel/HomeRuns.csv", header + "R-01;INV-1;1;B", kind="homeruns")
+        first = endpoints("field/HomeRuns.csv", ("R-01", "INV-1", 1, "A"))
+        other = endpoints("panel/HomeRuns.csv", ("R-01", "INV-1", 1, "B"))
         batch, intent = self.case(first, other)
         as_built = replace(intent, purpose="as_built", wiring=None)
         self.assertNonWaivable(batch, as_built, "installed_contradiction", first.facts + other.facts)
 
     def test_installed_socket_cannot_be_double_booked_by_distinct_runs(self):
-        header = "HomeRun;Inverter;MPPT;Terminal\n"
-        first = sheet("field/HomeRuns.csv", header + "R-01;INV-1;1;A", kind="homeruns")
-        other = sheet("panel/HomeRuns.csv", header + "R-02;INV-1;1;A", kind="homeruns")
+        first = endpoints("field/HomeRuns.csv", ("R-01", "INV-1", 1, "A"))
+        other = endpoints("panel/HomeRuns.csv", ("R-02", "INV-1", 1, "A"))
         batch, intent = self.case(first, other)
         self.assertNonWaivable(batch, replace(intent, purpose="as_built", wiring=None),
                                "installed_contradiction", first.facts + other.facts)
 
     def test_run_and_socket_conflicts_both_survive_reversed_order(self):
-        rows = sheet("field/HomeRuns.csv", "HomeRun;Inverter;MPPT;Terminal\n"
-                     "R-01;INV-1;1;A\nR-02;INV-1;1;A\nR-01;INV-1;1;B", kind="homeruns")
+        rows = endpoints("field/HomeRuns.csv", ("R-01", "INV-1", 1, "A"), ("R-02", "INV-1", 1, "A"),
+                         ("R-01", "INV-1", 1, "B"))
         first, second, third = rows.facts
         batch, intent = self.case(rows)
         as_built = replace(intent, purpose="as_built", wiring=None)
@@ -418,12 +434,11 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(reconcile(reverse, as_built, ())[0], ledger)
 
     def test_installed_is_not_energized_and_opposing_states_keep_exact_citations(self):
-        signoff = sheet("signed/topology.txt", f"Installed wiring: {self.topology.topology_id}")
-        header = "HomeRun;Inverter;MPPT;Terminal\n"
-        row = "R-02;INV-1;2;B"
-        installed = sheet("field/HomeRuns.csv", header + row, kind="homeruns")
-        record = sheet("field/Record.txt", header + row, kind="homeruns")
-        isolation = sheet("field/Isolation.txt", header + row, kind="homeruns")
+        signoff = sheet("signed/topology.txt", row("installed_wiring", self.topology.topology_id))
+        socket = ("R-02", "INV-1", 2, "B")
+        installed = endpoints("field/HomeRuns.csv", socket)
+        record = endpoints("field/Record.txt", socket)
+        isolation = endpoints("field/Isolation.txt", socket)
         active = replace(record.facts[0], condition="energized", model_column="Record")
         record = replace(record, facts=(active,))
         wiring = domain.InstalledWiring(self.topology, (signoff.facts[0].fact_id, installed.facts[0].fact_id))
@@ -448,10 +463,9 @@ class ReconciliationTests(unittest.TestCase):
                 self.assertIn(installed.facts[0].fact_id, ledger.resolved_ids)
 
     def test_full_schedule_preserves_equivalent_endpoints_without_false_conflicts(self):
-        header = "HomeRun;Inverter;MPPT;Terminal\n"
-        rows = [f"S{number};INV-{number // 16};{number // 2 % 8 + 1};{number % 2 + 1}" for number in range(256)]
-        schedule = sheet("field/HomeRuns.csv", header + "\n".join(rows), kind="homeruns")
-        duplicate = sheet("signed/confirmation.csv", header + rows[0], kind="homeruns")
+        rows = [(f"S{n}", f"INV-{n // 16}", n // 2 % 8 + 1, str(n % 2 + 1)) for n in range(256)]
+        schedule = endpoints("field/HomeRuns.csv", *rows)
+        duplicate = endpoints("signed/confirmation.csv", rows[0])
         batch, intent = self.case(schedule, duplicate)
         ledger, _, _ = reconcile(batch, replace(intent, purpose="as_built", wiring=None), ())
         conflict, = ledger.conflicts
@@ -461,12 +475,12 @@ class ReconciliationTests(unittest.TestCase):
         self.assertTrue({item.fact_id for item in schedule.facts + duplicate.facts} <= set(ledger.resolved_ids))
 
     def test_endpoint_must_match_the_signed_topology_even_when_not_listed_as_support(self):
-        signoff = sheet("signed/topology.txt", f"Installed wiring: {self.topology.topology_id}")
+        signoff = sheet("signed/topology.txt", row("installed_wiring", self.topology.topology_id))
         wiring = domain.InstalledWiring(self.topology, (signoff.facts[0].fact_id,))
-        for row in ("R-01;INV-1;2;A", "R-01;INV-2;1;A", "R-03;INV-1;1;A"):
-            runs = sheet("field/HomeRuns.csv", "HomeRun;Inverter;MPPT;Terminal\n" + row, kind="homeruns")
+        for socket in (("R-01", "INV-1", 2, "A"), ("R-01", "INV-2", 1, "A"), ("R-03", "INV-1", 1, "A")):
+            runs = endpoints("field/HomeRuns.csv", socket)
             batch, intent = self.case(signoff, runs)
-            with self.subTest(row=row), self.assertRaisesRegex(ValueError, "installed endpoint changed"):
+            with self.subTest(socket=socket), self.assertRaisesRegex(ValueError, "installed endpoint changed"):
                 reconcile(batch, replace(intent, purpose="as_built", wiring=wiring), ())
 
     def test_settlement_boundary_and_deduction_disputes_are_scoped_and_nonwaivable(self):
@@ -490,7 +504,7 @@ class ReconciliationTests(unittest.TestCase):
         first = domain.Source("settlement-a", "issued", "1" * 64, "2" * 64)
         second = domain.Source("settlement-b", "issued", "3" * 64, "4" * 64)
         third = domain.Source("settlement-c", "issued", "5" * 64, "6" * 64)
-        tariff = sheet("terms.txt", "Tariff: 0.11 USD/kWh", kind="commercial")
+        tariff = sheet("terms.txt", row("tariff", 0.11))
         batch, intent = self.case(tariff)
         batch = domain.ExtractionBatch(
             (*batch.sources, first, second, third),
@@ -526,15 +540,14 @@ class ReconciliationTests(unittest.TestCase):
 
     def test_different_installed_runs_are_not_competing_versions_of_one_endpoint(self):
         """Separate installed runs are independently scoped endpoint claims."""
-        runs = sheet("field/HomeRuns.csv", "HomeRun;Inverter;MPPT;Terminal\n"
-                     "R-01;INV-1;1;A\nR-02;INV-1;2;B", kind="homeruns")
+        runs = endpoints("field/HomeRuns.csv", ("R-01", "INV-1", 1, "A"), ("R-02", "INV-1", 2, "B"))
         batch, intent = self.case(runs)
         ledger, _, _ = reconcile(batch, replace(intent, purpose="as_built", wiring=None), ())
         self.assertFalse(ledger.conflicts)
         self.assertCountEqual([fact for fact in ledger.facts if fact.field == "installed_wiring"], runs.facts)
 
     def test_installed_tracker_assignment_is_locked_even_with_a_signed_change(self):
-        evidence = sheet("field/signoff.txt", f"Installed wiring: {self.topology.topology_id}")
+        evidence = sheet("field/signoff.txt", row("installed_wiring", self.topology.topology_id))
         batch, intent = self.case(evidence)
         installed = domain.InstalledWiring(self.topology, (evidence.facts[0].fact_id,))
         as_built = replace(intent, purpose="as_built", wiring=installed)
@@ -552,7 +565,7 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(original.wiring.topology.strings[1].mppt, 2)
 
     def test_new_design_can_reroute_with_authority_but_not_installed_evidence(self):
-        signoff = sheet("field/signoff.txt", f"Installed wiring: {self.topology.topology_id}")
+        signoff = sheet("field/signoff.txt", row("installed_wiring", self.topology.topology_id))
         batch, intent = self.case(signoff)
         _, original, _ = reconcile(batch, intent, ())
         proposal = propose_wiring(self.alternative, authorization_ids=(self.authority,), parent=None)
@@ -575,7 +588,7 @@ class ReconciliationTests(unittest.TestCase):
         self.assertTrue(policy.holds.prohibits("launch"))
 
     def test_authorized_revision_is_a_child_not_a_reinterpretation_of_the_installation(self):
-        signoff = sheet("field/signoff.txt", f"Installed wiring: {self.topology.topology_id}")
+        signoff = sheet("field/signoff.txt", row("installed_wiring", self.topology.topology_id))
         batch, intent = self.case(signoff)
         installed = domain.InstalledWiring(self.topology, (signoff.facts[0].fact_id,))
         _, original, _ = reconcile(batch, replace(intent, purpose="as_built", wiring=installed), ())
@@ -594,3 +607,96 @@ class ReconciliationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not change authorization"):
             propose_wiring(self.alternative, authorization_ids=installed.supporting_fact_ids, parent=installed)
         self.assertEqual(domain.encode_record(original), sealed)
+
+    def mandate(self):
+        batch, intent = self.case()
+        block = domain.SourceBlock(1, "design/basis.txt", "issued", "4" * 64, "row:5", 0, 10, "5" * 64)
+        anchors = (domain.Anchor(1, block.source_id, 0, 10, block.content_sha256, True),)
+        owner = domain.Instrument("order", "array", "owner", "client", "issued", "issued", True, anchors)
+        grant = domain.GrantClaim("permission", "order", "array", "design", "grant",
+                                  ("compare", "recommend", "construct"), anchors, start_limit=2,
+                                  candidates=intent.allowed_candidates)
+        return batch, replace(intent, blocks=(block,), instruments=(owner,), grants=(grant,))
+
+    def test_only_current_issued_signed_scope_can_grant_uses(self):
+        batch, intent = self.mandate()
+        grant, = intent.grants
+        owner, = intent.instruments
+        self.assertCountEqual(reconcile(batch, intent, ())[2].granted_uses, grant.granted_uses)
+        denial = replace(grant, claim_id="withdrawal", supersedes=grant.claim_id, disposition="deny", granted_uses=())
+        for patch in (dict(instruments=(replace(owner, state="unsigned", signed=False),)),
+                      dict(instruments=(replace(owner, state="draft"),)),
+                      dict(instruments=(replace(owner, signed=False),)),
+                      dict(instruments=(replace(owner, project_id="other"),)),
+                      dict(grants=(replace(grant, candidates=("original",)),)),
+                      dict(grants=(replace(grant, purpose="revision"),)),
+                      dict(grants=(grant, denial)), dict(budget=3)):
+            with self.subTest(patch=patch):
+                invalid = replace(intent, granted_uses=grant.granted_uses, **patch)
+                ledger, spec, policy = reconcile(batch, invalid, ())
+                self.assertIsNotNone(spec)
+                self.assertEqual(ledger.grants, invalid.grants)
+                self.assertEqual(policy.granted_uses, ())
+
+    def test_custom_claim_diagnostic_and_extraction_gap_preserve_prohibitions(self):
+        batch, intent = self.mandate()
+        claim = domain.RestrictionClaim("local", "order", "array", "project", "owner_limit",
+                                        ("recommend",), intent.grants[0].anchors)
+        issue = domain.TypedDiagnostic("invalid_delta", "option", "project", (), "Correct input.", ("compare",))
+        gap = domain.ExtractionGap("design/basis.txt", "missing_page", "page:2", "Recover missing page.")
+        intent = replace(intent, restrictions=(claim,), typed_diagnostics=(issue,), extraction_gaps=(gap,))
+        ledger, spec, policy = reconcile(batch, intent, ())
+        self.assertIsNone(spec)
+        self.assertEqual(ledger.holds, policy.holds)
+        holds = {h.subject: h for h in ledger.holds.holds}
+        self.assertEqual(holds["array"].code, "unresolved_conflict")
+        self.assertEqual(holds["array"].evidence_ids, ("local",))
+        self.assertEqual(holds["array"].prohibited_uses, ("recommend",))
+        self.assertEqual(holds["option"].code, "unresolved_conflict")
+        self.assertEqual(holds["option"].prohibited_uses, ("compare",))
+        self.assertEqual(holds["page:2"].code, "missing_coverage")
+        self.assertIn("launch", holds["page:2"].prohibited_uses)
+        self.assertEqual(domain.decode_record(domain.encode_record(ledger)), ledger)
+        optional = replace(intent, extraction_gaps=(replace(gap, blocks_launch=False),))
+        self.assertIsNotNone(reconcile(batch, optional, ())[1])
+
+    def test_known_code_with_incompatible_minimum_uses_falls_back_without_losing_uses(self):
+        batch, intent = self.mandate()
+        issue = domain.TypedDiagnostic("safety", "rack", "plane", ("design/basis.txt",), "Stop.", ("launch",))
+        ledger, spec, _ = reconcile(batch, replace(intent, typed_diagnostics=(issue,)), ())
+        self.assertIsNone(spec)
+        hold, = (h for h in ledger.holds.holds if h.subject == "rack")
+        self.assertEqual((hold.code, hold.prohibited_uses), ("unresolved_conflict", ("launch",)))
+
+    def test_trusted_dispute_removes_review_and_accountability_for_disputed_uses(self):
+        batch, intent = self.mandate()
+        original, _, _ = reconcile(batch, intent, ())
+        agree = domain.ReviewAttestation("review", original.bundle_id, original.claim_set_sha256,
+                                         original.disposition_sha256, ("compare", "recommend", "construct"),
+                                         "engineer", "engineer", "agree", True, "proof")
+        reviewed = replace(intent, assurance_level="independently_reviewed", reviews=(agree,))
+        _, _, policy = reconcile(batch, reviewed, ())
+        self.assertCountEqual(policy.reviewed_uses, agree.reviewed_uses)
+        self.assertEqual(policy.accountable_uses, policy.reviewed_uses)
+        dispute = replace(agree, review_id="other", verdict="dispute", reviewed_uses=("recommend", "construct"))
+        for trusted, expected in ((True, ("compare",)), (False, policy.reviewed_uses)):
+            current = replace(reviewed, reviews=(agree, replace(dispute, trusted=trusted)))
+            ledger, _, updated = reconcile(batch, current, ())
+            self.assertEqual(ledger.claim_set_sha256, original.claim_set_sha256)
+            self.assertEqual(updated.reviewed_uses, expected)
+            self.assertEqual(updated.accountable_uses, expected)
+            self.assertEqual(updated.granted_uses, policy.granted_uses)
+
+    def test_tariff_band_satisfies_settlement_without_a_tariff_fact(self):
+        batch, intent = self.case()
+        intent = replace(intent, required_evidence=("native_readback", "settlement"))
+        pending, _, _ = reconcile(batch, intent, ())
+        self.assertIn("tariff", pending.gaps)
+        self.assertTrue(pending.holds.prohibits("compare"))
+        band = domain.TariffBand("account", "export", "EUR", 0.15)
+        ledger, spec, policy = reconcile(batch, replace(intent, tariffs=(band,)), ())
+        self.assertIsNotNone(spec)
+        self.assertEqual(ledger.tariffs, (band,))
+        self.assertFalse(any(f.field == "tariff" for f in ledger.facts))
+        self.assertNotIn("tariff", ledger.gaps)
+        self.assertFalse(policy.holds.prohibits("quote"))

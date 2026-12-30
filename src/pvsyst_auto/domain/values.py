@@ -42,6 +42,8 @@ def logical_name_key(name: str) -> str:
 
 class Value:
     __slots__ = ()
+    # A schema may add a group of defaulted fields. Partial groups remain invalid.
+    wire_defaults = frozenset()
 
     def __post_init__(self) -> None:
         for member in _members(type(self)):
@@ -53,6 +55,9 @@ class Value:
 
     def _check(self) -> None:
         """Validate relationships after strict per-field validation."""
+
+    def _check_wire(self, authenticated: tuple["Value", ...]) -> None:
+        """Check any assertions which require independent host authentication."""
 
 
 def _text(value: str, expected) -> str:
@@ -70,14 +75,14 @@ def _shape(expected):
     return get_origin(expected), get_args(expected)
 
 
-def _variant(args, value, decoding):
+def _variant(args, value, decoding, authenticated):
     for option in args:
         if get_origin(option) is tuple and type(value) is (list if decoding else tuple):
-            return _convert(option, value, decoding)
+            return _convert(option, value, decoding, authenticated)
         if decoding and type(value) is dict and getattr(option, "__name__", None) == value.get("type"):
-            return _convert(option, value, True)
+            return _convert(option, value, True, authenticated)
         if type(value) is option or (get_origin(option) in (Annotated, Literal) and value is not None):
-            return _convert(option, value, decoding)
+            return _convert(option, value, decoding, authenticated)
     if type(value) is int and float in args:
         return _convert(float, value, decoding)
     raise ValueError("unknown variant")
@@ -93,40 +98,48 @@ def finite_number(value: int | float) -> float:
     return number if number else 0.0
 
 
-def _convert(expected, value, decoding: bool):
+def _sequence(args, value, decoding, authenticated):
+    require(type(value) is (list if decoding else tuple), "expected immutable sequence")
+    if not decoding and len(args) == 2 and args[1] is Ellipsis:
+        if args[0] is float:
+            return tuple(map(finite_number, value))
+        if args[0] is int:
+            require(all(type(item) is int for item in value), "expected int")
+            return value
+    return tuple(_convert(args[0], item, decoding, authenticated) for item in value)
+
+
+def _convert(expected, value, decoding: bool, authenticated=()):
     if decoding and type(value) not in (dict, list):
         return value
     origin, args = _shape(expected)
     if origin in (UnionType, Union):
-        return _variant(args, value, decoding)
+        return _variant(args, value, decoding, authenticated)
     if origin is Literal:
         require(any(type(value) is type(tag) and value == tag for tag in args), "unknown tag")
         return value
     if origin is tuple:
-        require(type(value) is (list if decoding else tuple), "expected immutable sequence")
-        if not decoding and len(args) == 2 and args[1] is Ellipsis:
-            if args[0] is float:
-                return tuple(map(finite_number, value))
-            if args[0] is int:
-                require(all(type(item) is int for item in value), "expected int")
-                return value
-        return tuple(_convert(args[0], item, decoding) for item in value)
+        return _sequence(args, value, decoding, authenticated)
     if origin is Annotated or expected is str:
         require(type(value) is str, "expected text")
         return _text(value, expected)
     if expected is float:
         return finite_number(value)
     if decoding and issubclass(expected, Value):
-        return decode_value(expected, value)
+        return decode_value(expected, value, authenticated=authenticated)
     require(type(value) is expected, f"expected {expected.__name__}")
     return value
 
 
-def decode_value(expected, data):
+def decode_value(expected, data, *, authenticated: tuple[Value, ...] = ()):
     require(type(data) is dict and data.get("type") == expected.__name__, "wrong record tag")
     members = _members(expected)
-    require(set(data) == {"type", *(member.name for member in members)}, "wrong record fields")
-    return expected(**{member.name: _convert(member.type, data[member.name], True) for member in members})
+    names = {"type", *(member.name for member in members)}
+    require(data.keys() == names or data.keys() == names - expected.wire_defaults, "wrong record fields")
+    result = expected(**{m.name: _convert(m.type, data[m.name], True, authenticated)
+                         for m in members if m.name in data})
+    result._check_wire(authenticated)
+    return result
 
 
 def _tagged(value):

@@ -987,6 +987,303 @@ def check_dispatch(audit):
                 audit.flag("dispatch-coverage", source, node, f"{key} lacks tested keys: {sorted(missing, key=repr)}")
 
 
+PROSE_FIELDS = {"raw", "quote"}
+REGEX_OPERATIONS = {"compile", "search", "match", "fullmatch", "findall", "finditer", "sub", "subn", "split"}
+LANGUAGE = re.compile(
+    r"\b(?:authori[sz](?:e[ds]?|ation)|unauthori[sz]ed|prohibit(?:s|ed|ion)?|forbid(?:s|den)?|"
+    r"approve[ds]?|approval|allow(?:s|ed)?|permit(?:s|ted)?|permission|grant(?:ed)?|"
+    r"deny|denied|denial|reject(?:ed)?|refuse[ds]?|revoke[ds]?|ban(?:ned)?|disallow(?:ed)?|"
+    r"unsigned|draft|construct(?:ion)?|not|no|never|cannot|without|must|shall|unless)\b|"
+    r"不得|禁止|未签署|草稿|仅供研究|不许|不准|不允许|授权|批准|拒绝|严禁|未经|未签字|仅供参考",
+    re.ASCII | re.IGNORECASE,
+)
+WORD = r"(?:[A-Z]?[a-z]+|[A-Z]+)"
+PHRASE = re.compile(rf"(?:{WORD}[ -])+{WORD}|[\u3400-\u9fff]{{2,}}")
+DIAGNOSTIC_NAMES = {"diagnostic", "diagnostics", "diag", "issue", "message", "msg", "detail", "reason", "error"}
+TEXT_METHODS = {
+    "startswith", "endswith", "removeprefix", "removesuffix", "partition", "rpartition", "split", "rsplit",
+    "find", "rfind", "index", "rindex", "count", "__contains__",
+}
+
+
+def language_pattern(value):
+    """Inspect pattern text, never execute a regex from the audited checkout."""
+    text = re.sub(r"\\(?:u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2})", lambda match: chr(int(match[0][2:], 16)), value)
+    text = text.casefold().replace("authori[sz]", "authoriz").replace("authori[zs]", "authoriz")
+    return LANGUAGE.search(re.sub(r"\\[bswdaz]", " ", text))
+
+
+def pattern_text(value):
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value if isinstance(value, str) else ""
+
+
+def pattern_fragments(source, pattern):
+    """An unknown prefix or interpolation cannot erase the other known words."""
+    for child in ast.walk(pattern):
+        if isinstance(child, ast.Constant):
+            yield pattern_text(child.value)
+        elif isinstance(child, ast.Name):
+            yield from strings(source, child) or ()
+
+
+def literal_annotation(source, node):
+    return (isinstance(node, ast.Subscript)
+            and qualified(node.value, visible_aliases(source, node)) in {"typing.Literal", "Literal"})
+
+
+def split_keywords(source, node):
+    if not isinstance(node.func, ast.Attribute) or node.func.attr != "split":
+        return ()
+    separator = argument(node, 0, "sep")
+    separators = strings(source, separator) if separator else {None}
+    texts = strings(source, node.func.value)
+    if not texts or not separators or "" in separators:
+        return ()
+    return (part for text in texts for sep in separators for part in text.split(sep))
+
+
+def collection_strings(source, node):
+    if isinstance(node, ast.Call):
+        yield from split_keywords(source, node)
+    elif isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.BitOr)):
+        yield from collection_strings(source, node.left)
+        yield from collection_strings(source, node.right)
+    elif isinstance(node, (ast.Set, ast.List, ast.Tuple, ast.Dict)):
+        # Unknown elements must not hide the other literal entries.
+        for item in node.keys if isinstance(node, ast.Dict) else node.elts:
+            if isinstance(item, ast.Starred):
+                yield from collection_strings(source, item.value)
+            elif isinstance(item, ast.Constant):
+                yield pattern_text(item.value)
+            else:
+                yield from strings(source, item) or ()
+
+
+def native_exit_tokens(node, messages):
+    """Only complete collections of known native process status bytes are machine tokens."""
+    return (isinstance(node, (ast.List, ast.Set, ast.Tuple))
+            and all(isinstance(item, ast.Constant) and item.value in messages for item in node.elts))
+
+
+def keyword_collection(source, node, parent):
+    if isinstance(node, ast.Tuple) and literal_annotation(source, parent):
+        return False
+    keywords = set()
+    for value in collection_strings(source, node):
+        value = value.strip()
+        if LANGUAGE.search(value) or PHRASE.fullmatch(value):
+            keywords.add(value.casefold())
+            if len(keywords) >= 3:
+                return True
+    return False
+
+
+def diagnostic_text(source, node):
+    if isinstance(node, ast.Call):
+        if isinstance(node.func, ast.Attribute):
+            return diagnostic_text(source, node.func.value)
+        return qualified(node.func, {}) == "str" and node.args and diagnostic_text(source, node.args[0])
+    if isinstance(node, ast.Subscript):
+        return diagnostic_text(source, node.value)
+    names = (qualified(node, {}), qualified(node, visible_aliases(source, node)))
+    return any(name.rsplit(".", 1)[-1].casefold().rsplit("_", 1)[-1] in DIAGNOSTIC_NAMES for name in names)
+
+
+def diagnostic_marker(source, node):
+    return any(value == "incompatible_units" or value.startswith(("commercial:", "hard_infeasible:"))
+               for value in strings(source, node) or ())
+
+
+def compares_message(source, subject, value):
+    # Plain codes and options such as detail == "compact" are structured data.
+    return diagnostic_text(source, subject) and any(" " in s or ":" in s for s in strings(source, value) or ())
+
+
+def diagnostic_call(source, node):
+    name = regex_operation(source, node.func)
+    if name:
+        method = name.rsplit(".", 1)[-1]
+        if method == "compile":
+            return False
+        index = 2 if method in {"sub", "subn"} else 1
+        return diagnostic_text(source, argument(node, index, "string"))
+    if not isinstance(node.func, ast.Attribute):
+        return False
+    method = node.func.attr
+    if method in TEXT_METHODS:
+        return diagnostic_text(source, node.func.value) or diagnostic_marker(source, argument(node, 0, "prefix"))
+    if method in REGEX_OPERATIONS and method != "compile":
+        # Bound pattern methods omit the pattern argument.
+        index = 1 if method in {"sub", "subn"} else 0
+        return diagnostic_text(source, argument(node, index, "string"))
+    return False
+
+
+def parses_diagnostic(source, node):
+    if isinstance(node, ast.Call):
+        return diagnostic_call(source, node)
+    if not isinstance(node, ast.Compare):
+        return False
+    left = node.left
+    for op, right in zip(node.ops, node.comparators):
+        if isinstance(op, (ast.In, ast.NotIn)) and (diagnostic_text(source, right) or diagnostic_marker(source, left)):
+            return True
+        if isinstance(op, (ast.Eq, ast.NotEq)):
+            if compares_message(source, left, right) or compares_message(source, right, left):
+                return True
+        left = right
+    return False
+
+
+def native_field_copy(source, node):
+    """Recognize a PAN/OND scalar copied under its own key, without interpreting its value."""
+    if node.attr != "raw" or not isinstance(node.value, ast.Name):
+        return False
+    if "pvsyst_auto.domain.NativeComponentSnapshot" not in source.imported:
+        return False
+    match visible_bindings(source, node.value):
+        case [ast.Attribute(attr="fields") as fields]:
+            loop = source.parents[fields]
+        case _:
+            return False
+    trimmed = source.parents.get(source.parents[node])
+    if not isinstance(trimmed, ast.Call) or trimmed.args or trimmed.keywords:
+        return False
+    field = node.value.id
+    if qualified(trimmed.func, {}) != f"{field}.raw.strip":
+        return False
+    append = source.parents[trimmed]
+    if not isinstance(loop, ast.For) or source.parents[append] not in loop.body:
+        return False
+    match append:
+        case ast.Call(func=ast.Attribute(value=ast.Subscript(slice=ast.Call(args=[], keywords=[]) as key), attr="append"),
+                      args=[value], keywords=[]):
+            return value is trimmed and qualified(key.func, {}) == f"{field}.key.casefold"
+    return False
+
+
+def raw_field(source, node):
+    if isinstance(node, ast.Attribute):
+        return node.attr in PROSE_FIELDS and not native_field_copy(source, node)
+    if isinstance(node, ast.MatchClass):
+        return not PROSE_FIELDS.isdisjoint(node.kwd_attrs)
+    if isinstance(node, ast.Subscript) and not literal_annotation(source, node):
+        return isinstance(node.slice, ast.Constant) and node.slice.value in PROSE_FIELDS
+    if not isinstance(node, ast.Call):
+        return False
+    name = qualified(node.func, visible_aliases(source, node))
+    if name in {"getattr", "builtins.getattr"}:
+        keys = strings(source, argument(node, 1, "name"))
+        return not PROSE_FIELDS.isdisjoint(keys or ())
+    if name == "operator.attrgetter":
+        return any(not PROSE_FIELDS.isdisjoint(value.split("."))
+                   for arg in node.args for value in strings(source, arg) or ())
+    key = argument(node, 0, "key")
+    return (name.endswith((".get", ".__getitem__", ".__getattribute__"))
+            and isinstance(key, ast.Constant) and key.value in PROSE_FIELDS)
+
+
+def regex_operation(source, node):
+    name = qualified(node, visible_aliases(source, node))
+    module, _, operation = name.rpartition(".")
+    if module == "re" or (not module and "re.*" in source.imported):
+        if operation in REGEX_OPERATIONS or operation == "?":
+            return name
+    return None
+
+
+def escaped_regex(source, node, parent):
+    if not isinstance(node, (ast.Name, ast.Attribute)) or not isinstance(node.ctx, ast.Load):
+        return None
+    if isinstance(parent, ast.Call) and parent.func is node:
+        return None
+    name = regex_operation(source, node)
+    if name and isinstance(parent, (ast.Assign, ast.AnnAssign)):
+        targets = parent.targets if isinstance(parent, ast.Assign) else [parent.target]
+        if all(regex_operation(source, target) == name for target in targets):
+            return None
+    return name
+
+
+class ProseGuard:
+    """Use the import pass's lexical bindings for regex aliases and pattern constants."""
+
+    def __init__(self, audit, source, strict):
+        self.audit = audit
+        self.source = source
+        self.rules = audit.policy["prose_guards"]
+        self.severity = "error" if strict or self.rules["enforce"] else "warning"
+        self.module = source.module.removeprefix(audit.product + ".")
+        package = self.module.partition(".")[0]
+        self.downstream = package in self.rules["downstream_no_raw_prose_packages"]
+        self.diagnostics = self.downstream or package in self.rules["additional_diagnostic_packages"]
+        messages = self.rules["native_exit_messages"] if package == "native" else ()
+        self.exit_tokens = {message.encode("ascii") for message in messages}
+        self.machine = {pattern for patterns in self.rules["machine_regex_allowlist"].values() for pattern in patterns}
+        self.reported = set()
+
+    def flag(self, code, node, message):
+        key = (code, node if isinstance(node, int) else node.lineno)
+        if key not in self.reported:
+            self.reported.add(key)
+            self.audit.flag("prose-" + code, self.source, node, message, self.severity)
+
+    def check(self):
+        if self.module in self.rules["banned_modules"]:
+            self.flag("banned-module", 1, f"retired prose module {self.module} is forbidden")
+        for node, parent in self.source.parents.items():
+            if self.rules["forbid_language_keyword_sets"] and keyword_collection(self.source, node, parent):
+                if not native_exit_tokens(node, self.exit_tokens):
+                    self.flag("keyword-set", node, "collection of natural-language keywords or phrases")
+            if isinstance(node, ast.Call):
+                self.check_call(node)
+            elif isinstance(node, ast.Constant) and not isinstance(parent, ast.Expr):
+                self.check_alternation(node, parent)
+            if self.diagnostics and parses_diagnostic(self.source, node):
+                self.flag("diagnostic", node, "diagnostic text inspection requires a typed code")
+            if self.downstream:
+                self.check_downstream(node, parent)
+
+    def check_downstream(self, node, parent):
+        if raw_field(self.source, node):
+            self.flag("raw", node, "downstream access to raw or quote evidence")
+        if name := escaped_regex(self.source, node, parent):
+            self.flag("regex", node, f"cannot verify machine grammar for indirect use of {name}")
+
+    def check_alternation(self, node, parent):
+        # Also catch patterns stored or returned by helpers outside the module using re.
+        value = pattern_text(node.value)
+        if not re.search(r"[^\s|]\|[^\s|]", value) or not language_pattern(value):
+            return
+        if isinstance(parent, ast.Call) and regex_operation(self.source, parent.func):
+            return
+        self.flag("language-regex", node, "natural-language authorization or negation alternation")
+
+    def check_call(self, node):
+        name = regex_operation(self.source, node.func)
+        if not name:
+            return
+        pattern = argument(node, 0, "pattern")
+        values = strings(self.source, pattern)
+        fragments = values or (pattern_fragments(self.source, pattern) if pattern else ())
+        if any(language_pattern(value) for value in fragments):
+            self.flag("language-regex", node, f"{name} interprets authorization or negation language")
+        elif self.downstream and not (values and all(self.machine_pattern(value) for value in values)):
+            kind = "non-allowlisted" if values else "unresolved"
+            self.flag("regex", node, f"{name} has {kind} pattern, expected an explicit machine grammar")
+
+    def machine_pattern(self, value):
+        if value in self.machine:
+            return True
+        if value.startswith("^") and value.endswith("$"):
+            return value[1:-1] in self.machine
+        if value.startswith(r"\A") and value.endswith(r"\Z"):
+            return value[2:-2] in self.machine
+        return False
+
+
 def schema_depth(value):
     if isinstance(value, dict):
         return 1 + max((schema_depth(child) for child in value.values()), default=0)
@@ -1034,7 +1331,7 @@ def evaluate_mcp(result, policy=None):
     return {"tools": names, "bytes": len(payload), "schema_depth": depth, "findings": findings}
 
 
-def analyze(root=ROOT, *, policy=None, mcp=None, sources=None):
+def analyze(root=ROOT, *, policy=None, mcp=None, sources=None, strict_prose=False):
     root = Path(root)
     audit = Audit(root, policy or load_policy(root))
     audit.index(sources)
@@ -1043,6 +1340,8 @@ def analyze(root=ROOT, *, policy=None, mcp=None, sources=None):
         for node, base, symbol in imports(audit, source):
             target = resolve_target(audit, source, base, symbol)
             check_import(audit, source, node, target)
+        if source.area == "product":
+            ProseGuard(audit, source, strict_prose).check()
     graph = graph_metrics(audit)
     check_forwarding(audit)
     check_dispatch(audit)
@@ -1065,6 +1364,7 @@ def main(argv=None):
     parser.add_argument("--root", type=Path, default=ROOT, help="checkout or seeded source tree")
     parser.add_argument("--json", action="store_true", help="emit all metrics and findings as JSON")
     parser.add_argument("--mcp-json", type=Path, help="complete default tools/list result JSON file")
+    parser.add_argument("--strict-prose", action="store_true", help="treat prose guard warnings as errors")
     options = parser.parse_args(argv)
     try:
         result = None
@@ -1072,7 +1372,7 @@ def main(argv=None):
             result = json.loads(options.mcp_json.read_text(encoding="utf-8"))
             if result is None:
                 raise ValueError("null tools/list result")
-        report = analyze(options.root, mcp=result)
+        report = analyze(options.root, mcp=result, strict_prose=options.strict_prose)
     except (OSError, ValueError, KeyError, RecursionError) as error:
         parser.error(str(error))
     if options.json:

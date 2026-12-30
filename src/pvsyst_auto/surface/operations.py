@@ -8,9 +8,10 @@ from threading import RLock
 
 from .. import domain
 from ..service import (
-    StudyService, approved_owner, cited_restrictions, document_only, document_review, evidence_policy, grid_energy,
-    parent_charges,
+    StudyService, approved_options, approved_owner, cited_restrictions, document_only, document_review,
+    evidence_policy, grid_energy, parent_charges,
 )
+from . import schemas
 from .registry import REGISTRY
 from .schemas import decode_object
 from .workspace import Workspace, digest
@@ -31,17 +32,68 @@ def _accounting(plan, used):
                 remaining_budget=plan.policy.budget - used)
 
 
-def _documents(packet, *, review=None, problem=None):
+def _page_start(cursor, prefix, total):
+    if cursor is None:
+        return 0
+    offset = cursor.removeprefix(prefix)
+    domain.require(offset != cursor and offset.isascii() and offset.isdecimal(), "stale cursor")
+    start = int(offset)
+    domain.require(0 < start < total, "invalid cursor")
+    return start
+
+
+def _block_page(packet, cursor):
+    start = _page_start(cursor, packet.evidence_id + ".", len(packet.blocks))
+    try:
+        return packet.paged_blocks(cursor=cursor)
+    except ValueError:
+        # Only the first block can overflow an empty page. Keep it indivisible
+        # and bound the retry to that block, allowing for JSON escaping.
+        block = packet.blocks[start]
+        byte_limit = 6 * (block.end_utf8 - block.start_utf8) + 4096
+        if byte_limit <= 12288:
+            raise
+        return packet.paged_blocks(cursor=cursor, limit=1, max_bytes=byte_limit)
+
+
+def _inspection_page(packet, view, cursor, detail):
+    selected = view or "blocks"
+    facts = packet.ledger.facts
+    fields = dict(intake_state=packet.intake_state, assurance_level=packet.assurance_level,
+                  coverage=packet.coverage_summary(), disclosure=packet.disclosure_summary())
+    if selected == "facts":
+        prefix = packet.evidence_id + ".facts."
+        total = len(facts)
+        start = _page_start(cursor, prefix, total)
+        end = start + 32
+        fields["facts"] = facts[start:end]
+        following = prefix + str(end) if end < total else None
+    elif selected == "disclosure":
+        domain.require(cursor is None, "disclosure view is not paginated")
+        total, following = len(packet.dispositions), None
+    else:
+        fields["blocks"], following = _block_page(packet, cursor)
+        total = len(packet.blocks)
+    if detail == "full" and selected != "facts":
+        fields["facts"] = facts
+    fields["page"] = dict(view=selected, total=total, next_cursor=following)
+    return fields
+
+
+def _documents(packet, *, review=None, problem=None, view=None, cursor=None, detail="compact"):
     names, policy = evidence_policy(packet)
     holds = cited_restrictions(packet)
     reasons = [hold.code + ": " + hold.remedy for hold in holds.holds]
     if problem:
         reasons.append(problem)
-    details = {}
-    status = "blocked" if problem or holds.prohibits("launch") else "ok"
-    if review:
+    details = _inspection_page(packet, view, cursor, detail)
+    status = "blocked" if problem or packet.intake_state == "blocked" or holds.prohibits("launch") else "ok"
+    if packet.intake_state == "needs_binding" and not problem:
+        status = "ok"
+        reasons.append("Bind documentary evidence before planning.")
+    elif review and status == "ok":
         status = "withheld"
-    elif not problem and document_only(packet):
+    elif not review and not problem and document_only(packet):
         review = document_review(packet, approved_owner(packet), 0)
         if status == "ok":
             status = "withheld"
@@ -50,11 +102,30 @@ def _documents(packet, *, review=None, problem=None):
         details.update(outcome=review, required_evidence=review.required_evidence, permitted_uses=(),
                        message="Document-only review; no launch approval issued.",
                        required_starts=0, budget_used=0, remaining_budget=0, parent_charges=0)
-    objectives = {item.normalized for item in packet.batch.facts if item.field == "objective"}
+    objectives = {item.normalized for item in packet.ledger.facts if item.field == "objective"}
     return _reply(status, scope=packet.scope, evidence_id=packet.evidence_id, authority_id=approved_owner(packet),
                   candidate_ids=names, policy_id=policy, holds=holds, conflicts=packet.conflicts,
                   objective=next(iter(objectives)) if len(objectives) == 1 else None,
-                  facts=packet.batch.facts, remedy="; ".join(dict.fromkeys(reasons)) or None, **details)
+                  remedy="; ".join(dict.fromkeys(reasons)) or None, **details)
+
+
+def _sealed_disclosure(policy):
+    """Project the sealed ledger for integrity-only checks without running the readers."""
+    ledger = policy.ledger
+    status = "unreviewed"
+    if any(item.trusted and item.verdict != "agree" for item in ledger.reviews):
+        status = "disputed"
+    elif policy.reviewed_uses:
+        status = "independently_reviewed"
+    elif ledger.reviews:
+        status = "untrusted"
+    return dict(bundle_id=ledger.bundle_id, claim_set_sha256=ledger.claim_set_sha256,
+                disposition_sha256=ledger.disposition_sha256, disclosure_sha256=policy.disclosure_sha256,
+                claim_count=len({ref for span in ledger.dispositions for ref in span.ref_ids}),
+                background_count=sum(span.kind == "background" for span in ledger.dispositions),
+                unresolved_count=sum(span.kind == "unresolved" for span in ledger.dispositions),
+                review_status=status, granted_uses=policy.granted_uses, reviewed_uses=policy.reviewed_uses,
+                accountable_uses=policy.accountable_uses)
 
 
 def _summary(study):
@@ -93,7 +164,9 @@ def _variant(receipt, offset):
 
 
 class StudyOperations:
-    def __init__(self, service: StudyService, root):
+    def __init__(self, service: StudyService, root, *, reviewer_auth=None):
+        domain.require(reviewer_auth is None or callable(reviewer_auth), "invalid reviewer authentication")
+        self.reviewer_auth = reviewer_auth
         self.service = service
         self.workspace = Workspace(root, service)
         self.lock = RLock()
@@ -133,10 +206,30 @@ class StudyOperations:
                 entries.append(dict(kind=category, identifier=path.name, name=path.name))
         return _reply(entries=tuple(entries))
 
-    def pv_inspect(self, project=None, variant=None, **binding):
-        domain.require(variant is None, "Use an exported study to inspect a saved variant.")
-        packet = self.workspace.inspect(scope=project, **binding)
-        return _documents(packet)
+    def pv_inspect(self, **arguments):
+        request = schemas.Inspect.model_validate(arguments)
+        domain.require(request.variant is None, "Use an exported study to inspect a saved variant.")
+        if request.action == "read":
+            packet = self.workspace.inspect(sources=request.sources, evidence_id=request.evidence_id,
+                                            scope=request.project)
+        else:
+            identity = request.evidence_id
+            submission = request.submission
+            if request.submission_file is not None:
+                raw = self.workspace.submission(request.submission_file, identity)
+                expected = schemas.BindSubmission if request.action == "bind" else schemas.ReviewSubmission
+                submission = expected.model_validate(raw)
+            payload = submission.model_dump(exclude_none=True)
+            if request.action == "bind":
+                packet = self.workspace.bind_evidence(identity, payload)
+            else:
+                trusted, reviewer_id = False, "untrusted-caller"
+                if self.reviewer_auth is not None:
+                    prior = self.workspace.inspect(evidence_id=identity)
+                    trusted, reviewer_id = self.reviewer_auth(payload, prior)
+                    domain.require(type(trusted) is bool, "invalid host review decision")
+                packet = self.workspace.review_evidence(identity, payload, trusted=trusted, reviewer_id=reviewer_id)
+        return _documents(packet, view=request.view, cursor=request.cursor, detail=request.detail)
 
     def pv_component(self, action, kind, model, **binding):
         domain.require(action == "qualify", "Supply an existing PAN or OND for qualification.")
@@ -170,9 +263,11 @@ class StudyOperations:
 
     @staticmethod
     def _stop(packet, authority_id, budget):
+        if packet.intake_state == "needs_binding":
+            return _documents(packet, problem="bind documentary evidence before planning")
         if review := document_review(packet, authority_id, budget):
             return _documents(packet, review=review)
-        owners = {item.fact_id for item in packet.batch.facts if item.field == "authorization"
+        owners = {item.fact_id for item in packet.ledger.facts if item.field == "authorization"
                   and item.applicability == packet.scope and item.condition == "approved"}
         if authority_id not in owners:
             return _documents(packet, problem="cite the exact approved owner authorization fact ID for this case")
@@ -180,13 +275,18 @@ class StudyOperations:
             return _documents(packet)
         return None
 
-    def _preview(self, plan, packet):
+    def _preview(self, plan, packet, *, prior_study=None):
         policy = plan.policy
         prior = parent_charges(plan.baseline)
         remaining = policy.budget - prior
         domain.require(remaining >= 0, "baseline exceeds the authorized budget")
         domain.require(policy.ledger.evidence_id == packet.evidence_id, "incomplete evidence binding")
         self.workspace.save_plan(plan)
+        if not prior_study and (source := self.workspace.promotion_source(plan)):
+            prior_study, _ = self.workspace.study(study_id=source)
+        used = prior_study.adjudication.budget_used if prior_study else prior
+        if prior_study:
+            self.workspace.put("promotions", plan.plan_sha256, prior_study.study_id.encode())
         model = plan.candidates[0].model if len(plan.candidates) == 1 else None
         restrictions = policy.holds | (plan.baseline.holds if plan.baseline else domain.HoldSet(()))
         exclusions = []
@@ -201,7 +301,8 @@ class StudyOperations:
         remedy = "Increase signed start allowance to verify: " + ", ".join(missing) if missing else None
         _, named_policy = evidence_policy(packet)
         return _reply("planned", plan_sha256=plan.plan_sha256, scope=policy.scope, holds=restrictions,
-                      required_starts=min(remaining, len(feasible)), **_accounting(plan, prior),
+                      required_starts=0 if prior_study else min(remaining, len(feasible)),
+                      **_accounting(plan, used),
                       objective=_objective(policy), facts=policy.ledger.facts,
                       message="; ".join(exclusions) or None, remedy=remedy,
                       changes=tuple(asdict(change) for change in policy.changes),
@@ -211,8 +312,28 @@ class StudyOperations:
                       evidence_id=policy.ledger.evidence_id, ledger_id=policy.ledger.ledger_id,
                       required_evidence=policy.required_evidence)
 
+    def _prior_study(self, packet, authority_id, purpose, budget, parent=None, comparison=False,
+                     family=None, changes=None):
+        names = approved_options(packet, purpose=purpose) or ("field",)
+        domain.require(comparison == (len(names) > 1), "preview the complete signed candidate set")
+        prior = self.workspace.prior_study(packet.evidence_id, authority_id=authority_id, purpose=purpose, parent=parent,
+                                           budget=budget + (parent_charges(parent) if comparison else 0),
+                                           candidates=names)
+        if prior:
+            plan = prior.adjudication.plan
+            domain.require(not family or all(item.model.spec.family == family for item in plan.candidates),
+                           "plant family differs from survey")
+            if changes is not None:
+                domain.require(len(changes) == len(plan.policy.changes) and set(changes) == set(plan.policy.changes),
+                               "changes differ from the authorized revision")
+        return prior
+
     def _plan_evidence(self, packet, **request):
         try:
+            if packet.assurance_level == "independently_reviewed" and (prior := self._prior_study(packet, **request)):
+                original = self.workspace.plan(prior.plan_sha256)
+                domain.require(original == prior.adjudication.plan, "prior approval differs from executed study")
+                return self._preview(self.service.reviewed_plan(original, packet), packet, prior_study=prior)
             plan = self.service.plan_evidence(packet, **request)
         except ValueError as error:
             return _documents(packet, problem=str(error))
@@ -298,9 +419,16 @@ class StudyOperations:
             study, _ = self.workspace.study(study_id=self.workspace.get("completed", plan_sha256).decode())
             domain.require(study.plan_sha256 == plan_sha256, "changed completed plan")
         else:
-            execute = self.service.run_variant if unchanged else self.service.execute_plan
-            result = execute(plan, plan_sha256=plan_sha256)
-            study = self.workspace.store(self.service.export_study(result))
+            identity = None if unchanged else self.workspace.promotion_source(plan)
+            if identity:
+                _, archive = self.workspace.study(study_id=identity)
+                study = self.workspace.store(self.service.promote_archive(archive, plan), index_runs=False)
+            else:
+                execute = self.service.run_variant if unchanged else self.service.execute_plan
+                result = execute(plan, plan_sha256=plan_sha256)
+                study = self.workspace.store(self.service.export_study(result))
+            if not unchanged:
+                self.workspace.index_execution(study)
             self.workspace.put("completed", plan_sha256, study.study_id.encode())
         if not unchanged and not plan.baseline and len(plan.candidates) == len(study.adjudication.receipts) == 1:
             receipt = study.adjudication.receipts[0].receipt
@@ -345,10 +473,14 @@ class StudyOperations:
         archive = self.workspace.read(artifact)
         study = self.service.read_archive(archive)
         if mode == "integrity":
-            return _reply(message="ZIP integrity verified", **_summary(study))
+            dimensions = dict(archive_integrity="passed", source_anchors="not_checked",
+                              machine_reconstruction="not_checked", documentary_review="not_checked",
+                              engineering_recomputation="not_checked", native_replay="not_requested")
+            return _reply(message="ZIP integrity verified", verification=dimensions,
+                          disclosure=_sealed_disclosure(study.adjudication.plan.policy), **_summary(study))
         if mode in ("replay", "plan_replay"):
             return self._plan_replay(study, artifact, archive, mode, options)
-        self.service.verify_study(archive, replay=False)
+        report = self.service.verify_study(archive, replay=False)
         if mode == "reference":
             other = self.workspace.read(options["reference"])
             self.service.verify_study(other, replay=False)
@@ -356,7 +488,8 @@ class StudyOperations:
             actual = self.service.get_results(study)
             domain.require(tuple(item.readback for item in actual) == tuple(item.readback for item in expected),
                            "reference interval observations differ")
-        return dict(_decision(study), message="Independent evidence audit passed")
+        return dict(_decision(study), message="Independent evidence audit passed",
+                    verification=report["verification"], disclosure=report["disclosure"])
 
     def _plan_replay(self, study, artifact, archive, mode, options):
         runs = tuple(item.run_id for item in self.service.get_results(study))
@@ -393,8 +526,16 @@ class StudyOperations:
             reservation.parent.mkdir(parents=True, exist_ok=True)
             with reservation.open("xb") as handle:
                 handle.write(identity.encode())
-            self.service.verify_study(archive, replay=True)
+            report = self.service.verify_study(archive, replay=True)
             self.workspace.store(archive, index_runs=False)
+            self.workspace.bind("replay-reports", identity, study_id=study.study_id,
+                                verification=report["verification"], disclosure=report["disclosure"])
             self.workspace.put("completed", identity, study.study_id.encode())
-        domain.require(self.workspace.get("completed", identity) == study.study_id.encode(), "replay request mismatch")
-        return dict(_decision(study, job_id=job), message="Exact hourly replay verified")
+        else:
+            domain.require(self.workspace.get("completed", identity) == study.study_id.encode(), "replay request mismatch")
+            report = decode_object(self.workspace.get("replay-reports", identity))
+            domain.require(report["study_id"] == study.study_id, "replay report mismatch")
+            for key in ("granted_uses", "reviewed_uses", "accountable_uses"):
+                report["disclosure"][key] = tuple(report["disclosure"][key])
+        return dict(_decision(study, job_id=job), message="Exact hourly replay verified",
+                    verification=report["verification"], disclosure=report["disclosure"])

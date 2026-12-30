@@ -36,9 +36,9 @@
       "status": "verified",
       "gate": "W4: Original documents, revision selection, qualified ratings and opposing string and settlement citations.",
       "evidence": [
-        "tests/unit/intake/test_intake_extract.py::DocumentSchemaTests::test_qualified_stc_keeps_the_full_condition_and_rejects_mixed_conditions",
+        "tests/unit/core/test_invariants.py::DocumentRegressionTests::test_missing_stc_cell_cannot_borrow_a_sibling_or_noct_value",
         "tests/unit/modeling/test_ground.py::ReconciliationTests::test_explicit_revision_not_lexical_or_input_order",
-        "tests/unit/intake/test_blind_doc_regressions.py::OperatingEvidenceTests::test_isolation_and_exclusive_contracts_preserve_opposing_citations",
+        "tests/unit/modeling/test_reconcile_adversarial.py::ReconciliationTests::test_installed_is_not_energized_and_opposing_states_keep_exact_citations",
         "tests/unit/modeling/test_reconcile_adversarial.py::ReconciliationTests::test_settlement_boundary_and_deduction_disputes_are_scoped_and_nonwaivable"
       ]
     },

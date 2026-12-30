@@ -5,7 +5,7 @@ import json
 from typing import Literal
 
 from .evidence import ISOLATED, EvidenceLedger
-from .values import Digest, HoldSet, Value, Version, distinct, fingerprint, finite_number, require
+from .values import Digest, HoldSet, Use, Value, Version, distinct, fingerprint, finite_number, require
 
 
 Variable = Literal["E_Grid", "EOutInv", "EArray", "IL_Imax", "IL_Pmax", "EGrdLim", "WindVel", "GlobInc", "T_Amb"]
@@ -226,6 +226,8 @@ class ZeroLossBasis(Value):
 
 @dataclass(frozen=True, slots=True)
 class ConstraintPolicy(Value):
+    wire_defaults = frozenset(("granted_uses", "reviewed_uses", "accountable_uses", "disclosure_sha256"))
+
     ledger: EvidenceLedger
     locked_fields: tuple[ChangeField, ...]
     changes: tuple[AuthorizedChange, ...]
@@ -234,6 +236,10 @@ class ConstraintPolicy(Value):
     allowed_candidates: tuple[str, ...]
     zero_loss_comparison_basis: ZeroLossBasis | None
     holds: HoldSet
+    granted_uses: tuple[Use, ...] = ()
+    reviewed_uses: tuple[Use, ...] = ()
+    accountable_uses: tuple[Use, ...] = ()
+    disclosure_sha256: Digest | None = None
     schema_version: Literal[1] = field(default=1, kw_only=True)
 
     @property
@@ -242,6 +248,7 @@ class ConstraintPolicy(Value):
 
     def _check(self):
         self.holds.includes(self.ledger.holds)
+        self._check_permissions()
         distinct(self.locked_fields, "locked fields", required=False)
         distinct(((change.key, change.change_sha256 if change.key == "wiring" else None)
                   for change in self.changes), "changes", required=False)
@@ -262,6 +269,26 @@ class ConstraintPolicy(Value):
             fact = self.ledger.cite(citation, "zero_loss_comparison_basis")
             require(fact.applicability == self.scope and all(link.fact_id != citation
                     for link in self.ledger.derivations), "independent zero-loss authority required")
+
+    def _check_permissions(self):
+        distinct(self.granted_uses, "granted uses", required=False)
+        distinct(self.reviewed_uses, "reviewed uses", required=False)
+        distinct(self.accountable_uses, "accountable uses", required=False)
+        granted = set(self.granted_uses)
+        require(set(self.accountable_uses) <= granted, "accountability outside grant")
+        require(set(self.reviewed_uses) <= granted, "review outside grant")
+        require(set(self.reviewed_uses) <= self.ledger.trusted_uses, "untrusted review")
+        if self.ledger.grants:
+            issued = {item.instrument_id for item in self.ledger.instruments
+                      if item.signed and item.state == "issued" and item.project_id == self.scope}
+            authorized = set()
+            for claim in self.ledger.active_grants:
+                if (claim.disposition == "grant" and claim.instrument_id in issued
+                        and claim.project_id == self.scope and claim.purpose == self.ledger.purpose
+                        and (not claim.candidates or set(claim.candidates) == set(self.allowed_candidates))
+                        and (claim.start_limit is None or self.budget <= claim.start_limit)):
+                    authorized.update(claim.granted_uses)
+            require(granted <= authorized, "missing applicable positive grant")
 
 
 @dataclass(frozen=True, slots=True)

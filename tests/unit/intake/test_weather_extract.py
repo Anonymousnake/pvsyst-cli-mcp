@@ -3,26 +3,37 @@
 from datetime import datetime, timezone
 from decimal import Inexact, localcontext
 from hashlib import sha256
+import os
+from pathlib import Path
+import sys
 import unittest
+
+# Direct isolated unittest discovery otherwise finds a system wheel before this checkout.
+if not __package__ and sys.flags.isolated and os.environ.get('PVSYST_TEST_INSTALLED') != '1':
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'src'))
 
 from pvsyst_auto.domain import LoadSeries, WeatherSeries
 from pvsyst_auto.intake.weather import extract_load, extract_weather, extract_weather_legend
 
 
 class WeatherExtractionTests(unittest.TestCase):
-    def test_prose_declarations_cannot_contradict_an_explicit_channel_legend(self):
-        text = ("Station code: Balsa-8. UTC offset UTC-04:00.\n"
-                "Channel legend: clock=interval start; post=station ID; light=GHI W/m2; "
-                "dry=ambient degC; vane=wind m/s; sky=DHI W/m2.\n"
-                "WindVel (m/s) is mapped. DHI (W/m²) is provided.")
-        legend = extract_weather_legend(text.encode())
+    def test_sentence_legends_and_ambiguous_mapping_rows_are_rejected(self):
+        text = (b"station_id,utc_offset_minutes,column,role,unit\n"
+                b"Balsa-8,-240,clock,timestamp,\nBalsa-8,-240,post,station,\n"
+                b"Balsa-8,-240,light,ghi,W/m2\nBalsa-8,-240,dry,temperature,degC\n"
+                b"Balsa-8,-240,vane,wind,m/s\nBalsa-8,-240,sky,dhi,W/m2")
+        legend = extract_weather_legend(text)
         data = b"post,dry,clock,light,sky,vane\nBalsa-8,8,2027-04-01 10:00,125,3,0"
         series = extract_weather(data, utc_offset_minutes=-240, cadence_seconds=3600, channel_legend=legend)
         self.assertEqual((series.wind_m_s, series.dhi_w_m2), ((0,), (3,)))
-        for before, after in (("(m/s)", "(knots)"), ("is mapped", "omitted"), ("(W/m²)", "(Wh/m²)"),
-                              ("is provided", "is not provided")):
+        for before, after in ((b"m/s", b"knots"), (b"dhi", b"ghi"), (b"sky", b"DRY"),
+                              (b"-240", b"-210"), (b"Balsa-8", b"Balsa-7"), (b"timestamp,", b"timestamp,s")):
             with self.subTest(after=after), self.assertRaises(ValueError):
-                extract_weather_legend(text.replace(before, after).encode())
+                extract_weather_legend(text.replace(before, after, 1))
+        for prose in (b"Station code: Balsa-8. UTC offset UTC-04:00.",
+                      text + b"\nWindVel (m/s) is mapped. DHI (W/m2) is provided."):
+            with self.assertRaises(ValueError):
+                extract_weather_legend(prose)
 
     def test_channel_legends_cannot_erase_a_custom_heading_unit_or_station_requirement(self):
         for heading in ('X7 [kW]', 'X7_kW', 'X7 (Wh/m2)'):
@@ -48,10 +59,11 @@ class WeatherExtractionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'station_id'):
                 extract_weather(invalid, utc_offset_minutes=0, cadence_seconds=3600)
 
-    def test_instruction_legend_binds_reordered_channels_by_name_only(self):
-        text = (b'Station ID Ridge-9 belongs to zone five.\nUTC offset -210 minutes.\n'
-                b'record_time = interval start YYYY-MM-DD HH:MM; Q2 = horizontal global W/m2; '
-                b'Q4 = horizontal diffuse W/m2; Q1 = ambient degC; Q3 = wind m/s; station_id = station ID.')
+    def test_structured_legend_binds_reordered_channels_by_name_only(self):
+        text = (b"station_id,utc_offset_minutes,column,role,unit\n"
+                b"Ridge-9,-210,record_time,timestamp,\nRidge-9,-210,Q2,ghi,W/m2\n"
+                b"Ridge-9,-210,Q4,dhi,W/m2\nRidge-9,-210,Q1,temperature,degC\n"
+                b"Ridge-9,-210,Q3,wind,m/s\nRidge-9,-210,station_id,station,")
         data = b'Q1,Q3,station_id,Q4,record_time,Q2\n-2,3.5,Ridge-9,25,2024-03-01 10:00,200'
         legend = extract_weather_legend(text)
         self.assertEqual(legend.source_sha256, sha256(text).hexdigest())

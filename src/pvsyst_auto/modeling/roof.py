@@ -2,15 +2,14 @@
 
 from dataclasses import dataclass
 import math
-import re
 import sys
-from typing import Literal
-import unicodedata
+from typing import Literal, get_args
 
 from pvsyst_auto.domain import (
     ConstraintPolicy, EvidenceLedger, Hold, HoldSet, InstalledWiring, ParentLineage, Plane, ProjectSpec,
     fingerprint, require,
 )
+from pvsyst_auto.domain.values import HoldCode
 
 
 Polygon = tuple[tuple[float, float], ...]
@@ -197,26 +196,24 @@ def cluster_roof_orientations(
     return tuple(sorted(tuple(sorted(planes[index].plane_id for index in group[0])) for group in groups))
 
 
-_NEGATIVE_AUTHORITY = re.compile(
-    r"\b(?:denied|refused|revoked|rejected|unauthori[sz]ed|no authori[sz]ation|"
-    r"not (?:approved|authori[sz]ed|permitted))\b(?! for construction)|"
-    r"\u672a\u83b7?\u6388\u6743|\u672a\u6279\u51c6|\u62d2\u7edd\u6388\u6743"
-)
-
-
-def _credible_reference(fact):
-    for value in (fact.normalized, fact.raw):
-        text = " ".join(unicodedata.normalize("NFKC", value).casefold().split()).strip(" .!\u3002\uff01")
-        if not text.isprintable() or not any(char.isalnum() for char in text):
-            return False
-        if text in {"n/a", "none", "null", "unknown", "tbd", "not provided", "\u672a\u63d0\u4f9b", "\u5f85\u786e\u8ba4"}:
-            return False
-        if fact.field != "roof_section":
-            if text in {"true", "false", "yes", "no", "\u662f", "\u5426"} or not any(char.isalpha() for char in text):
-                return False
-            if _NEGATIVE_AUTHORITY.search(text):
-                return False
-    return True
+def _typed_restriction_holds(ledger, plane_id):
+    holds = []
+    for claim in ledger.active_restrictions:
+        if claim.subject not in (plane_id, ledger.scope):
+            continue
+        if claim.scope not in ("plane", "project"):
+            continue
+        uses = tuple(use for use in claim.prohibited_uses if use in ("launch", "compare", "recommend", "construct", "quote"))
+        if uses:
+            code = claim.code if claim.code in get_args(HoldCode) else "unresolved_conflict"
+            try:
+                hold = Hold(code, plane_id, claim.scope, uses, (claim.claim_id,),
+                            "Resolve the active typed roof restriction.")
+            except ValueError:
+                hold = Hold("unresolved_conflict", plane_id, claim.scope, uses,
+                            (claim.claim_id,), "Resolve the active typed roof restriction.")
+            holds.append(hold)
+    return tuple(holds)
 
 
 def _section_holds(ledger, plane_id, geometry_id, citation):
@@ -226,28 +223,34 @@ def _section_holds(ledger, plane_id, geometry_id, citation):
     if citation in ledger.resolved_ids:
         fact = ledger.cite(citation, "roof_section", "study_only_authority")
     remedy = f"Document roof section {plane_id} at geometry revision {geometry.revision}"
-    if (fact is None or fact.applicability != plane_id or fact.revision != geometry.revision
-            or not _credible_reference(fact)
-            or fact.field == "study_only_authority" and citation not in ledger.authority_ids):
+    valid = (fact is not None and fact.applicability == plane_id
+             and fact.revision == geometry.revision)
+    if fact is not None and fact.field == "study_only_authority":
+        valid = valid and fact.fact_id in ledger.authority_ids
+    if not valid:
         evidence = (geometry.fact_id,) if fact is None else (geometry.fact_id, fact.fact_id)
         return (Hold("roof_authority_missing", plane_id, "plane",
                      ("launch", "compare", "recommend", "construct", "quote"), evidence,
                      remedy + " or cite explicit study-only authority for that plane and revision"),)
     if fact.field == "roof_section":
-        return ()
+        return _typed_restriction_holds(ledger, plane_id)
     restrictions = (
         ("sensitivity_only", ("recommend", "construct", "quote")),
         ("recommendation_restricted", ("recommend",)),
         ("construction_restricted", ("construct",)),
         ("quotation_restricted", ("quote",)),
     )
-    evidence = tuple(item.fact_id for item in ledger.facts if item.fact_id in ledger.resolved_ids
-                     and item.field == "geometry" and item.applicability == plane_id and item.revision == fact.revision
-                     and (not fact.model_column.startswith("candidate=") or item.model_column == fact.model_column
+    evidence = tuple(item.fact_id for item in ledger.facts
+                     if item.fact_id in ledger.resolved_ids
+                     and item.field == "geometry" and item.applicability == plane_id
+                     and item.revision == fact.revision
+                     and (not fact.model_column.startswith("candidate=")
+                          or item.model_column == fact.model_column
                           or not item.model_column.startswith("candidate=")))
     require(geometry_id in evidence, "study permission belongs to another candidate")
-    return tuple(Hold(code, plane_id, "plane", uses, (*evidence, fact.fact_id), remedy)
-                 for code, uses in restrictions)
+    typed = tuple(Hold(code, plane_id, "plane", uses, (*evidence, fact.fact_id), remedy)
+                  for code, uses in restrictions)
+    return typed + _typed_restriction_holds(ledger, plane_id)
 
 
 def roof_holds(ledger: EvidenceLedger, planes: tuple[Plane, ...]) -> HoldSet:
@@ -319,8 +322,8 @@ def _revision_authority(parent, child, policy):
     previous = (parent.wiring.supporting_fact_ids if type(parent.wiring) is InstalledWiring
                 else parent.wiring.authorization_ids)
     eligible = set(child.wiring.authorization_ids).difference(previous)
-    changes = [change for change in policy.changes if _credible_reference(
-        child.ledger.cite(change.authorization_id, "authorization"))]
+    changes = tuple(change for change in policy.changes
+                    if change.authorization_id in child.ledger.authority_ids)
     require(any(change.key == "wiring" and change.authorization_id in eligible
                 and change.change_sha256 == child.wiring.topology.topology_id for change in changes),
             "separately authorize the exact child topology")

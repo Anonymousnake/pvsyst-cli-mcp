@@ -160,7 +160,7 @@ class WorkflowTests(unittest.TestCase):
         pdf = commands(self.ci["pdf"])
         self.assertIn("[pdf]", pdf)
         self.assertIn("pypdf.PdfReader", pdf)
-        self.assertIn("--focus tests.unit.intake.test_intake_extract", pdf)
+        self.assertIn("--focus tests.unit.intake.test_readers_pure", pdf)
         self.assertCountEqual(re.findall(r"[\w-]+", self.ci["assemble"]["needs"]),
                               ["build-wheels", "sdist-check", "offline", "pdf"])
 

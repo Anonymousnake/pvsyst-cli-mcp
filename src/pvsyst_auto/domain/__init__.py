@@ -2,9 +2,17 @@
 
 import json
 
+from .claims import (
+    Anchor, AssuranceLevel, BlockDisposition, BlockDispositionKind, ClaimDisposition, DeltaOp,
+    DeltaOpKind, DiagnosticCode, ExtractionGap, FactContext, GrantClaim, Instrument, InstrumentRole,
+    InstrumentState, IntakeState, MeterScope, OptionDeltaSpec, RestrictionClaim, ReviewAttestation,
+    ReviewMethod, ReviewVerdict, SettlementScope, Socket, SourceBlock, SourceDocument, TariffBand,
+    TypedDiagnostic, VerificationDimensions, VerifyState,
+)
 from .evidence import (
     FIELD_SPECS, CandidateFact, ConflictRecord, Derivation, EvidenceChoice, EvidenceInput,
-    EvidenceLedger, ExtractionBatch, FieldSpec, Source,
+    EvidenceLedger, ExtractionBatch, FieldSpec, GridInterval, GridLimit, Source,
+    conflicting_grid_intervals, grid_conflicts, unbound_controllers, uncovered_controller_intervals,
 )
 from .execution import (
     Attempt, Dependency, IntervalReadback, IntervalSeries, LossObservation, NativeExecutionPlan,
@@ -18,9 +26,9 @@ from .physical import (
 )
 from .study import (
     Adjudication, Asset, CandidatePlan, NeedsVerification, ReceiptBinding, Recommended, SealedRequest,
-    Settlement, StudyArtifact, StudyPlan, Tie, Withheld,
+    Settlement, StudyArtifact, StudyPlan, Tie, Withheld, effective_permitted_uses, review_lineage_compatible,
 )
-from .values import Hold, HoldSet, Use, canonical_bytes, decode_value, fingerprint, require
+from .values import Digest, Hold, HoldSet, Purpose, Scope, Use, canonical_bytes, decode_value, fingerprint, require
 
 
 RECORD_TYPES = (EvidenceLedger, ProjectSpec, ConstraintPolicy, ModelPlan, NativeReceipt, Adjudication, StudyArtifact)
@@ -39,13 +47,14 @@ def _unique_object(pairs):
     return result
 
 
-def decode_record(payload: bytes):
+def decode_record(payload: bytes, *, trusted_reviews: tuple[ReviewAttestation, ...] = ()):
+    """Only accept trusted attestations independently authenticated by the host."""
     require(type(payload) is bytes, "expected UTF-8 bytes")
     data = json.loads(payload.decode("utf-8"), object_pairs_hook=_unique_object)
     require(type(data) is dict, "expected record object")
     for record_type in RECORD_TYPES:
         if record_type.__name__ == data.get("type"):
-            return decode_value(record_type, data)
+            return decode_value(record_type, data, authenticated=trusted_reviews)
     raise ValueError("unknown record tag")
 
 
@@ -60,4 +69,12 @@ __all__ = (
     "Asset", "CandidatePlan", "NeedsVerification", "ReceiptBinding", "Recommended", "SealedRequest",
     "Settlement", "StudyPlan", "Tie", "Withheld", "Hold", "HoldSet", "Use",
     "ExtractionBatch", "LoadSeries", "NativeComponentSnapshot", "NativeField", "WeatherSeries",
+    "Anchor", "AssuranceLevel", "BlockDisposition", "BlockDispositionKind", "ClaimDisposition",
+    "DeltaOp", "DeltaOpKind", "DiagnosticCode", "ExtractionGap", "FactContext", "GrantClaim",
+    "Instrument", "InstrumentRole", "InstrumentState", "IntakeState", "MeterScope", "OptionDeltaSpec",
+    "RestrictionClaim", "ReviewAttestation", "ReviewMethod", "ReviewVerdict", "SettlementScope",
+    "Socket", "SourceBlock", "SourceDocument", "TariffBand", "TypedDiagnostic", "VerificationDimensions",
+    "VerifyState", "Digest", "Purpose", "Scope", "GridInterval", "GridLimit", "conflicting_grid_intervals",
+    "grid_conflicts", "unbound_controllers", "uncovered_controller_intervals", "effective_permitted_uses",
+    "review_lineage_compatible",
 )

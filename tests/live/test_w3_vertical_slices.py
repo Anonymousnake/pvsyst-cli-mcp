@@ -18,6 +18,7 @@ from pvsyst_auto.decision import TariffSchedule
 from pvsyst_auto.delivery.integrity import verify_archive
 from pvsyst_auto.native.cli import PVsystCLI
 from pvsyst_auto.native.engine import WindowsEngine
+from tests.support import plant
 from tests.support.plant import components, documents
 
 
@@ -81,6 +82,8 @@ class VerticalSliceTests(unittest.TestCase):
         print(f"{model.spec.family} {tilt} deg: {math.fsum(grid):.6f} kWh, AC excess {excess} h", flush=True)
 
     def export_and_replay(self, result):
+        self.assertEqual(result.outcome, domain.Withheld(("independent_review_required",)))
+        self.assertEqual(result.permitted_uses, ("compare",))
         original = tuple(self.launched)
         archive = self.service.export_study(result)
         self.assertEqual(tuple(self.launched), original)
@@ -93,6 +96,11 @@ class VerticalSliceTests(unittest.TestCase):
         independent = build_service(WindowsEngine(self.executable, receiver))
         report = independent.verify_study(archive, replay=True)
         self.assertTrue(report["verified"] and report["replayed"])
+        self.assertEqual(report["verification"], dict(
+            archive_integrity="passed", source_anchors="passed", machine_reconstruction="passed",
+            documentary_review="unreviewed", engineering_recomputation="passed", native_replay="passed"))
+        self.assertEqual(report["disclosure"]["review_status"], "unreviewed")
+        self.assertEqual(report["disclosure"]["bundle_id"], result.plan.policy.ledger.bundle_id)
         self.assertEqual(report["replay_parity"], "0.0000%")
         self.assertEqual(set(report["holds"]), {hold.code for hold in result.holds.holds})
         self.assertIsNone(report["selected_id"])
@@ -105,7 +113,11 @@ class VerticalSliceTests(unittest.TestCase):
         return archive
 
     def test_as_built_ground_and_authorized_tilt_revision(self):
-        packet = self.service.inspect(self.scope, documents())
+        authorization = ("Acquire the installed field. Retain wiring and revise South from 18 to 20 degrees. "
+                         "Authorize launch, comparison, recommendation, construction and quotation for E_Grid.")
+        originals = documents(authorization=authorization)
+        packet = plant.bound_inspection(self.scope, originals)
+        self.assertEqual(packet.assurance_level, "operator_interpreted")
         prepared = components(self.service, packet)
         plan = self.service.plan_design(packet, prepared, purpose="as_built", mapped_wind=True)
         base = self.service.execute_plan(plan, plan_sha256=plan.plan_sha256)
@@ -113,7 +125,8 @@ class VerticalSliceTests(unittest.TestCase):
         self.assertIsInstance(parent.execution.model.spec.wiring, domain.InstalledWiring)
         self.check_receipt(parent, devices=54, tilt=18)
         spec = parent.execution.model.spec
-        child = self.service.inspect(self.scope, documents(parent=spec))
+        child = plant.bound_inspection(self.scope, originals, parent=parent, objective="E_Grid")
+        self.assertEqual(child.deltas[0].base_ref, parent.run_id)
         revision = self.service.plan_revision(child, prepared, parent=parent, budget=2, mapped_wind=True)
         result = self.service.execute_plan(revision, plan_sha256=revision.plan_sha256)
         previous, revised = self.service.get_results(result)
@@ -126,7 +139,8 @@ class VerticalSliceTests(unittest.TestCase):
         self.export_and_replay(result)
 
     def test_new_commercial_roof_and_tariff_only_reprice(self):
-        packet = self.service.inspect(self.scope, documents(roof=True))
+        packet = plant.bound_inspection(self.scope, documents(roof=True), roof=True)
+        self.assertEqual(packet.assurance_level, "operator_interpreted")
         plan = self.service.plan_design(packet, components(self.service, packet))
         result = self.service.execute_plan(plan, plan_sha256=plan.plan_sha256)
         receipt, = self.service.get_results(result)
@@ -145,6 +159,18 @@ class VerticalSliceTests(unittest.TestCase):
                           "NModInWidth=18", "DOrigine=0.000000,0.000000,8.000000"):
                 self.assertIn(token, scene)
         study = verify_archive(archive)
+        review = self.service.review_inspection(packet, plant.review_payload(packet), trusted=True,
+                                                reviewer_id="roof-engineer")
+        reviewed = self.service.re_adjudicate_after_review(study, review)
+        self.assertEqual(reviewed.adjudication.receipts, result.receipts)
+        self.assertEqual(reviewed.adjudication.outcome,
+                         domain.Withheld(("comparison_reference_required: no verified margin",)))
+        self.assertEqual(reviewed.adjudication.permitted_uses, ("compare",))
+        audit = self.service.verify_study(self.service.export_study(reviewed), replay=False)
+        self.assertEqual(audit["verification"], dict(
+            archive_integrity="passed", source_anchors="passed", machine_reconstruction="passed",
+            documentary_review="passed", engineering_recomputation="passed", native_replay="not_requested"))
+        self.assertEqual(audit["disclosure"], review.disclosure_summary())
         with patch.object(WindowsEngine, "convert", side_effect=AssertionError("unexpected weather conversion")):
             repriced = self.service.reprice(study, TariffSchedule("USD", -420, 0.18, 0.12))
         self.assertEqual(len(self.launched), 2)

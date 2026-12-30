@@ -1,8 +1,8 @@
 """Canonical handover documents. The sealed study is the only recovery root."""
 
 from bisect import bisect_left
+from decimal import Decimal
 from hashlib import sha256
-import json
 import re
 import unicodedata
 
@@ -79,34 +79,43 @@ def _check_native(receipt: NativeReceipt, members: dict[str, Asset]) -> None:
             "missing native result: include each recorded run's output")
 
 
-def _package(views: ReportViews, digests: dict[str, str]) -> bytes:
+def _projection(views: ReportViews) -> dict:
     decision = views.decision
-    manifest = {
+    return {
         "schema_version": 1, "study_id": decision.study_id, "plan_sha256": decision.plan_sha256,
-        "evidence_id": views.evidence.evidence_id, "scope": decision.scope,
-        **decision.metrics(), "required_evidence": decision.required_evidence,
-        "outcome": json.loads(canonical_bytes(decision.outcome)), "permitted_uses": decision.permitted_uses,
-        "holds": json.loads(canonical_bytes(decision.holds)), "study": STUDY,
+        "evidence_id": views.evidence.evidence_id, "scope": decision.scope, "purpose": decision.purpose,
+        **decision.metrics(), **decision.disclosure(), "required_evidence": decision.required_evidence,
+        "outcome": decision.outcome, "holds": decision.holds, "study": STUDY,
         "candidates": [dict(candidate_id=item.candidate_id, model_id=item.model_id, feasible=item.feasible,
-                            run_id=item.run_id, holds=json.loads(canonical_bytes(item.holds)))
-                       for item in views.candidates],
+                            run_id=item.run_id, holds=item.holds) for item in views.candidates],
         "runs": [dict(candidate_id=run.candidate_id, run_id=run.run_id, grid_kwh=run.grid_kwh,
-                      settlement=json.loads(canonical_bytes(run.settlement)) if run.settlement else None,
-                      holds=json.loads(canonical_bytes(run.receipt.holds)),
-                      loss_totals=json.loads(canonical_bytes(run.receipt.readback.loss_totals)),
+                      grid_delta_kwh=run.grid_delta_kwh, settlement=run.settlement,
+                      amount_delta_minor=run.amount_delta_minor, incremental_npv_delta_minor=run.incremental_npv_delta_minor,
+                      holds=run.receipt.holds, loss_totals=run.receipt.readback.loss_totals,
                       receipt=f"runs/{run.run_id}/receipt.json") for run in views.runs],
-        "files": digests,
     }
-    return json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
-                      allow_nan=False).encode("utf-8")
+
+
+def _projection_bytes(value) -> bytes:
+    """Extend canonical domain JSON with ordered report rows and exact decimal totals."""
+    if isinstance(value, Decimal):
+        require(value.is_finite(), "non-finite reported quantity")
+        return str(value).encode("ascii")
+    if isinstance(value, dict):
+        items = (canonical_bytes(key) + b":" + _projection_bytes(value[key]) for key in sorted(value))
+        return b"{" + b",".join(items) + b"}"
+    if isinstance(value, list):
+        return b"[" + b",".join(map(_projection_bytes, value)) + b"]"
+    return canonical_bytes(value)
 
 
 def documents(artifact: StudyArtifact) -> dict[str, bytes]:
     views = build_views(artifact)
     _check_assets(artifact, views)
+    projection = _projection(views)
     members = {
         STUDY: encode_record(artifact),
-        "decision.json": encode_record(artifact.adjudication),
+        "decision.json": _projection_bytes({**projection, "adjudication": artifact.adjudication}),
         "decision.md": render_views(views).encode("utf-8"),
         "decision.csv": render_csv(views),
     }
@@ -115,7 +124,7 @@ def documents(artifact: StudyArtifact) -> dict[str, bytes]:
     digests = {asset.name: asset.sha256 for asset in artifact.assets}
     check_names((*members, "package.json", "SHA256SUMS", *digests))
     digests.update((name, sha256(data).hexdigest()) for name, data in members.items())
-    members["package.json"] = _package(views, digests)
+    members["package.json"] = _projection_bytes({**projection, "files": digests})
     digests["package.json"] = sha256(members["package.json"]).hexdigest()
     members["SHA256SUMS"] = "".join(f"{digest}  {name}\n" for name, digest in sorted(digests.items())).encode()
     return members

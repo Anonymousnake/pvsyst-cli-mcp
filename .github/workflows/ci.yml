@@ -190,7 +190,7 @@ jobs:
           python -I -m pip --isolated install --no-cache-dir "${wheels[0]}[pdf]"
           python -I -m pip check
           python -I -c "import pypdf; assert pypdf.PdfReader.__module__.startswith('pypdf.'); print(pypdf.__version__)"
-          python -I -X utf8 scripts/run_tests.py --suite unit --workers 1 --focus tests.unit.intake.test_intake_extract
+          python -I -X utf8 scripts/run_tests.py --suite unit --workers 1 --focus tests.unit.intake.test_readers_pure
 
   assemble:
     name: Assemble and validate core distributions

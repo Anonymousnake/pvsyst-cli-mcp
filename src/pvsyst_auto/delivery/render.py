@@ -14,7 +14,7 @@ def _summary(views: ReportViews):
     fields = {
         "outcome": type(outcome).__name__, "scope": decision.scope, "purpose": decision.purpose,
         **decision.metrics(),
-        "permitted_uses": decision.permitted_uses, "required_evidence": decision.required_evidence,
+        **decision.disclosure(), "required_evidence": decision.required_evidence,
         "study_id": decision.study_id,
     }
     if isinstance(outcome, Recommended):
@@ -55,7 +55,8 @@ def _sections(views: ReportViews):
     yield "Runs", [
         dict(role="baseline" if run.candidate_id is None else "candidate", candidate_id=run.candidate_id,
              run_id=run.run_id, result_sha256=run.receipt.result_sha256,
-             interval_count=run.receipt.execution.output.interval_count, grid_kwh=run.grid_kwh)
+             interval_count=run.receipt.execution.output.interval_count, grid_kwh=run.grid_kwh,
+             grid_delta_kwh=run.grid_delta_kwh)
         for run in views.runs
     ]
     yield "Attempts", [
@@ -69,7 +70,8 @@ def _sections(views: ReportViews):
     ]
     yield "Settlement", [
         dict(candidate_id=run.candidate_id, run_id=run.run_id, amount_minor=run.settlement.amount_minor,
-             incremental_npv_minor=run.settlement.incremental_npv_minor, currency=run.settlement.currency,
+             amount_delta_minor=run.amount_delta_minor, incremental_npv_minor=run.settlement.incremental_npv_minor,
+             incremental_npv_delta_minor=run.incremental_npv_delta_minor, currency=run.settlement.currency,
              tariff_sha256=run.settlement.tariff_sha256, settlement_version=run.settlement.settlement_version)
         for run in views.runs if run.settlement is not None
     ]

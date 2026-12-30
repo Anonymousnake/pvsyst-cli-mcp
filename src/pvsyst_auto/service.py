@@ -10,13 +10,16 @@ from zipfile import ZipFile
 from . import decision, domain
 from .delivery.archive import build_archive
 from .delivery.integrity import verify_archive
-from .intake.packet import Document, Inspection, Station, inspect_documents
+from .intake.packet import (
+    Document, Inspection, Station, apply_review, bind_submission, inspect_documents, reconstruct_inspection,
+)
 from .intake.weather import extract_load
-from .modeling.project import approval, placement, solve
+from .modeling.project import _HardInfeasible, approval, placement, refresh_plan_with_review, solve
 from .native.session import NativeProvider, compile_native_plan, decode_component
 from .verify import (
     approved_options, check_approval, check_budget, check_documents, check_grid_authority, combined_policy,
-    document_holds as cited_restrictions, grid_energy, loss_terms, model_geometry, project_context, schedule_for,
+    component_kind, component_pair, document_holds as cited_restrictions, grid_energy, inspection_policy,
+    loss_terms, model_geometry, project_context, schedule_for,
     verify_study as audit_study,
 )
 
@@ -32,7 +35,7 @@ def evidence_policy(packet):
 
 
 def approved_owner(packet):
-    owners = [item for item in packet.batch.facts if item.field == "authorization" and item.condition == "approved"
+    owners = [item for item in packet.ledger.facts if item.field == "authorization" and item.condition == "approved"
               and item.applicability == packet.scope]
     if len({item.normalized for item in owners}) == 1:
         return min(item.fact_id for item in owners)
@@ -40,8 +43,10 @@ def approved_owner(packet):
 
 
 def document_only(packet):
+    if any(grant.start_limit == 0 for grant in packet.ledger.active_grants):
+        return True
     return any(item.field == "start_limit" and item.normalized == 0 and item.applicability == packet.scope
-               for item in packet.batch.facts)
+               for item in packet.ledger.facts)
 
 
 def document_review(packet, authority_id, budget):
@@ -53,7 +58,7 @@ def document_review(packet, authority_id, budget):
     reasons.extend(hold.code + ": " + hold.remedy for hold in holds.holds)
     if not any(item.fact_id == authority_id and item.field == "authorization" and item.condition == "approved"
                and item.applicability == packet.scope
-               for item in packet.batch.facts):
+               for item in packet.ledger.facts):
         reasons.append("Cite a signed owner instruction for this project.")
     return domain.Withheld(tuple(dict.fromkeys(reasons)))
 
@@ -67,6 +72,7 @@ class StudyService:
         self.sessions = sessions
         self.extensions = MappingProxyType(dict(extensions or {}))
         self._inspections = {}
+        self._trusted_reviews: dict[str, domain.ReviewAttestation] = {}
         self._components = {}
         self._stations = {}
         self._inputs = {}
@@ -90,33 +96,74 @@ class StudyService:
         self._inspections[inspection.evidence_id] = inspection
         return inspection
 
+    @property
+    def trusted_reviews(self) -> tuple[domain.ReviewAttestation, ...]:
+        return tuple(self._trusted_reviews.values())
+
+    def bind_inspection(self, inspection, submission, *, provenance="operator_interpreted") -> Inspection:
+        prior = self._inspection(inspection)
+        updated = bind_submission(prior, submission, provenance=provenance)
+        self._inspections[updated.evidence_id] = updated
+        return updated
+
+    def review_inspection(self, inspection, review, *, trusted=False, reviewer_id="untrusted-caller") -> Inspection:
+        prior = self._inspection(inspection)
+        updated = apply_review(prior, review, trusted=trusted, reviewer_id=reviewer_id)
+        self._inspections[updated.evidence_id] = updated
+        if trusted:
+            self.register_trusted_review(updated.reviews[-1])
+        return updated
+
+    def register_trusted_review(self, attestation):
+        domain.require(type(attestation) is domain.ReviewAttestation and attestation.trusted,
+                       "expected a host-authenticated attestation")
+        prior = self._trusted_reviews.setdefault(attestation.review_id, attestation)
+        domain.require(prior == attestation, "conflicting trusted review")
+
+    def restore_review(self, inspection, review, *, reviewer_id=None):
+        if reviewer_id is None:
+            return self.review_inspection(inspection, review)
+        updated = apply_review(inspection, review, trusted=True, reviewer_id=reviewer_id)
+        domain.require(updated.reviews[-1] in self.trusted_reviews, "review_untrusted")
+        self._inspections[updated.evidence_id] = updated
+        return updated
+
+    def reviewed_plan(self, plan, reviewed_inspection):
+        reviewed = self._inspection(reviewed_inspection)
+        return refresh_plan_with_review(plan, reviewed.ledger, reviewed_uses=reviewed.reviewed_uses,
+                                        accountable_uses=reviewed.accountable_uses)
+
+    def re_adjudicate_after_review(self, reference, reviewed_inspection) -> domain.Adjudication | domain.StudyArtifact:
+        prior = self._adjudication(reference)
+        reviewed = self._inspection(reviewed_inspection)
+        plan = self.reviewed_plan(prior.plan, reviewed)
+        upgraded = decision.re_adjudicate_with_review(prior, plan)
+        self._remember_plan(plan)
+        self._adjudications[plan.plan_sha256] = upgraded
+        if prior in self._repricing:
+            self._repricing[upgraded] = self._repricing[prior]
+        if not isinstance(reference, domain.StudyArtifact):
+            return upgraded
+        request = replace(reference.request, evidence_id=reviewed.evidence_id)
+        evidence = reviewed.assets()
+        assets = tuple(replace(item, sha256=sha256(evidence[item.name]).hexdigest())
+                       if item.name in evidence else item for item in reference.assets)
+        result = domain.StudyArtifact(request, plan.plan_sha256, upgraded, assets)
+        if reference.study_id in self._assets:
+            self._assets[result.study_id] = self._assets[reference.study_id] | evidence
+        return result
+
     def prepare_component(self, data: bytes | Document, *, kind: str | None = None):
-        payload, component_kind = self._component_input(data, kind)
-        snapshot = decode_component(payload, kind=component_kind)
+        payload, selected_kind = self._component_input(data, kind)
+        snapshot = decode_component(payload, kind=selected_kind)
         self._components[snapshot.sha256] = payload
         return snapshot
 
     def component_inventory(self, packet):
-        snapshots = (self.prepare_component(item) for item in packet.documents if item.kind in ("PAN", "OND"))
+        snapshots = (self.prepare_component(item) for item in packet.documents if component_kind(item))
         return tuple({item.sha256: item for item in snapshots}.values())
 
-    @staticmethod
-    def _pair(packet, inventory, option, *, purpose):
-        selected = []
-        for kind, scope in (("PAN", "module"), ("OND", "inverter")):
-            citations = [item for item in packet.batch.facts if item.field == "equipment" and item.scope == scope]
-            common = [item for item in citations if not item.model_column.startswith("candidate=")]
-            if purpose == "as_built":
-                domain.require(option is None, "installed equipment cannot be selected from a proposed option")
-                specific = [item for item in common if item.condition == "installed"]
-            else:
-                specific = [item for item in citations if option is not None and item.model_column == f"candidate={option}"]
-            models = {item.normalized for item in specific or common}
-            matches = [item for item in inventory if item.kind == kind and item.model in models]
-            domain.require(len(models) == len(matches) == 1,
-                           f"{option or 'field'}: supply one unambiguous {kind} matching the cited {scope} model")
-            selected.append(matches[0])
-        return tuple(selected)
+    _pair = staticmethod(component_pair)
 
     def plan_evidence(self, packet, *, authority_id, purpose, budget, parent=None, comparison=False, family=None,
                       changes=None):
@@ -201,6 +248,7 @@ class StudyService:
         inclusive = base.policy.budget if budget is None else budget + parent_charges(selected_baseline)
         check_budget(packet, inclusive)
         policy = combined_policy(tuple(plan.policy for plan in plans), names, inclusive)
+        policy = inspection_policy(policy, packet)
         physical = domain.fingerprint("comparison-request", tuple((item.candidate_id, item.model.model_id)
                                                                    for item in combined), base.authority_id,
                                       selected_baseline.run_id if selected_baseline else None)
@@ -269,12 +317,11 @@ class StudyService:
                        "changed native inputs; preview the study again")
         self._inputs[execution.execution_id] = dict(inputs)
 
-    @staticmethod
-    def read_archive(archive):
-        return verify_archive(archive)
+    def read_archive(self, archive):
+        return verify_archive(archive, trusted_reviews=self.trusted_reviews)
 
     def verified_parent(self, archive, run_id):
-        study = verify_archive(archive)
+        study = self.read_archive(archive)
         self.verify_study(archive, replay=False)
         matches = [binding.receipt for binding in study.adjudication.receipts if binding.receipt.run_id == run_id]
         domain.require(len(matches) == 1, "select a verified parent receipt from this workspace")
@@ -285,7 +332,7 @@ class StudyService:
         return parent
 
     def reprice_archive(self, archive, tariff, load=None):
-        study = verify_archive(archive)
+        study = self.read_archive(archive)
         self.verify_study(archive, replay=False)
         schedule = domain.decode_value(decision.TariffSchedule, tariff)
         updated = self.reprice(study, schedule, load)
@@ -330,12 +377,25 @@ class StudyService:
 
     def verify_study(self, reference, *, assets=None, replay=True):
         if type(reference) is bytes:
-            return audit_study(reference, assets=assets, provider=self.provider, sessions=self.sessions,
-                               replay=replay)
-        artifact = self._artifact(reference)
-        bundle = self._asset_bytes(artifact, assets)
+            artifact, bundle = reference, assets
+        else:
+            artifact = self._artifact(reference)
+            bundle = self._asset_bytes(artifact, assets)
         return audit_study(artifact, assets=bundle, provider=self.provider, sessions=self.sessions,
-                           replay=replay)
+                           replay=replay, trusted_reviews=self.trusted_reviews)
+
+    def promote_archive(self, archive, plan):
+        """Audit the original runs, then reseal only the review-dependent evidence."""
+        prior = self.read_archive(archive)
+        domain.require(domain.review_lineage_compatible(prior.adjudication.plan, plan),
+                       "incompatible review lineage")
+        self.verify_study(archive, replay=False)
+        upgraded = self.re_adjudicate_after_review(prior, plan.policy.ledger.evidence_id)
+        domain.require(upgraded.adjudication.plan == plan, "reviewed approval changed")
+        with ZipFile(BytesIO(archive)) as package:
+            assets = {item.name: package.read(item.name) for item in prior.assets}
+        assets.update(self._inspection(upgraded.request.evidence_id).assets())
+        return self.export_study(upgraded, assets=assets)
 
     def _build_plan(self, inspection, components, weather, *, purpose, budget, mapped_wind,
                     loss_channel, basis, parent):
@@ -347,7 +407,7 @@ class StudyService:
                                                    for item in snapshots),
                        "provide module and inverter snapshots")
         for snapshot in snapshots:
-            originals = [item for item in inspected.documents if item.kind == snapshot.kind
+            originals = [item for item in inspected.documents if component_kind(item) == snapshot.kind
                          and sha256(item.data).hexdigest() == snapshot.sha256]
             domain.require(originals and self.prepare_component(originals[0]) == snapshot,
                            "component differs from the original evidence")
@@ -362,7 +422,8 @@ class StudyService:
     def _preflight(self, inspected, options, preliminary, authority_id, family, changes):
         name = options.get("candidate_id")
         try:
-            policy, model, field, owner = solve(inspected.batch, weather_digest=preliminary, **options)
+            policy, model, field, owner = solve(inspected.ledger, weather_digest=preliminary, **options)
+            domain.require(policy.ledger == inspected.ledger, "planning changed the source ledger")
             domain.require(authority_id is None or authority_id == owner, "wrong owner authorization")
             domain.require(not family or model.spec.family == family, "plant family differs from survey")
             domain.require(inspected.site().site == model.spec.intent.site, "station differs from the approved site")
@@ -375,7 +436,7 @@ class StudyService:
                 placement(model, field)
             return options, policy, model, owner
         except ValueError as error:
-            if name is not None and str(error).startswith("hard_infeasible:"):
+            if name is not None and isinstance(error, _HardInfeasible):
                 raise ValueError(f"{name}: {error}; require a documented infeasible model before excluding this option") from error
             raise ValueError(f"{name or 'field'}: {error}") from error
 
@@ -396,11 +457,13 @@ class StudyService:
                            and original.site() == station and original.weather() == series,
                            "verified parent scope, site or weather differs")
             domain.require(not parent.holds.prohibits("compare"), "baseline comparison prohibited")
-        preliminary = domain.fingerprint("weather-series", series, station.offset)
+        preliminary = (parent.execution.model.spec.intent.weather_sha256 if parent else
+                       domain.fingerprint("weather-series", series, station.offset))
         requests = []
         for name, snapshots in choices:
             options = dict(scope=inspected.scope, purpose=purpose, components=snapshots, mapped_wind=wind,
-                           budget=budget, parent=parent, loss_channel=loss_channel, basis=basis)
+                           budget=budget, parent=parent, loss_channel=loss_channel, basis=basis,
+                           granted_uses=inspected.granted_uses, disclosure_sha256=inspected.disclosure_sha256)
             options.update(project_context(inspected, purpose == "as_built", name, authority_id, parent=parent))
             requests.append(self._preflight(inspected, options, preliminary, authority_id, family, changes))
         if not any(model.feasible for _, _, model, _ in requests):
@@ -411,9 +474,11 @@ class StudyService:
         met, sit = self._station_inputs(station, series, parent)
         plans = []
         for options, initial_policy, initial_model, initial_owner in requests:
-            policy, model, field, owner = solve(inspected.batch, weather_digest=sha256(met).hexdigest(), **options)
+            policy, model, field, owner = solve(inspected.ledger, weather_digest=sha256(met).hexdigest(), **options)
             domain.require((policy, model.findings, owner) == (initial_policy, initial_model.findings, initial_owner),
                            "weather conversion changed the authorized policy or feasibility")
+            if not options["comparison"]:
+                policy = inspection_policy(policy, inspected)
             if model.feasible:
                 execution, inputs = self._compile(model, field, placement(model, field), station, series, met, sit,
                                                   options["components"], parent)
@@ -544,6 +609,8 @@ class StudyService:
     def _asset_bytes(self, artifact, supplied):
         if supplied is not None:
             return dict(supplied)
+        if artifact.study_id in self._assets:
+            return dict(self._assets[artifact.study_id])
         bundle = self._evidence_bytes(artifact.adjudication)
         for receipt in self.get_results(artifact):
             inputs = self._inputs.get(receipt.execution.execution_id, {})
@@ -555,7 +622,7 @@ class StudyService:
 
     def _component_input(self, data, kind):
         if isinstance(data, Document):
-            return data.data, kind or data.kind
+            return data.data, kind or component_kind(data)
         return data, kind
 
     def _component_bytes(self, snapshot):
@@ -575,9 +642,9 @@ class StudyService:
         if type(value) is Inspection:
             known = self._inspections.get(value.evidence_id)
             domain.require(known is None or known == value, "unregistered inspection changed")
-            if known is None and any(item.revision == "unversioned" or item.kind in ("composite", "authority",
-                                       "certificate", "grid_permit") for item in value.documents):
-                domain.require(inspect_documents(value.scope, value.documents) == value, "stale source evidence")
+            if known is None:
+                rebuilt = reconstruct_inspection(value.scope, value.assets(), trusted_reviews=self.trusted_reviews)
+                domain.require(rebuilt == value, "stale source evidence")
             self._inspections[value.evidence_id] = value
             return value
         domain.require(type(value) is str, "inspection or evidence ID required")

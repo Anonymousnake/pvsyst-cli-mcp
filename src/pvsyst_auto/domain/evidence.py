@@ -1,7 +1,8 @@
 """Cited observations, field semantics and auditable resolution history."""
 
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 import json
 from operator import attrgetter
@@ -10,7 +11,15 @@ import re
 from types import MappingProxyType
 from typing import Literal
 
-from .values import Digest, HoldSet, Purpose, Scope, Use, Value, Version, distinct, finite_number, fingerprint, require
+from .claims import (
+    AssuranceLevel, BlockDisposition, ExtractionGap, GrantClaim, Instrument, MeterScope,
+    OptionDeltaSpec, RestrictionClaim, ReviewAttestation, SourceBlock, SourceDocument, TariffBand,
+    TypedDiagnostic,
+)
+from .values import (
+    Digest, HoldSet, Purpose, Scope, Use, Value, Version, distinct, finite_number, fingerprint,
+    logical_name_key, require,
+)
 
 
 Condition = Literal[
@@ -105,12 +114,33 @@ def _certificate_fields():
     )
 
 
+def _station_and_survey_fields():
+    project = ("project",)
+    plane = ("plane",)
+    losses = ("project", "plane")
+    conditions = ("declared", "installed")
+    return (
+        FieldSpec("latitude", "number", "deg", -90, 90, (), project, conditions, 0, "surveyor"),
+        FieldSpec("longitude", "number", "deg", -180, 180, (), project, conditions, 0, "surveyor"),
+        FieldSpec("elevation_m", "number", "m", -500, 9000, (), project, conditions, 0, "surveyor"),
+        FieldSpec("utc_offset_minutes", "count", "count", -720, 840, (), project, conditions, 0, "surveyor"),
+        FieldSpec("calendar", "text", "id", None, None, (), project, conditions, 0, "surveyor"),
+        FieldSpec("cadence_seconds", "count", "s", 300, 3600, (), project, conditions, 0, "surveyor"),
+        FieldSpec("tilt_deg", "number", "deg", 0, 90, (), plane, conditions, 0, "surveyor"),
+        FieldSpec("azimuth_deg", "number", "deg", -180, 180, (), plane, conditions, 0, "surveyor"),
+        FieldSpec("pitch_m", "number", "m", 0, None, (), plane, conditions, 0, "surveyor"),
+        FieldSpec("wiring_loss", "number", "fraction", 0, 1, (), losses, conditions, 0, "installer"),
+        FieldSpec("mismatch", "number", "fraction", 0, 1, (), losses, conditions, 0, "installer"),
+    )
+
+
 def _registry():
     declared = ("declared", "installed")
     project = ("project",)
     specs = (
         *_study_fields(),
         *_certificate_fields(),
+        *_station_and_survey_fields(),
         FieldSpec("rated_power", "number", "W", 0, None, ("Pmax", "Pmpp"), ("module",),
                   ("STC",), 0.01, "manufacturer"),
         FieldSpec("module_width", "number", "m", 0, None, ("width",), ("module",),
@@ -168,7 +198,9 @@ ISOLATED = ("disconnected", "locked_open")
 
 
 def has_incompatible_units(diagnostics):
-    return any(re.match(r"incompatible_units(?:\s|:|$)", item) for item in diagnostics)
+    """Match typed diagnostics without parsing diagnostic prose."""
+    return any(isinstance(item, TypedDiagnostic) and item.code == "incompatible_units"
+               or item == "incompatible_units" for item in diagnostics)
 
 
 def _settlement_axes(column):
@@ -314,55 +346,128 @@ def meter_scope(fact):
     if not fact.model_column.startswith("meter:"):
         return "", "", "", "export"
     values = json.loads(fact.model_column[6:])
-    require(type(values) is list and len(values) == 4 and all(type(value) is str for value in values),
-            "invalid meter scope")
+    require(type(values) is list and len(values) == 4, "invalid meter scope")
     point, start, end, direction = values
-    require(direction == "export" and point.strip() == point, "invalid export meter or direction")
-    require(all(not bound or date.fromisoformat(bound).isoformat() == bound for bound in (start, end)),
-            "invalid meter effective date")
-    require(not start or not end or start <= end, "reversed meter effective period")
-    return point, start, end, direction
+    require(type(point) is str and point.strip() == point and direction == "export",
+            "invalid export meter or direction")
+    for bound in (start, end):
+        require(bound is None or type(bound) is str, "invalid meter effective date")
+    MeterScope(point or "project meter", start or None, end or None, direction)
+    return point, start or "", end or "", direction
 
 
-def _grid_groups(facts):
-    groups = {}
+@dataclass(frozen=True, slots=True)
+class GridLimit(Value):
+    project_id: str
+    fact_id: str
+    field: Literal["approved_capacity", "export_limit", "controller_limit"]
+    meter: MeterScope
+    limit_kw: float
+
+    def _check(self):
+        require(self.limit_kw >= 0, "negative grid limit")
+
+
+@dataclass(frozen=True, slots=True)
+class GridInterval(Value):
+    project_id: str
+    meter: MeterScope
+    fact_ids: tuple[str, ...]
+
+    def _check(self):
+        distinct(self.fact_ids, "interval evidence")
+
+
+def _legacy_limits(facts):
     for fact in facts:
-        if fact.field not in ("approved_capacity", "export_limit", "controller_limit"):
+        if fact.field in ("approved_capacity", "export_limit", "controller_limit"):
+            point, start, end, direction = meter_scope(fact)
+            # Keep the implicit project meter separate even from a named meter with this label.
+            meter = MeterScope(point or "project meter", start or None, end or None, direction)
+            yield point, GridLimit(fact.applicability, fact.fact_id, fact.field, meter, fact.normalized)
+
+
+def _partitions(members):
+    """Sweep inclusive ranges. An open bound has no event on that side."""
+    events = {}
+    active = set()
+    day = timedelta(days=1)
+    for limit in members:
+        meter = limit.meter
+        if meter.start_date is None:
+            active.add(limit)
+        else:
+            first = date.fromisoformat(meter.start_date)
+            events.setdefault(first, []).append((True, limit))
+        if meter.end_date is not None:
+            last = date.fromisoformat(meter.end_date)
+            if last < date.max:
+                events.setdefault(last + day, []).append((False, limit))
+    start = None
+    for boundary, changes in sorted(events.items()):
+        if active and boundary > date.min:
+            yield start, (boundary - day).isoformat(), active
+        for add, limit in changes:
+            if add:
+                active.add(limit)
+            else:
+                active.discard(limit)
+        start = boundary.isoformat()
+    if active:
+        end = None if any(item.meter.end_date is None for item in active) else date.max.isoformat()
+        yield start, end, active
+
+
+def _grid_intervals(rows, *, uncovered):
+    groups = {}
+    for point, limit in rows:
+        capacity = limit.field == "approved_capacity"
+        key = limit.project_id, capacity, point, limit.meter.direction
+        groups.setdefault(key, []).append(limit)
+    for (project, capacity, point, direction), members in sorted(groups.items()):
+        for start, end, active in _partitions(members):
+            if uncovered:
+                if any(item.field != "controller_limit" for item in active):
+                    continue
+            elif len({item.limit_kw for item in active}) <= 1:
+                continue
+            ids = tuple(sorted({item.fact_id for item in active}))
+            meter = MeterScope(point or "project meter", start, end, direction)
+            yield capacity, GridInterval(project, meter, ids)
+
+
+def uncovered_controller_intervals(limits: Iterable[GridLimit]) -> tuple[GridInterval, ...]:
+    """Return every interval where controllers lack an applicable permit."""
+    rows = ((item.meter.meter_id, item) for item in limits)
+    return tuple(interval for _, interval in _grid_intervals(rows, uncovered=True))
+
+
+def conflicting_grid_intervals(limits: Iterable[GridLimit]) -> tuple[GridInterval, ...]:
+    """Report concurrent disagreements, separating capacity from meter settings."""
+    rows = ((item.meter.meter_id, item) for item in limits)
+    return tuple(interval for _, interval in _grid_intervals(rows, uncovered=False))
+
+
+def unbound_controllers(facts: Iterable[CandidateFact]) -> Iterator[str]:
+    gaps = _grid_intervals(_legacy_limits(facts), uncovered=True)
+    yield from sorted({fact_id for _, gap in gaps for fact_id in gap.fact_ids})
+
+
+def grid_conflicts(facts: Iterable[CandidateFact]) -> Iterator[ConflictRecord]:
+    """Preserve each distinct conflict set, including subsets after a permit expires."""
+    seen = set()
+    for capacity, interval in _grid_intervals(_legacy_limits(facts), uncovered=False):
+        ids = interval.fact_ids
+        if ids in seen:
             continue
-        point, start, end, direction = meter_scope(fact)
-        quantity = "capacity" if fact.field == "approved_capacity" else "export"
-        group = fact.applicability, quantity, point, direction
-        groups.setdefault(group, []).append((start, end, fact))
-    return groups
-
-
-def unbound_controllers(facts):
-    for members in _grid_groups(facts).values():
-        permits = [(start, end) for start, end, fact in members if fact.field == "export_limit"]
-        for start, end, fact in members:
-            if fact.field != "controller_limit":
-                continue
-            if not any((not end or first <= end) and (not last or start <= last) for first, last in permits):
-                yield fact.fact_id
-
-
-def grid_conflicts(facts):
-    """Compare concurrent meter obligations without promoting an observed setting to approval."""
-    for group, members in sorted(_grid_groups(facts).items()):
-        project, quantity, point, direction = group
-        conflicts = set()
-        for instant in sorted({start for start, end, fact in members}):
-            active = [fact for start, end, fact in members if start <= instant and (not end or instant <= end)]
-            if len({fact.normalized for fact in active}) > 1:
-                conflicts.add(tuple(sorted({fact.fact_id for fact in active})))
-        for ids in sorted(conflicts):
-            if any(set(ids) < set(other) for other in conflicts):
-                continue
-            remedy = "Provide a single applicable utility capacity approval" if quantity == "capacity" else (
-                "Reconcile the utility export approval and all commissioned controller settings at " + (point or "the project meter"))
-            yield ConflictRecord(fingerprint("intake.grid_authority", ids), "grid_authority", ids,
-                                 ("launch", "compare", "recommend", "construct", "quote"),
-                                 remedy + " for " + project + "; cite the effective period and any signed supersession.")
+        seen.add(ids)
+        remedy = "Provide a single applicable utility capacity approval" if capacity else (
+            "Reconcile the utility export approval and all commissioned controller settings at "
+            + interval.meter.meter_id)
+        yield ConflictRecord(fingerprint("intake.grid_authority", ids), "grid_authority", ids,
+                             ("launch", "compare", "recommend", "construct", "quote"),
+                             remedy + " for " + interval.project_id
+                             + ". Cite the effective period and any signed supersession.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -388,6 +493,11 @@ class Derivation(Value):
 
 @dataclass(frozen=True, slots=True)
 class EvidenceLedger(Value):
+    wire_defaults = frozenset((
+        "assurance_level", "blocks", "grants", "restrictions", "deltas", "dispositions", "reviews",
+        "extraction_gaps", "typed_diagnostics", "documents", "instruments", "tariffs",
+    ))
+
     sources: tuple[Source, ...]
     facts: tuple[CandidateFact, ...]
     purpose: Purpose
@@ -401,6 +511,18 @@ class EvidenceLedger(Value):
     diagnostics: tuple[str, ...]
     holds: HoldSet
     rules_version: Version = "1.0.0"
+    assurance_level: AssuranceLevel = "machine_structured"
+    blocks: tuple[SourceBlock, ...] = ()
+    grants: tuple[GrantClaim, ...] = ()
+    restrictions: tuple[RestrictionClaim, ...] = ()
+    deltas: tuple[OptionDeltaSpec, ...] = ()
+    dispositions: tuple[BlockDisposition, ...] = ()
+    reviews: tuple[ReviewAttestation, ...] = ()
+    extraction_gaps: tuple[ExtractionGap, ...] = ()
+    typed_diagnostics: tuple[TypedDiagnostic, ...] = ()
+    documents: tuple[SourceDocument, ...] = ()
+    instruments: tuple[Instrument, ...] = ()
+    tariffs: tuple[TariffBand, ...] = ()
     schema_version: Literal[1] = field(default=1, kw_only=True)
 
     def _check(self):
@@ -424,13 +546,129 @@ class EvidenceLedger(Value):
             spec = FIELD_SPECS.get(gap)
             require(any(hold.subject == gap and (spec is None or hold.scope in spec.scopes)
                         for hold in self.holds.holds), "unrestricted gap")
-        if has_incompatible_units(self.diagnostics):
-            require(any(hold.code == "incompatible_units" and hold.scope == "project"
-                        and "launch" in hold.prohibited_uses for hold in self.holds.holds),
-                    "incompatible_units requires a launch hold")
+        self._check_sources(sources)
+        self._check_claims()
+        self._check_reviews()
+        self._check_diagnostics()
+        self._check_grid(facts)
         self._check_dependencies(facts)
         self._check_choices(facts)
         self._check_resolutions(facts)
+
+    def _check_grid(self, facts):
+        resolved = tuple(facts[key] for key in self.resolved_ids
+                         if facts[key].field in ("approved_capacity", "export_limit", "controller_limit"))
+        require(not any(grid_conflicts(resolved)), "conflicting grid limits cannot be resolved")
+        for controller in unbound_controllers(resolved):
+            require(any(hold.code == "grid_authority" and hold.scope == "project"
+                        and controller in hold.evidence_ids and "launch" in hold.prohibited_uses
+                        for hold in self.holds.holds), "uncovered controller requires grid authority hold")
+
+    def _check_sources(self, sources):
+        manifest = {(s.source_id, s.revision): s.sha256 for s in self.sources}
+        distinct((doc.logical_id.casefold() for doc in self.documents), "logical IDs", required=False)
+        distinct((logical_name_key(doc.display_name) for doc in self.documents), "display names", required=False)
+        for doc in self.documents:
+            require(manifest.get((doc.logical_id, doc.revision)) == doc.sha256, "stale source document")
+        distinct((b.block_id for b in self.blocks), "block IDs", required=False)
+        for block in self.blocks:
+            require((block.source_id, block.revision) in sources, "unknown block source")
+
+    def _check_diagnostics(self):
+        if has_incompatible_units(self.typed_diagnostics) or has_incompatible_units(self.diagnostics):
+            require(any(hold.code == "incompatible_units" and hold.scope == "project"
+                        and "launch" in hold.prohibited_uses for hold in self.holds.holds),
+                    "incompatible_units requires a launch hold")
+        source_ids = {s.source_id for s in self.sources}
+        for gap in self.extraction_gaps:
+            require(gap.source_id in source_ids, "unknown gap source")
+            require(not gap.blocks_launch or self.holds.prohibits("launch"), "unrestricted extraction gap")
+        for item in self.typed_diagnostics:
+            require(set(item.source_ids) <= source_ids, "unknown diagnostic source")
+            require(all(self.holds.prohibits(use) for use in item.prohibited_uses), "unrestricted diagnostic")
+
+    def _check_claims(self):
+        distinct((i.instrument_id for i in self.instruments), "instrument IDs", required=False)
+        distinct((c.claim_id for c in self.grants + self.restrictions), "claim IDs", required=False)
+        distinct((d.delta_id for d in self.deltas), "delta IDs", required=False)
+        self._check_history(self.grants, attrgetter("project_id", "purpose"))
+        self._check_history(self.restrictions, attrgetter("subject", "scope", "candidate_id"))
+        blocks = {block.block_id: block for block in self.blocks}
+        for item in self.instruments + self.grants + self.restrictions + self.deltas:
+            for anchor in item.anchors:
+                block = self._cited_block(blocks, anchor)
+                require(anchor.source_id == block.source_id, "wrong anchor source")
+                if anchor.whole_block:
+                    require((anchor.start_utf8, anchor.end_utf8, anchor.quote_sha256) ==
+                            (block.start_utf8, block.end_utf8, block.content_sha256), "wrong whole block")
+        for disposition in self.dispositions:
+            self._cited_block(blocks, disposition)
+        for claim in self.active_restrictions:
+            require(all(self.holds.prohibits(use) for use in claim.prohibited_uses),
+                    "unrestricted prohibition")
+
+    @staticmethod
+    def _cited_block(blocks, span):
+        block = blocks.get(span.block_id)
+        require(block and block.start_utf8 <= span.start_utf8 < span.end_utf8 <= block.end_utf8,
+                "invalid block reference")
+        return block
+
+    @staticmethod
+    def _check_history(claims, context):
+        # A successor must cite a retained, still current predecessor in the same scope.
+        current = {}
+        for item in claims:
+            if item.supersedes is not None:
+                prior = current.pop(item.supersedes, None)
+                require(prior and context(prior) == context(item), "invalid claim supersession")
+            current[item.claim_id] = item
+
+    @property
+    def active_grants(self) -> tuple[GrantClaim, ...]:
+        replaced = {item.supersedes for item in self.grants}
+        return tuple(item for item in self.grants if item.claim_id not in replaced)
+
+    @property
+    def active_restrictions(self) -> tuple[RestrictionClaim, ...]:
+        replaced = {item.supersedes for item in self.restrictions}
+        return tuple(item for item in self.restrictions if item.claim_id not in replaced)
+
+    @property
+    def bundle_id(self) -> Digest:
+        return fingerprint("source-bundle", self.sources, self.documents, self.blocks, self.extraction_gaps)
+
+    @property
+    def claim_set_sha256(self) -> Digest:
+        """Bind the review target independently of the attestations that cite it."""
+        return fingerprint("claim-set", self.bundle_id, self.sources, self.facts, self.derivations,
+                           self.diagnostics, self.typed_diagnostics, self.purpose, self.scope, self.authority_ids,
+                           self.resolved_ids, self.conflicts, self.choices, self.gaps, self.holds,
+                           self.rules_version, self.instruments, self.grants, self.restrictions,
+                           self.deltas, self.tariffs)
+
+    @property
+    def disposition_sha256(self) -> Digest:
+        return fingerprint("block-dispositions", self.dispositions)
+
+    def _check_reviews(self):
+        distinct((review.review_id for review in self.reviews), "review IDs", required=False)
+        if self.reviews:
+            target = self.bundle_id, self.claim_set_sha256, self.disposition_sha256
+            for item in self.reviews:
+                require((item.bundle_id, item.claim_set_sha256, item.disposition_sha256) == target,
+                        "wrong review target")
+        if self.assurance_level == "independently_reviewed":
+            require(self.trusted_uses, "independent review required")
+
+    @property
+    def trusted_uses(self) -> frozenset[Use]:
+        agreed = set()
+        disputed = set()
+        for item in self.reviews:
+            if item.trusted:
+                (agreed if item.verdict == "agree" else disputed).update(item.reviewed_uses)
+        return frozenset(agreed - disputed)
 
     def _check_dependencies(self, facts):
         distinct((link.fact_id for link in self.derivations), "derived facts", required=False)
@@ -535,8 +773,13 @@ class EvidenceLedger(Value):
 
     @property
     def evidence_id(self) -> str:
-        return fingerprint("evidence", self.schema_version, self.sources, self.facts,
-                           self.derivations, self.diagnostics)
+        inputs = (self.schema_version, self.sources, self.facts, self.derivations, self.diagnostics)
+        bindings = (self.typed_diagnostics, self.instruments, self.grants, self.restrictions,
+                    self.deltas, self.tariffs, self.dispositions, self.reviews)
+        if self.assurance_level == "machine_structured" and not any((
+                self.documents, self.blocks, self.extraction_gaps, *bindings)):
+            return fingerprint("evidence", *inputs)
+        return fingerprint("evidence", *inputs, self.bundle_id, *bindings, self.assurance_level)
 
     @property
     def ledger_id(self) -> str:

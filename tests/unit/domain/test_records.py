@@ -31,6 +31,8 @@ class DomainRecords(unittest.TestCase):
         cls.policy = domain.ConstraintPolicy(
             cls.ledger, ("geometry",), (domain.AuthorizedChange("losses", "owner", "d" * 64),),
             ("native_readback",), 3, ("base", "alt"), None, cls.clear,
+            granted_uses=("launch", "compare", "recommend", "construct", "quote"),
+            accountable_uses=("construct", "quote"),
         )
         alternate = replace(cls.model, losses=(domain.Loss("dc_wiring", 0.02),))
         cls.alt_plan = replace(cls.execution, model=alternate, materialization_sha256="f" * 64)
@@ -161,6 +163,21 @@ class DomainRecords(unittest.TestCase):
                     domain.decode_record(payload.replace(b'"schema_version":1', b'"schema_version":2', 1))
         with self.assertRaises(ValueError):
             domain.encode_record(self.execution)
+
+    def test_original_schema_one_has_no_implicit_rights_and_rejects_partial_extensions(self):
+        data = json.loads(domain.encode_record(self.policy))
+        for record, fields in ((data, domain.ConstraintPolicy.wire_defaults),
+                               (data["ledger"], domain.EvidenceLedger.wire_defaults)):
+            for name in fields:
+                del record[name]
+        original = domain.decode_record(json.dumps(data).encode())
+        self.assertEqual(original, replace(self.policy, granted_uses=(), accountable_uses=()))
+        self.assertEqual(original.ledger.assurance_level, "machine_structured")
+        with self.assertRaises(ValueError):
+            replace(self.decision, plan=replace(self.plan, policy=original))
+        data["granted_uses"] = ["construct"]
+        with self.assertRaisesRegex(ValueError, "wrong record fields"):
+            domain.decode_record(json.dumps(data).encode())
 
     def test_wire_rejects_ambiguous_and_unknown_data(self):
         for payload in (b'{"type":"Other"}', b'{"type":"Adjudication","type":"StudyArtifact"}', b'[]'):
@@ -510,10 +527,11 @@ class DomainRecords(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "prohibited use"):
                 replace(self.decision, receipts=bindings, holds=restrictions)
             with self.assertRaisesRegex(ValueError, "recommendation hold mismatch"):
-                replace(self.decision, receipts=bindings, holds=restrictions, permitted_uses=("recommend", allowed))
+                replace(self.decision, receipts=bindings, holds=restrictions,
+                        permitted_uses=("compare", "recommend", allowed))
             decision = replace(self.decision, receipts=bindings, holds=restrictions,
                                outcome=replace(self.decision.outcome, holds=restrictions),
-                               permitted_uses=("recommend", allowed))
+                               permitted_uses=("compare", "recommend", allowed))
             self.assertEqual(decision.outcome.selected_id, "base")
         finding = replace(self.model.findings[0], status="review")
         reviewed = replace(self.model, findings=(*self.model.findings, finding))
@@ -521,7 +539,7 @@ class DomainRecords(unittest.TestCase):
 
     def test_only_recommended_selects_and_missing_verification_cannot_win(self):
         needs = domain.NeedsVerification(("alt",), 2)
-        missing = replace(self.decision, outcome=needs, receipts=self.bindings[:1], permitted_uses=())
+        missing = replace(self.decision, outcome=needs, receipts=self.bindings[:1], permitted_uses=("compare",))
         tied = replace(self.decision, outcome=domain.Tie(("base", "alt"), 1), permitted_uses=("compare",))
         withheld = replace(missing, outcome=domain.Withheld(("native_readback",)))
         for decision in (missing, tied, withheld):
@@ -567,7 +585,7 @@ class DomainRecords(unittest.TestCase):
         with self.assertRaises(ValueError):
             domain.NeedsVerification(("alt",), 0)
         withheld = replace(self.decision, plan=plan, receipts=self.bindings[:1],
-                           outcome=domain.Withheld(("budget",)), permitted_uses=())
+                           outcome=domain.Withheld(("budget",)), permitted_uses=("compare",))
         self.assertEqual(withheld.budget_used, 1)
         with self.assertRaises(ValueError):
             replace(withheld, outcome=domain.NeedsVerification(("alt",), 1))
@@ -675,6 +693,23 @@ class DomainRecords(unittest.TestCase):
         data["holds"] = data["receipts"][1]["receipt"]["holds"]
         with self.assertRaisesRegex(ValueError, "prohibited use"):
             domain.decode_record(json.dumps(data).encode())
+
+    def test_direct_decision_must_use_exact_positive_grants_and_accountability(self):
+        for granted, accountable, expected in (
+            (("recommend",), (), ("recommend",)),
+            (("compare", "recommend", "quote"), (), ("compare", "recommend")),
+            (("compare", "recommend", "quote"), ("quote",), ("compare", "recommend", "quote")),
+        ):
+            policy = replace(self.policy, granted_uses=granted, accountable_uses=accountable)
+            plan = replace(self.plan, policy=policy)
+            with self.assertRaisesRegex(ValueError, "positive authority"):
+                replace(self.decision, plan=plan)
+            valid = replace(self.decision, plan=plan, permitted_uses=expected)
+            with self.assertRaises(ValueError):
+                replace(valid, permitted_uses=expected[:-1])
+        empty = replace(self.policy, granted_uses=(), accountable_uses=())
+        with self.assertRaisesRegex(ValueError, "positive authority"):
+            replace(self.decision, plan=replace(self.plan, policy=empty))
 
     def test_direct_recommendation_requires_explicit_unrestricted_claim(self):
         veto = domain.Hold("recommendation_restricted", "alt", "project", ("recommend",),

@@ -2,13 +2,12 @@
 
 from dataclasses import replace
 from datetime import datetime, timedelta
-import re
+from operator import attrgetter
 
-from ..domain import EvidenceLedger, require
+from ..domain import EvidenceLedger, TariffBand, require
 from .settlement import RatePeriod, TariffSchedule
 
 
-_TARIFF = re.compile(r"tariff:(import|export)(?::m([0-9]{1,2}))?(?::h([0-9]{1,2})-([0-9]{1,2}))?:([A-Z]{3})")
 _TERMS = ("tariff", "settlement_boundary", "settlement_deduction")
 
 
@@ -39,45 +38,47 @@ def _minor_digits(currency):
     return 4 if currency in ("CLF", "UYW") else 2
 
 
-def _rate_bands(facts):
-    currencies = set()
-    flat = {}
-    bands = {}
-    for fact in facts:
-        if fact.field != "tariff":
-            continue
-        match = _TARIFF.fullmatch(fact.model_column)
-        require(match and fact.normalized >= 0, "unsupported tariff")
-        direction, month, start, end, currency = match.groups()
-        currencies.add(currency)
-        if month is None and start is None:
-            require(flat.setdefault(direction, fact.normalized) == fact.normalized, "conflicting flat rates")
-            continue
-        months = (int(month),) if month else range(1, 13)
-        hours = range(int(start), int(end)) if start else range(24)
-        require(1 <= months[0] <= 12 and 0 <= hours.start < hours.stop <= 24, "invalid time window")
-        for period in months:
-            for hour in hours:
-                key = direction, period, hour
-                require(bands.setdefault(key, fact).context == fact.context, "overlapping tariff bands")
+def _hourly_rates(bands):
+    """Require a full minute partition that the hourly settlement table can represent."""
+    rates = [None] * 24
+    end = 0
+    for band in sorted(bands, key=attrgetter("start_minute")):
+        require(band.start_minute == end, "gap or overlap in tariff bands")
+        end = band.end_minute
+        for hour in range(band.start_minute // 60, (end + 59) // 60):
+            require(rates[hour] in (None, band.rate), "rate changes within a settlement hour")
+            rates[hour] = band.rate
+    require(end == 1440, "incomplete daily tariff coverage")
+    return rates
+
+
+def _rates(tariffs: tuple[TariffBand, ...], account: str):
+    # Keep every citation on the ledger, but price each identical band once.
+    tariffs = tuple(dict.fromkeys(tariffs))
+    currencies = {band.currency for band in tariffs}
     require(len(currencies) == 1, "missing or mixed tariff currency")
-    return currencies.pop(), flat, bands
-
-
-def _rates(facts):
-    currency, flat, bands = _rate_bands(facts)
+    require(all(band.account.casefold() == account for band in tariffs), "tariff account mismatch")
     rates = {}
     for month in range(1, 13):
-        for hour in range(24):
-            pair = []
-            for direction in ("import", "export"):
-                band = bands.get((direction, month, hour))
-                rate = band.normalized if band else flat.get(direction)
-                require(rate is not None, f"missing {direction} rate")
-                pair.append(rate)
-            rates[month, hour] = tuple(pair)
-    base = tuple(flat.get(direction, rates[1, 0][index]) for index, direction in enumerate(("import", "export")))
-    return currency, base, rates
+        monthly = [band for band in tariffs if not band.months or month in band.months]
+        for day in ("weekday", "weekend"):
+            daily = [band for band in monthly if band.day_type in ("all", day)]
+            buy = _hourly_rates(band for band in daily if band.direction == "import")
+            sell = _hourly_rates(band for band in daily if band.direction == "export")
+            rates[month, day] = tuple(zip(buy, sell, strict=True))
+    return currencies.pop(), rates
+
+
+def _periods(rates, base):
+    groups = {}
+    for month in range(1, 13):
+        pairs = zip(rates[month, "weekday"], rates[month, "weekend"], strict=True)
+        for hour, (weekday, weekend) in enumerate(pairs):
+            days = (("all", weekday),) if weekday == weekend else (("weekday", weekday), ("weekend", weekend))
+            for day, pair in days:
+                if pair != base:
+                    groups.setdefault((month, day, pair), []).append(hour)
+    return tuple(RatePeriod((month,), tuple(hours), day, *pair) for (month, day, pair), hours in groups.items())
 
 
 def bound_schedule(ledger: EvidenceLedger, *, utc_offset_minutes: int) -> TariffSchedule | None:
@@ -89,13 +90,11 @@ def bound_schedule(ledger: EvidenceLedger, *, utc_offset_minutes: int) -> Tariff
         clauses = {(fact.field, fact.normalized) for fact in facts if fact.field != "tariff"}
         if len(axes) != 1 or clauses != {("settlement_boundary", "E_Grid"), ("settlement_deduction", "included")}:
             return None
-        currency, base, rates = _rates(facts)
-        groups = {}
-        for (month, hour), pair in rates.items():
-            if pair != base:
-                groups.setdefault((month, pair), []).append(hour)
-        periods = tuple(RatePeriod((month,), tuple(hours), "all", *pair) for (month, pair), hours in groups.items())
-        return TariffSchedule(currency, utc_offset_minutes, *base, periods, minor_digits=_minor_digits(currency))
+        account, _ = axes.pop()
+        currency, rates = _rates(ledger.tariffs, account)
+        base = rates[1, "weekday"][0]
+        return TariffSchedule(currency, utc_offset_minutes, *base, _periods(rates, base),
+                              minor_digits=_minor_digits(currency))
     except ValueError:
         return None
 

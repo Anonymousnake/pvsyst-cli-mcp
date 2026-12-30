@@ -21,13 +21,12 @@ from pvsyst_auto.decision import TariffSchedule
 from pvsyst_auto.delivery.archive import build_archive
 from pvsyst_auto.delivery.integrity import verify_archive
 from pvsyst_auto.intake.packet import Document
-from pvsyst_auto.intake.tokens import Evidence, Token
-from pvsyst_auto.service import evidence_policy
+from pvsyst_auto.service import approved_owner, evidence_policy
 from pvsyst_auto.surface import REGISTRY, invoke
 from pvsyst_auto.surface.cli import main
 from pvsyst_auto.surface.mcp_server import create_server
 from pvsyst_auto.verify import check_budget, combined_policy, grid_energy, loss_terms, validate_option_set, verify_study
-from tests.support.loose_plant import write_originals
+from tests.support import plant
 from tests.support.offline_engine import OfflineEngine
 from tests.support.plant import components, documents, station
 
@@ -58,11 +57,19 @@ class ServiceVerificationTests(unittest.TestCase):
         self.engine = OfflineEngine(Path(temporary.name))
         self.service = build_service(self.engine)
 
-    def inspect(self, **options):
-        packet = self.service.inspect("campus", documents(**options))
+    def inspect(self, *, roof=False, sensitivity=False, parent=None, authorization=None, **terms):
+        originals = documents(roof=roof, sensitivity=sensitivity, parent=parent, authorization=authorization)
+        read = self.service.inspect("campus", originals)
+        self.assertEqual(read.intake_state, "needs_binding")
+        payload = plant.bind_payload(read, roof=roof, sensitivity=sensitivity, parent=parent, **terms)
+        packet = self.service.bind_inspection(read, payload)
+        self.assertEqual((packet.intake_state, packet.assurance_level), ("ready", "operator_interpreted"))
+        self.set_weather(packet)
+        return packet
+
+    def set_weather(self, packet):
         rows = packet.document("weather").data.decode().splitlines()[1:]
         self.engine.stamps = tuple(row.partition(",")[0] for row in rows)
-        return packet
 
     async def mcp_request(self, operations, name, parameters):
         async with Client(create_server(operations)) as client:
@@ -95,41 +102,64 @@ class ServiceVerificationTests(unittest.TestCase):
             entries.append(dict(path=path.as_posix(), kind=item.kind, revision=item.revision))
         manifest = dict(scope=packet.scope, documents=entries)
         (root / folder / "study.packet.json").write_text(json.dumps(manifest), encoding="utf-8")
-        return root
+
+    def bind_sources(self, packet, folder, *, via="python"):
+        self.write_packet(packet, folder)
+        path = (Path(folder) / "study.packet.json").as_posix()
+        read = self.request("pv_inspect", action="read", via=via, sources=[path], project=packet.scope)
+        self.assertEqual(read["intake_state"], "needs_binding")
+        submission, = json.loads(packet.assets()["evidence/submission.json"])
+        bound = self.request("pv_inspect", action="bind", via=via, evidence_id=read["evidence_id"], submission=submission)
+        self.assertEqual(bound["status"], "ok", bound.get("remedy"))
+        self.assertEqual(bound["evidence_id"], packet.evidence_id)
+        self.assertEqual(bound["assurance_level"], "operator_interpreted")
+        return bound
 
     def source_binding(self, packet, folder):
-        self.write_packet(packet, folder)
-        inspected = self.request("pv_inspect", sources=[folder + "/study.packet.json"], project=packet.scope)
-        self.assertEqual(inspected["status"], "ok", inspected.get("remedy"))
-        owner, = [item["fact_id"] for item in inspected["facts"] if item["field"] == "authorization"]
-        return dict(evidence_id=inspected["evidence_id"], case_id=packet.scope, authority_id=owner)
+        bound = self.bind_sources(packet, folder)
+        return dict(evidence_id=bound["evidence_id"], case_id=packet.scope, authority_id=bound["authority_id"])
 
-    def retrofit_packet(self):
-        base = self.inspect()
-        document = Document("Upgrade.txt", "text", "R7", b"Signed retrofit options: Birch, Cedar\nStart limit: 3")
-        evidence = Evidence(document.source(base.scope), base.scope)
-        for option in ("Birch", "Cedar"):
-            evidence.add(Token(option, "line:1"), "candidate", option, "approved", "project", base.scope,
-                         f"candidate={option}")
-        evidence.add(Token("3", "line:2"), "start_limit", 3, "approved", "project", base.scope, "project")
-        supplement = evidence.batch()
-        batch = domain.ExtractionBatch(base.batch.sources + supplement.sources, base.batch.facts + supplement.facts)
-        return replace(base, documents=base.documents + (document,), batch=batch)
+    def revision_packet(self, parent, *, retain=False):
+        # Preserve the installed survey and cite the new signed instruction alongside it.
+        text = (b"Retain the installed 18 degree field and wiring." if retain else
+                b"Revise South tilt from 18 to 20 degrees, retain wiring and compare E_Grid.")
+        addendum = Document("Revision.txt", "text", "B", text)
+        read = self.service.inspect("campus", (*documents(), addendum))
+        number, = [b.block_id for b in read.blocks if b.source_id == addendum.logical_id]
+        citation = dict(block=number)
+        payload = plant.bind_payload(read, purpose="revision", parent=None if retain else parent, objective="E_Grid")
+        payload["remaining"] = [item for item in payload["remaining"] if item["at"] != [citation]]
+        owner = next(item for item in payload["instruments"] if item["role"] == "owner")
+        owner["at"].append(citation)
+        for claim in payload["claims"]:
+            if claim["body"]["kind"] in ("grant", "delta") or claim["id"] == "geometry":
+                claim["at"].append(citation)
+        return self.service.bind_inspection(read, payload)
 
     def test_signed_retrofits_do_not_replace_or_block_installed_baseline(self):
-        packet = self.retrofit_packet()
+        terms = dict(candidates=("Birch", "Cedar"), start_limit=3, objective="E_Grid", loss_channel="IL_Imax")
+        instruction = ("Acquire the installed baseline. Compare Birch and Cedar on E_Grid after checking IL_Imax. "
+                       "Allow three starts including the installed baseline.")
+        originals = documents(authorization=instruction)
+        read = self.service.inspect("campus", originals)
+        payload = plant.bind_payload(read, start_limit=3)
+        general = next(item for item in payload["claims"] if item["id"] == "owner")
+        named = dict(general, body=dict(general["body"], candidates=list(terms["candidates"])))
+        payload["claims"].append(dict(named, id="options"))
+        packet = self.service.bind_inspection(read, payload)
+        self.set_weather(packet)
         names, identity = evidence_policy(packet)
         self.assertEqual(names, ("Birch", "Cedar"))
         self.assertEqual(identity, domain.fingerprint("evidence-policy", packet.evidence_id, names))
-        owner, = [item for item in packet.batch.facts if item.field == "authorization"]
+        owner = approved_owner(packet)
         for purpose in ("design", "revision"):
             with self.assertRaisesRegex(ValueError, "full signed set"):
-                self.service.plan_evidence(packet, authority_id=owner.fact_id, purpose=purpose, budget=1)
+                self.service.plan_evidence(packet, authority_id=owner, purpose=purpose, budget=1)
         self.assertEqual(self.engine.conversions, 0)
-        plan = self.service.plan_evidence(packet, authority_id=owner.fact_id, purpose="as_built", budget=1)
+        plan = self.service.plan_evidence(packet, authority_id=owner, purpose="as_built", budget=1)
         self.assertEqual(plan.policy.allowed_candidates, ("field",))
         self.assertEqual(validate_option_set(packet, plan), ())
-        self.assertEqual(plan.candidates[0].model.spec.wiring.topology, packet.topology(True))
+        self.assertEqual(plan.candidates[0].model.spec.wiring.topology, packet.register(True)[0])
         self.assertEqual(plan.policy.ledger.evidence_id, packet.evidence_id)
         result = self.service.execute_plan(plan, plan_sha256=plan.plan_sha256)
         self.assertEqual((result.budget_used, len(self.engine.starts)), (1, 1))
@@ -137,24 +167,26 @@ class ServiceVerificationTests(unittest.TestCase):
         check_budget(packet, result.budget_used + 2)
         with self.assertRaisesRegex(ValueError, "signed start limit"):
             check_budget(packet, result.budget_used + 3)
-        instruction = replace(owner, raw="Compare only after checking IL_Imax")
-        facts = tuple(instruction if item == owner else item for item in packet.batch.facts)
-        mandate = replace(packet, batch=replace(packet.batch, facts=facts))
-        self.assertEqual(loss_terms(mandate, owner.fact_id, None, purpose="as_built"), (None, None))
-        channel, basis = loss_terms(mandate, owner.fact_id, parent, purpose="revision")
-        self.assertEqual(channel, "IL_Imax")
-        self.assertEqual(basis.authority_id, next(item.fact_id for item in facts
-                                                  if item.field == "zero_loss_comparison_basis"))
-        missing = tuple(item for item in facts if item.field != "zero_loss_comparison_basis")
+        self.assertEqual(loss_terms(packet, owner, None, purpose="as_built"), (None, None))
+        restricted = self.inspect(parent=parent, **terms, authorization=instruction)
         with self.assertRaisesRegex(ValueError, "baseline_loss_not_observed"):
-            loss_terms(replace(packet, batch=replace(packet.batch, facts=missing)), owner.fact_id, parent)
+            loss_terms(restricted, approved_owner(restricted), parent, purpose="revision")
+        mandate = self.inspect(parent=parent, **terms, zero_loss_basis="Independent meter check",
+                               authorization=instruction + " Independent meter check permits zero-loss comparison.")
+        channel, basis = loss_terms(mandate, approved_owner(mandate), parent, purpose="revision")
+        self.assertEqual(channel, "IL_Imax")
+        self.assertEqual(basis.authority_id, next(item.fact_id for item in mandate.ledger.facts
+                                                  if item.field == "zero_loss_comparison_basis"))
 
     def test_revision_policy_intersects_locks_but_not_evidence_requirements(self):
-        packet = self.inspect(roof=True)
-        plan = self.service.plan_design(packet, components(self.service, packet))
-        policy = replace(plan.policy, ledger=replace(plan.policy.ledger, purpose="revision"))
-        swap = domain.AuthorizedChange("equipment", plan.authority_id, "1" * 64)
-        tilt = domain.AuthorizedChange("geometry", plan.authority_id, "2" * 64)
+        packet = self.inspect(roof=True, purpose="revision")
+        policy = domain.ConstraintPolicy(packet.ledger, (), (), ("native_readback",), 1, ("field",), None,
+                                         packet.holds, granted_uses=packet.granted_uses,
+                                         reviewed_uses=packet.reviewed_uses, accountable_uses=packet.accountable_uses,
+                                         disclosure_sha256=packet.disclosure_sha256)
+        owner = approved_owner(packet)
+        swap = domain.AuthorizedChange("equipment", owner, "1" * 64)
+        tilt = domain.AuthorizedChange("geometry", owner, "2" * 64)
         first = replace(policy, allowed_candidates=("Drive",), locked_fields=("weather", "geometry", "capacity"),
                         changes=(swap,))
         second = replace(policy, allowed_candidates=("Rack",), locked_fields=("capacity", "equipment", "weather"),
@@ -170,7 +202,7 @@ class ServiceVerificationTests(unittest.TestCase):
     def test_electrical_infeasibility_reports_the_cause_before_conversion(self):
         originals = tuple(replace(item, data=item.data.replace(b"VMaxIEC=1500", b"VMaxIEC=600"))
                           if item.kind == "PAN" else item for item in documents(roof=True))
-        packet = self.service.inspect("campus", originals)
+        packet = plant.bound_inspection("campus", originals, roof=True)
         binding = self.source_binding(packet, "short-series")
         reply = self.request("pv_plan_design", family="ci_roof", purpose="design", budget=1, **binding)
         self.assertEqual(reply["status"], "blocked")
@@ -178,12 +210,42 @@ class ServiceVerificationTests(unittest.TestCase):
         self.assertIn("voltage", reply["remedy"])
         self.assertEqual((self.engine.conversions, self.engine.starts), (0, []))
 
+    def quarry_options(self, *, indicative=False):
+        options = ("Copper", "Willow")
+        terms = ("Maximize year-one revenue for Copper and Willow. Copper retains the installed rating. "
+                 "Willow uses the 600 V variant." if not indicative else
+                 "Maximize year-one revenue for Copper and Willow. Willow pricing is indicative only.")
+        sources = list(documents(roof=True, authorization=terms))
+        settlement = b"Yard 2025: settle net E_Grid with deductions included."
+        sources.append(Document("Terms.txt", "commercial", "A", settlement))
+        deltas = []
+        if not indicative:
+            limited = plant.PANEL.replace(b"VMaxIEC=1500", b"VMaxIEC=600")
+            sources.append(Document("Limited.PAN", "PAN", "A", limited))
+            for name, panel in zip(options, (plant.PANEL, limited), strict=True):
+                swap = dict(op="replace", target="module", component_model="Mono361",
+                            component_sha256=sha256(panel).hexdigest())
+                deltas.append(dict(option=name, base_type="survey", base_ref="Survey.txt", operations=[swap]))
+        read = self.service.inspect("Quarry", tuple(sources))
+        payload = plant.bind_payload(read, roof=True, purpose="design", candidates=options, reference_candidate="Copper",
+                                     objective="year1_revenue", start_limit=2, deltas=deltas)
+        block, = [b.block_id for b in read.blocks if b.source_id == "Terms.txt"]
+        payload["remaining"] = [row for row in payload["remaining"] if row["at"] != [dict(block=block)]]
+        for key, value in (("settlement_boundary", "E_Grid"), ("settlement_deduction", "included")):
+            body = dict(kind="datum", subject="project", scope="commercial", condition="declared",
+                        field=key, value=value, account="Yard", period="2025")
+            payload["claims"].append(dict(id=key, instrument="commercial", at=[dict(block=block)], body=body))
+        if indicative:
+            body = dict(kind="datum", subject="Willow", scope="commercial", condition="declared",
+                        field="offer_status", value="indicative")
+            payload["claims"].append(dict(id="estimate", instrument="commercial", option="Willow",
+                                          at=payload["claims"][0]["at"], body=body))
+        bound = self.service.bind_inspection(read, payload)
+        self.set_weather(bound)
+        return self.bind_sources(bound, "quarry", via="python" if indicative else "cli")
+
     def test_indicative_offer_preserves_measurements_but_withholds_commercial_comparison(self):
-        root = self.engine.workspace.parent
-        sources = write_originals(root, "Quarry", economics="withheld", year=2025)
-        self.engine.stamps = tuple(row.split(";")[1].replace(" ", "T") for row in
-                                   (root / "base" / "anemometer.csv").read_text().splitlines()[1:])
-        packet = self.request("pv_inspect", sources=sources, project="Quarry")
+        packet = self.quarry_options(indicative=True)
         plan = self.request("pv_plan_comparison", authority_id=packet["authority_id"], budget=2, case_id="Quarry",
                             evidence_id=packet["evidence_id"], policy_id=packet["policy_id"],
                             candidate_ids=["Willow", "Copper"])
@@ -196,17 +258,13 @@ class ServiceVerificationTests(unittest.TestCase):
         self.assertEqual(len(result["settlement"]), 2)
         self.assertNotIn("selected_id", result["outcome"])
         self.assertNotIn("compare", result["permitted_uses"])
-        self.assertEqual([hold["subject"] for hold in result["holds"] if hold["code"] == "commercial_gap"], ["Willow"])
+        gaps = {hold["subject"] for hold in result["holds"] if hold["code"] == "commercial_gap"}
+        self.assertEqual(gaps, {"Willow", "candidate=Willow"})
 
     def test_infeasible_original_option_is_sealed_but_never_dispatched(self):
         root = self.engine.workspace.parent
-        sources = write_originals(root, "Quarry", economics="firm", year=2025)
-        panel = root / "base" / "b42.PAN"
-        panel.write_bytes(panel.read_bytes().replace(b"VMaxIEC=1500", b"VMaxIEC=600"))
-        self.engine.stamps = tuple(row.split(";")[1].replace(" ", "T") for row in
-                                   (root / "base" / "anemometer.csv").read_text().splitlines()[1:])
-        packet = self.request("pv_inspect", via="cli", sources=sources, project="Quarry")
-        owner, = [fact["fact_id"] for fact in packet["facts"] if fact["field"] == "authorization"]
+        packet = self.quarry_options()
+        owner = packet["authority_id"]
         plan = self.request("pv_plan_comparison", via="mcp", authority_id=owner, budget=2, case_id="Quarry",
                             evidence_id=packet["evidence_id"], policy_id=packet["policy_id"],
                             candidate_ids=["Willow", "Copper"])
@@ -260,7 +318,7 @@ class ServiceVerificationTests(unittest.TestCase):
         self.request("pv_export", study_id=acquired["study_id"], destination="parent.zip")
         root = self.engine.workspace.parent
         parent = verify_archive((root / "parent.zip").read_bytes()).adjudication.receipts[0].receipt
-        child = self.inspect(parent=parent.execution.model.spec)
+        child = self.revision_packet(parent)
         revision = dict(self.source_binding(child, "redevelopment"), project="Field.PRJ", variant="Field.VC0",
                         year=2025, budget=3, baseline_run_id=acquired["run_id"])
         for wrong in (dict(year=2026), dict(budget=2), dict(variant="Field.VC1")):
@@ -276,7 +334,8 @@ class ServiceVerificationTests(unittest.TestCase):
         conversions = self.engine.conversions
         self.assertEqual(self.request("pv_plan_revision", changes=changed, **revision)["status"], "blocked")
         self.assertEqual(self.engine.conversions, conversions)
-        self.check_parent_allowance(revision, proposed)
+        retained = dict(revision, **self.source_binding(self.revision_packet(parent, retain=True), "retained"))
+        self.check_parent_allowance(retained, self.request("pv_plan_revision", **retained))
         stale_job = self.request("pv_execute", plan_sha256=proposed["plan_sha256"], request_id="river-start")
         self.assertEqual((stale_job["status"], len(self.engine.starts)), ("blocked", 2))
         result = self.request("pv_execute", plan_sha256=proposed["plan_sha256"])
@@ -342,7 +401,7 @@ class ServiceVerificationTests(unittest.TestCase):
         self.request("pv_export", study_id=acquired["study_id"], destination="yard.zip")
         baseline = verify_archive((self.engine.workspace.parent / "yard.zip").read_bytes())
         parent = baseline.adjudication.receipts[0].receipt
-        revised = self.source_binding(self.inspect(parent=parent.execution.model.spec), "yard-changes")
+        revised = self.source_binding(self.revision_packet(parent, retain=True), "yard-changes")
         revised["baseline_run_id"] = acquired["run_id"]
         previews = [self.request("pv_plan_revision", project="Field.PRJ", variant="Field.VC0", year=2025,
                                  budget=budget, **revised) for budget in (2, 3)]
@@ -353,7 +412,7 @@ class ServiceVerificationTests(unittest.TestCase):
                           comparison["required_starts"]), (1, 1, 2, 2))
         self.assertEqual(len(self.engine.starts), 1)
         result = self.request("pv_execute", plan_sha256=comparison["plan_sha256"])
-        self.assertEqual(result["budget_used"], 3, result.get("remedy"))
+        self.assertEqual(result.get("budget_used"), 3, result.get("remedy"))
         self.assertEqual((result["parent_charges"], result["remaining_budget"]), (1, 0))
         self.assertEqual(len(result["quantities"]), 2)
         self.assertEqual(self.request("pv_execute", plan_sha256=comparison["plan_sha256"]), result)
@@ -361,15 +420,16 @@ class ServiceVerificationTests(unittest.TestCase):
 
     def test_real_service_continues_across_independent_surface_instances(self):
         packet = self.inspect(roof=True, sensitivity=True)
-        root = self.write_packet(packet)
-        inspected = self.request("pv_inspect", via="cli", sources=["study.packet.json"])
+        root = self.engine.workspace.parent
+        inspected = self.bind_sources(packet, "", via="cli")
         self.assertEqual(inspected["evidence_id"], packet.evidence_id)
-        self.assertEqual(len(inspected["holds"]), 4)
-        authority, = [item["fact_id"] for item in inspected["facts"] if item["field"] == "authorization"]
+        self.assertIn("sensitivity_only", {hold["code"] for hold in inspected["holds"]})
+        authority = inspected["authority_id"]
         preview = self.request("pv_plan_design", via="mcp", case_id="campus", budget=1, purpose="design", family="ci_roof",
                                authority_id=authority, evidence_id=packet.evidence_id)
         self.assertEqual(preview["status"], "planned", preview.get("remedy"))
-        self.assertEqual(preview["holds"], inspected["holds"])
+        for hold in inspected["holds"]:
+            self.assertIn(hold, preview["holds"])
         self.assertEqual(preview["objective"], "E_Grid")
         self.assertTrue(any(fact["field"] == "tariff" for fact in preview["facts"]))
         approval = dict(plan_sha256=preview["plan_sha256"], request_id="job-123")
@@ -423,11 +483,13 @@ class ServiceVerificationTests(unittest.TestCase):
 
     def test_source_approval_idempotency_export_and_tariff_only_reuse(self):
         packet = self.inspect(roof=True)
-        self.assertIs(self.service.inspect("campus", packet.documents, evidence_id=packet.evidence_id), packet)
+        read = self.service.inspect("campus", packet.documents)
+        self.assertIs(self.service.inspect("campus", packet.documents, evidence_id=read.evidence_id), read)
+        self.assertNotEqual(read.evidence_id, packet.evidence_id)
         changed = tuple(replace(item, data=item.data.replace(b"0.08", b"0.10")) if item.kind == "commercial" else item
                         for item in packet.documents)
         with self.assertRaisesRegex(ValueError, "stale source evidence"):
-            self.service.inspect("campus", changed, evidence_id=packet.evidence_id)
+            self.service.inspect("campus", changed, evidence_id=read.evidence_id)
         plan = self.service.plan_design(packet.evidence_id, components(self.service, packet))
         for approval in (None, "0" * 64):
             with self.assertRaisesRegex(ValueError, "stale approval"):
@@ -439,6 +501,10 @@ class ServiceVerificationTests(unittest.TestCase):
         receipt, = self.service.get_results(plan.plan_sha256)
         self.assertEqual(receipt.execution.execution_id, plan.candidates[0].plan.execution_id)
         self.assertEqual(result.budget_used, 1)
+        self.assertEqual(result.outcome, domain.Withheld(("independent_review_required",)))
+        self.assertEqual(result.permitted_uses, ("compare",))
+        self.assertTrue(all(finding.status == "verified" for finding in receipt.findings))
+        self.assertFalse(receipt.holds.prohibits("compare"))
         archive = self.service.export_study(result)
         study = verify_archive(archive)
         priced = self.service.reprice(study, TariffSchedule("USD", -420, 0.18, 0.08))
@@ -457,6 +523,10 @@ class ServiceVerificationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "independent adjudication mismatch"):
             verify_study(build_archive(forged, assets=assets), provider=self.engine, replay=False)
         self.assertEqual(report["study_id"], updated.study_id)
+        self.assertEqual(report["verification"], dict(
+            archive_integrity="passed", source_anchors="passed", machine_reconstruction="passed",
+            documentary_review="unreviewed", engineering_recomputation="passed", native_replay="not_requested"))
+        self.assertEqual(report["disclosure"], packet.disclosure_summary())
         self.assertFalse(report["replayed"])
         self.assertIsNone(report["replay_parity"])
         self.assertEqual((len(self.engine.starts), self.engine.conversions), (1, 1))
@@ -467,7 +537,7 @@ class ServiceVerificationTests(unittest.TestCase):
         plan = self.service.plan_design(packet, prepared, purpose="as_built")
         original = self.service.execute_plan(plan, plan_sha256=plan.plan_sha256)
         parent, = self.service.get_results(original)
-        child = self.inspect(parent=parent.execution.model.spec)
+        child = self.revision_packet(parent)
         revision = self.service.plan_revision(child, prepared, parent=parent, budget=2)
         result = self.service.execute_plan(revision, plan_sha256=revision.plan_sha256)
         with TemporaryDirectory() as temporary:
@@ -481,6 +551,12 @@ class ServiceVerificationTests(unittest.TestCase):
             operations = build_operations(root=root, provider=engine)
             integrity = invoke(operations, "pv_verify", dict(artifact=artifact, mode="integrity"))
             audit = asyncio.run(self.mcp_request(operations, "pv_verify", dict(artifact=artifact, mode="audit")))
+            self.assertEqual(integrity["status"], "ok", integrity.get("remedy"))
+            self.assertEqual(audit["status"], "withheld", audit.get("remedy"))
+            self.assertEqual(audit["verification"], dict(
+                archive_integrity="passed", source_anchors="passed", machine_reconstruction="passed",
+                documentary_review="unreviewed", engineering_recomputation="passed", native_replay="not_requested"))
+            self.assertEqual(audit["disclosure"]["review_status"], "unreviewed")
             for key in ("scope", "authority_id", "run_ids"):
                 self.assertEqual(audit[key], integrity[key])
             self.assertEqual(audit["run_ids"], [parent.run_id, audit["quantities"][0]["run_id"]])
@@ -493,6 +569,8 @@ class ServiceVerificationTests(unittest.TestCase):
             verified = invoke(receiver, "pv_execute", dict(plan_sha256=preview["plan_sha256"]))
             self.assertEqual(verified.get("study_id"), audit["study_id"], verified.get("remedy"))
             self.assertEqual(verified["run_ids"], audit["run_ids"])
+            self.assertEqual(verified["verification"], dict(audit["verification"], native_replay="passed"))
+            self.assertEqual(verified["disclosure"], audit["disclosure"])
             self.assertEqual((len(engine.starts), engine.conversions), (2, 0))
 
     def test_d3_verified_zero_stops_before_challenger_unless_independently_authorized(self):
@@ -504,19 +582,25 @@ class ServiceVerificationTests(unittest.TestCase):
         loss = parent.observed_loss("IL_Imax")
         self.assertEqual(loss.loss_kwh, 0.0)
         self.assertGreater(loss.denominator_kwh, 0)
-        child = self.inspect(parent=parent.execution.model.spec)
+        child = self.inspect(parent=parent, objective="E_Grid", loss_channel="IL_Imax",
+                             zero_loss_basis="Independent meter check",
+                             authorization="Retain wiring and set South tilt to 20 degrees. Check IL_Imax. "
+                                           "Compare E_Grid even at zero loss using the independent meter check.")
         options = dict(parent=parent, budget=2, loss_channel="IL_Imax")
         blocked = self.service.plan_revision(child, prepared, **options)
         self.assertEqual(blocked, domain.Withheld(("baseline_loss_not_observed",)))
         self.assertEqual((len(self.engine.starts), self.engine.conversions), (1, 1))
         basis, = [item for item in child.batch.facts if item.field == "zero_loss_comparison_basis"]
-        approved = self.service.plan_revision(child, prepared, zero_loss_comparison_basis=basis.fact_id, **options)
+        proof = domain.ZeroLossBasis(basis.fact_id, basis.normalized)
+        approved = self.service.plan_revision(child, prepared, zero_loss_comparison_basis=proof, **options)
         self.assertEqual(approved.policy.zero_loss_comparison_basis.authority_id, basis.fact_id)
         with self.assertRaisesRegex(ValueError, "stale approval"):
             self.service.execute_plan(approved, plan_sha256=plan.plan_sha256)
         self.assertEqual(len(self.engine.starts), 1)
         revised = self.service.execute_plan(approved, plan_sha256=approved.plan_sha256)
         self.assertEqual(revised.budget_used, 2)
+        self.assertEqual(revised.outcome, domain.Withheld(("independent_review_required",)))
+        self.assertEqual(revised.permitted_uses, ("compare",))
         self.assertEqual((len(self.engine.starts), self.engine.conversions), (2, 1))
 
     def test_d5_reconstructed_restrictions_reject_even_a_consistently_resealed_study(self):
@@ -525,7 +609,8 @@ class ServiceVerificationTests(unittest.TestCase):
         result = self.service.execute_plan(plan, plan_sha256=plan.plan_sha256)
         self.assertIsInstance(result.outcome, domain.Withheld)
         self.assertIsNone(getattr(result.outcome, "selected_id", None))
-        expected = {"sensitivity_only", "recommendation_restricted", "construction_restricted", "quotation_restricted"}
+        expected = {"sensitivity_only", "recommendation_restricted", "construction_restricted",
+                    "quotation_restricted", "unresolved_conflict"}
         for record in (plan.policy, plan.candidates[0].model, result, result.receipts[0].receipt):
             self.assertEqual({hold.code for hold in record.holds.holds}, expected)
         archive = self.service.export_study(result)

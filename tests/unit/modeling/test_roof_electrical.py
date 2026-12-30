@@ -217,21 +217,33 @@ class AuthorityTests(unittest.TestCase):
             self.assertTrue(holds.prohibits("launch"))
             self.assertEqual(holds.holds[0].subject, plane.plane_id)
 
-    def test_unresolved_section_and_revoked_or_placeholder_authority(self):
+    def test_unresolved_section_cannot_cover_a_plane(self):
         resolved = tuple(key for key in self.register.resolved_ids if key != "section")
         register = replace(self.register, resolved_ids=resolved)
         self.assertTrue(roof_holds(register, (DECK,)).prohibits("launch"))
-        for plane, text in ((DECK, "TBD"), (DECK, "n/a"), (ANNEX, "not authorized"),
-                            (ANNEX, "denied"), (ANNEX, "yes"), (ANNEX, "revoked by reviewer")):
-            facts = tuple(replace(item, raw=text) if item.fact_id == plane.roof_authority_id else item
-                          for item in self.register.facts)
-            register = replace(self.register, facts=facts)
-            with self.subTest(text=text):
-                self.assertTrue(roof_holds(register, (plane,)).prohibits("launch"))
 
-    def test_study_disclaimer_does_not_invalidate_express_authority(self):
-        text = "Approved for sensitivity only; not authorized for construction"
-        facts = tuple(replace(item, raw=text) if item.fact_id == "study" else item for item in self.register.facts)
+    def test_restriction_holds_retain_uses_for_documented_and_study_planes(self):
+        block = domain.SourceBlock(1, "register", "A", "a" * 64, "section", 0, 2, "b" * 64)
+        anchors = (domain.Anchor(1, "register", 0, 2, block.content_sha256, True),)
+        for plane in (DECK, ANNEX):
+            for code, expected in (("roof_authority_missing", "roof_authority_missing"),
+                                   ("local_stop", "unresolved_conflict"), ("safety", "unresolved_conflict")):
+                with self.subTest(plane=plane.plane_id, code=code):
+                    claim = domain.RestrictionClaim("halt", "order", plane.plane_id, "plane", code,
+                                                    ("launch",), anchors)
+                    stop = domain.Hold("unresolved_conflict", "campus", "project", ("launch",),
+                                       ("register",), "Obtain clearance.")
+                    register = replace(self.register, blocks=(block,), restrictions=(claim,),
+                                       holds=domain.HoldSet((stop,)))
+                    holds = roof_holds(register, (plane,))
+                    derived, = (h for h in holds.holds if h.evidence_ids == ("halt",))
+                    self.assertEqual((derived.code, derived.prohibited_uses), (expected, ("launch",)))
+                    self.assertEqual(derived.subject, plane.plane_id)
+                    holds.includes(register.holds)
+
+    def test_explicit_study_authority_is_independent_of_display_text(self):
+        facts = tuple(replace(item, raw="display only") if item.fact_id == "study" else item
+                      for item in self.register.facts)
         holds = roof_holds(replace(self.register, facts=facts), (ANNEX,))
         self.assertFalse(holds.prohibits("launch"))
         self.assertTrue(holds.prohibits("construct"))
@@ -321,11 +333,26 @@ class RevisionTests(unittest.TestCase):
         stop = domain.Hold("safety", "deck", "plane", ("launch", "recommend"), ("new-survey",), "review")
         with self.assertRaisesRegex(ValueError, "launch"):
             validate_roof_revision(self.parent, child, policy=replace(policy, holds=domain.HoldSet((stop,))))
-        facts = tuple(replace(item, raw="permit revoked") if item.fact_id == "permit" else item
-                      for item in child.ledger.facts)
-        register = replace(child.ledger, facts=facts)
-        with self.assertRaisesRegex(ValueError, "authorize"):
-            validate_roof_revision(self.parent, replace(child, ledger=register), policy=replace(policy, ledger=register))
+
+    def test_withdrawn_grant_and_active_launch_restriction_block_revision(self):
+        child, policy = self.child(self.plane)
+        block = domain.SourceBlock(1, "register", "B", "a" * 64, "order", 0, 2, "b" * 64)
+        anchors = (domain.Anchor(1, "register", 0, 2, block.content_sha256, True),)
+        owner = domain.Instrument("owner", "campus", "owner", "client", "B", "issued", True, anchors)
+        grant = domain.GrantClaim("order", "owner", "campus", "revision", "grant", ("launch",), anchors)
+        issued = replace(child.ledger, blocks=(block,), instruments=(owner,), grants=(grant,))
+        approved = replace(policy, ledger=issued, granted_uses=("launch",))
+        validate_roof_revision(self.parent, replace(child, ledger=issued), policy=approved)
+        denied = replace(grant, claim_id="withdrawal", supersedes="order", disposition="deny", granted_uses=())
+        restriction = domain.RestrictionClaim("stop", "owner", "deck", "plane", "owner_stop", ("launch",), anchors)
+        stop = domain.Hold("unresolved_conflict", "deck", "plane", ("launch",), ("stop",), "Resolve withdrawal.")
+        register = replace(issued, grants=(grant, denied), restrictions=(restriction,), holds=domain.HoldSet((stop,)))
+        holds = roof_holds(register, child.planes)
+        with self.assertRaisesRegex(ValueError, "positive grant"):
+            replace(approved, ledger=register, holds=holds)
+        with self.assertRaisesRegex(ValueError, "launch"):
+            validate_roof_revision(self.parent, replace(child, ledger=register, holds=holds),
+                                   policy=replace(policy, ledger=register, holds=holds))
 
     def test_direct_proposal_cannot_recycle_proposed_parent_authority(self):
         original = self.parent

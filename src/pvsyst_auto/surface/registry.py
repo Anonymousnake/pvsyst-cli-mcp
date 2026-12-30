@@ -11,7 +11,7 @@ from pydantic import JsonValue, ValidationError
 from . import schemas
 
 
-Argument = str | int | bool | tuple[str, ...] | tuple[dict[str, str], ...]
+Argument = str | int | float | bool | tuple["Argument", ...] | dict[str, "Argument"]
 
 
 class ServiceProtocol(Protocol):
@@ -35,7 +35,7 @@ OPERATIONS = (
     Operation("pv_status", schemas.Status, "Check runtime, native capabilities and license status or administer the license."),
     Operation("pv_catalog", schemas.Catalog, "Search projects, variants, components or sites in the workspace."),
     Operation("pv_inspect", schemas.Inspect,
-              "Inspect cited facts, conflicts and saved state. Supply workspace sources or a bound evidence_id, not both."),
+              "Read sources or evidence_id. Bind claims or review a submission against evidence_id."),
     Operation("pv_component", schemas.Component,
               "Qualify or prepare a component from workspace sources or a bound evidence_id."),
     Operation("pv_weather", schemas.Weather, "Acquire, bind or validate site weather from a named source."),
@@ -85,7 +85,11 @@ def invoke(service: ServiceProtocol, name: str, arguments: object) -> dict[str, 
         path = issue["loc"][:-1] if issue["type"] == "extra_forbidden" else issue["loc"]
         location = ".".join(map(str, path)) or "request"
         return {"status": "invalid", "message": f"{location}: {issue['msg']}"}
-    parameters = request.model_dump(exclude={"detail"}, exclude_none=True)
+    # detail only controls projection. A plain read is the service's default operation.
+    excluded = {"detail"}
+    if isinstance(request, schemas.Inspect) and request.action == "read":
+        excluded.add("action")
+    parameters = request.model_dump(exclude=excluded, exclude_none=True)
     try:
         reply = service.invoke(name, **parameters)
         return serialize(reply, request.detail)

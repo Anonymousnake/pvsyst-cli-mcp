@@ -37,19 +37,43 @@ def _integer(value: str) -> int:
     return int(value)
 
 
+def _json_object(value: str) -> dict[str, JsonValue]:
+    try:
+        return decode_object(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+
+
+def _flag_shape(field: JsonSchemaValue, definitions: JsonSchemaValue) -> JsonSchemaValue:
+    if "$ref" in field:
+        field = definitions.get(field["$ref"].split("/")[-1], field)
+    for keyword in ("anyOf", "oneOf"):
+        if keyword in field:
+            options = [item for item in field[keyword] if item.get("type") != "null"]
+            if len(options) == 1:
+                return _flag_shape(options[0], definitions)
+    return field
+
+
 def _flags(parser: argparse.ArgumentParser, schema: JsonSchemaValue) -> None:
+    definitions = schema.get("$defs", {})
     for name, field in schema["properties"].items():
         flag = "--" + name.replace("_", "-")
-        shape = field["anyOf"][0] if "anyOf" in field else field
-        kind = shape["type"]
+        shape = _flag_shape(field, definitions)
+        kind = shape.get("type")
         help_text = "required" if name in schema.get("required", ()) else "optional"
-        if kind == "array" and "$ref" in shape["items"]:
-            reference = shape["items"]["$ref"].split("/")[-1]
-            fields = tuple(schema["$defs"][reference]["properties"])
-            parser.add_argument(flag, action=_AppendRecord, nargs=len(fields), metavar=fields,
-                                help=f"{help_text}; repeat per record")
-        elif kind == "array":
-            parser.add_argument(flag, action="append", help=f"{help_text}; repeat per item")
+        if kind == "array":
+            item = _flag_shape(shape["items"], definitions)
+            fields = item.get("properties", {})
+            if fields and all(part.get("type") == "string" for part in fields.values()):
+                parser.add_argument(flag, action=_AppendRecord, nargs=len(fields), metavar=tuple(fields),
+                                    help=f"{help_text}; repeat per record")
+            else:
+                parser.add_argument(flag, action="append", type=str if item.get("type") == "string" else _json_object,
+                                    help=f"{help_text}; repeat per item")
+        elif kind == "object" or any(key in shape for key in ("$ref", "oneOf", "anyOf")):
+            parser.add_argument(flag, action=_SingleValue, type=_json_object, metavar="JSON",
+                                help=f"{help_text}; one JSON object")
         elif kind == "boolean":
             parser.add_argument(flag, action=_SingleValue, nargs=0, help=help_text)
         else:

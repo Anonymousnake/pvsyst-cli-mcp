@@ -42,7 +42,7 @@ class RequestTests(unittest.TestCase):
         self.assert_invalid("pv_results", {})
 
     def test_duplicate_references_and_control_characters_never_reach_service(self):
-        source_shape = schemas.Inspect.model_json_schema()["properties"]["sources"]["anyOf"][0]["items"]
+        source_shape = schemas.Inspect.model_json_schema()["properties"]["sources"]["items"]
         for value in ("\x00", "file\nother", "site\x7f", "\tfile", "file\r", "file\n"):
             self.assertRegex(value, source_shape["not"]["pattern"])
             self.assert_invalid("pv_inspect", {"sources": [value]})
@@ -217,16 +217,32 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(list(REGISTRY), policy["tools"])
         self.assertEqual(len(OPERATIONS), 16)
         self.assertEqual(len(wire), measured["bytes"])
-        self.assertLessEqual(len(wire), 30_000)
-        self.assertLessEqual(measured["schema_depth"], 10)
+        self.assertLessEqual(len(wire), 25_500)
+        self.assertLessEqual(measured["schema_depth"], 8)
         for tool in listing.tools:
             self.assertEqual(tool.input_schema, REGISTRY[tool.name].request.model_json_schema())
             self.assertIs(tool.input_schema["additionalProperties"], False)
+            self.assert_closed_objects(tool.input_schema)
             for field in tool.input_schema["properties"].values():
                 shape = field["anyOf"][0] if "anyOf" in field else field
-                if shape["type"] == "array":
+                if "$ref" in shape:
+                    shape = tool.input_schema["$defs"][shape["$ref"].split("/")[-1]]
+                if "oneOf" in shape:
+                    self.assertEqual([item["$ref"] for item in shape["oneOf"]],
+                                     ["#/$defs/BindSubmission", "#/$defs/ReviewSubmission"])
+                elif shape["type"] == "array":
                     self.assertEqual(shape["minItems"], 1)
                     self.assertIs(shape["uniqueItems"], True)
+
+    def assert_closed_objects(self, node):
+        if isinstance(node, dict):
+            if node.get("type") == "object":
+                self.assertIs(node["additionalProperties"], False)
+            for child in node.values():
+                self.assert_closed_objects(child)
+        elif isinstance(node, list):
+            for child in node:
+                self.assert_closed_objects(child)
 
     async def test_sdk_invalid_request_and_runtime_error_return_structured_errors(self):
         service = Mock()

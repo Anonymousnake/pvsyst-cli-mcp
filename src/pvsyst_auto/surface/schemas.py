@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from types import MappingProxyType
-from typing import Annotated, Literal, TypedDict
+from typing import Annotated, Literal, NamedTuple, TypedDict
 
 from pydantic import (
     AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, JsonValue, SerializerFunctionWrapHandler,
-    model_serializer, model_validator,
+    ValidationError, model_serializer, model_validator,
 )
 from pydantic.json_schema import JsonSchemaValue
 
@@ -29,6 +30,13 @@ def _reject_constant(value: str) -> None:
     raise ValueError("non-finite JSON number")
 
 
+def _finite_float(token: str) -> float:
+    number = float(token)
+    if not math.isfinite(number):
+        raise ValueError("non-finite JSON number")
+    return number
+
+
 def decode_object(document: str | bytes) -> dict[str, JsonValue]:
     """Check raw CLI and MCP input before a JSON decoder can discard an earlier approval."""
     duplicate = False
@@ -46,7 +54,7 @@ def decode_object(document: str | bytes) -> dict[str, JsonValue]:
         return result
 
     text = document.decode("utf-8") if isinstance(document, bytes) else document
-    payload = json.loads(text, object_pairs_hook=collect, parse_constant=_reject_constant)
+    payload = json.loads(text, object_pairs_hook=collect, parse_constant=_reject_constant, parse_float=_finite_float)
     if not isinstance(payload, dict):
         raise InvalidObject("expected one JSON object")
     if duplicate:
@@ -101,6 +109,17 @@ class WireModel(BaseModel):
         strict=True, extra="forbid", frozen=True, allow_inf_nan=False, revalidate_instances="always",
     )
 
+    @classmethod
+    def __get_pydantic_json_schema__(cls, core_schema, handler):
+        # Omit redundant tool annotations. Required fields and nullable branches carry the constraints.
+        schema = super().__get_pydantic_json_schema__(core_schema, handler)
+        schema.pop("title", None)
+        for field in schema.get("properties", {}).values():
+            field.pop("title", None)
+            if field.get("default", ...) is None:
+                del field["default"]
+        return schema
+
 
 class Change(WireModel):
     key: ChangeField
@@ -138,9 +157,373 @@ class EvidenceRequest(Request):
         return self
 
 
-class Inspect(EvidenceRequest):
-    project: Reference | None = None
-    variant: Reference | None = None
+Positive = Annotated[int, Field(ge=1)]
+Text = Annotated[str, Field(pattern=r"\S")]
+Scope = Literal["project", "plane", "inverter", "mppt", "string", "module", "commercial"]
+Purpose = Literal["as_built", "design", "revision"]
+AssuranceLevel = Literal["machine_structured", "independently_reviewed", "operator_interpreted"]
+IntakeState = Literal["ready", "needs_binding", "blocked"]
+InstrumentRole = Literal["owner", "grid", "surveyor", "manufacturer", "installer", "commercial", "reviewer"]
+InstrumentState = Literal["issued", "draft", "unsigned", "revoked", "expired", "superseded", "disputed"]
+ClaimDisposition = Literal["grant", "deny", "conditional", "unknown"]
+BlockDispositionKind = Literal["claimed", "background", "unresolved", "machine_decoded"]
+ReviewMethod = Literal["engineer", "independent_agent", "external_attestation"]
+ReviewVerdict = Literal["agree", "dispute", "incomplete"]
+VerifyState = Literal["passed", "failed", "not_checked", "not_requested", "unreviewed", "unavailable"]
+DeltaOpKind = Literal[
+    "keep", "set", "adjust", "replace", "add", "transfer", "disconnect", "resize", "register", "lock",
+]
+InspectView = Literal["blocks", "facts", "disclosure"]
+
+
+class _Definition:
+    """Emit a shared $defs entry for a repeated annotated type, preserving its validation."""
+
+    def __init__(self, name: str):
+        self.name = name
+
+    def __get_pydantic_core_schema__(self, source, handler):
+        return {**handler(source), "ref": self.name}
+
+
+Ref = Annotated[Reference, _Definition("Ref")]
+RefList = Annotated[References, _Definition("RefList")]
+Sha256 = Annotated[Digest, _Definition("Sha256")]
+Scalar = Annotated[Text | int | float, _Definition("Scalar")]
+# Some JSON Schema engines match $ just before a final newline.
+DecimalText = Annotated[
+    str, Field(pattern=r"^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$", json_schema_extra={"not": {"pattern": r"\n"}}),
+]
+Amount = Annotated[Budget | Annotated[float, Field(ge=0)] | DecimalText, _Definition("Amount")]
+Uses = Annotated[
+    tuple[Use, ...], DistinctItems, BeforeValidator(_sequence), AfterValidator(_distinct), _Definition("Uses"),
+]
+
+
+class InspectRecord(WireModel):
+    """Optional inputs can be omitted. Explicit null is never a wire value."""
+
+    @classmethod
+    def __get_pydantic_json_schema__(cls, core_schema, handler):
+        schema = super().__get_pydantic_json_schema__(core_schema, handler)
+        for name, field in schema["properties"].items():
+            if cls.model_fields[name].default is None:
+                choices = [item for item in field["anyOf"] if item != {"type": "null"}]
+                schema["properties"][name] = choices[0] if len(choices) == 1 else {"anyOf": choices}
+        return schema
+
+    @classmethod
+    def model_validate_json(cls, json_data: str | bytes | bytearray, **kwargs):
+        # A normal JSON decoder silently keeps only the last occurrence of a key.
+        try:
+            data = decode_object(bytes(json_data) if isinstance(json_data, bytearray) else json_data)
+        except ValueError as error:
+            issue = {"type": "json_invalid", "loc": (), "input": json_data, "ctx": {"error": str(error)}}
+            raise ValidationError.from_exception_data(cls.__name__, [issue]) from error
+        return cls.model_validate(data, **kwargs)
+
+    @model_validator(mode="after")
+    def check_present(self) -> InspectRecord:
+        if self.model_fields_set - type(self).model_fields.keys():
+            raise ValueError("unknown inspect fields")
+        if any(getattr(self, key) is None for key in self.model_fields_set):
+            raise ValueError("omit absent fields instead of sending null")
+        return self
+
+    @model_serializer(mode="wrap")
+    def wire_fields(self, handler: SerializerFunctionWrapHandler):
+        return {key: value for key, value in handler(self).items() if value is not None}
+
+
+class AnchorSpec(InspectRecord):
+    model_config = ConfigDict(json_schema_extra={"dependentRequired": {"occurrence": ["quote"]}})
+
+    block: Positive
+    quote: Text | None = None
+    occurrence: Positive | None = None
+
+    @model_validator(mode="after")
+    def check_occurrence(self) -> AnchorSpec:
+        if self.occurrence is not None and "quote" not in self.model_fields_set:
+            raise ValueError("occurrence requires a quote")
+        return self
+
+
+Anchors = Annotated[tuple[AnchorSpec, ...], Field(min_length=1), BeforeValidator(_sequence), _Definition("Anchors")]
+
+
+class SocketSpec(InspectRecord):
+    inverter: Ref
+    mppt: Positive
+    terminal: Ref
+
+
+class DeltaFields(NamedTuple):
+    required: tuple[str, ...] = ()
+    optional: tuple[str, ...] = ()
+
+
+DELTA_FIELDS = MappingProxyType({
+    "keep": DeltaFields(),
+    "set": DeltaFields(("field", "after_value"), ("unit",)),
+    "adjust": DeltaFields(("field", "before_value", "after_value", "unit")),
+    "replace": DeltaFields(("component_model",), ("component_sha256",)),
+    "add": DeltaFields(("component_model",), ("component_sha256",)),
+    "transfer": DeltaFields(("source_socket", "destination_socket")),
+    "disconnect": DeltaFields(optional=("source_socket",)),
+    "resize": DeltaFields(("field", "before_value", "after_value", "unit")),
+    "register": DeltaFields(("register_source_id",)),
+    "lock": DeltaFields(("field",)),
+})
+
+
+def _delta_schema(schema: JsonSchemaValue) -> None:
+    # Share a branch when two operations have identical field rules.
+    groups: dict[DeltaFields, list[str]] = {}
+    for op, fields in DELTA_FIELDS.items():
+        groups.setdefault(fields, []).append(op)
+    schema["oneOf"] = []
+    for (required, optional), ops in groups.items():
+        properties = {"op": {"enum": ops}}
+        if "after_value" in required and "set" not in ops:
+            properties["after_value"] = {"not": {"type": "boolean"}}
+        branch = {"properties": properties, "required": list(required)}
+        if optional:
+            branch["propertyNames"] = {"enum": ["op", "target", *required, *optional]}
+        else:
+            branch["maxProperties"] = 2 + len(required)
+        schema["oneOf"].append(branch)
+
+
+class DeltaOpSpec(InspectRecord):
+    model_config = ConfigDict(json_schema_extra=_delta_schema)
+
+    op: DeltaOpKind
+    target: Ref
+    field: Ref | None = None
+    before_value: Scalar | None = None
+    after_value: Scalar | bool | None = None
+    unit: Ref | None = None
+    source_socket: SocketSpec | None = None
+    destination_socket: SocketSpec | None = None
+    component_model: Ref | None = None
+    component_sha256: Sha256 | None = None
+    register_source_id: Ref | None = None
+
+    @model_validator(mode="after")
+    def check_operation(self) -> DeltaOpSpec:
+        fields = {name for name in type(self).model_fields if getattr(self, name) is not None}
+        required, optional = DELTA_FIELDS[self.op]
+        mandatory = {"op", "target", *required}
+        if isinstance(self.after_value, bool) and self.op != "set":
+            raise ValueError("only set accepts a boolean value")
+        if not mandatory <= fields <= mandatory.union(optional):
+            raise ValueError(f"invalid fields for delta operation {self.op}")
+        return self
+
+
+class InstrumentSpec(InspectRecord):
+    id: Ref
+    role: InstrumentRole
+    issuer: Ref
+    revision: Ref
+    state: InstrumentState
+    signed: bool
+    at: Anchors
+    issued_date: Ref | None = None
+    valid_until: Ref | None = None
+
+
+class Grant(InspectRecord):
+    kind: Literal["grant"]
+    purpose: Purpose
+    disposition: ClaimDisposition
+    uses: Uses
+    start_limit: Budget | None = None
+    candidates: RefList | None = None
+    reference_candidate: Ref | None = None
+    objective: Literal["E_Grid", "year1_revenue", "incremental_npv"] | None = None
+    loss_channel: Literal["IL_Imax", "IL_Pmax"] | None = None
+    absolute_tolerance: Annotated[float, Field(ge=0)] | None = None
+    relative_tolerance: Annotated[float, Field(ge=0, le=1)] | None = None
+    zero_loss_basis: Ref | None = None
+
+
+class Restrict(InspectRecord):
+    kind: Literal["restrict"]
+    subject: Ref
+    scope: Scope
+    code: Ref
+    prohibited_uses: Uses
+    locked_field: Ref | None = None
+
+
+class Grid(InspectRecord):
+    kind: Literal["grid"]
+    field: Literal["approved_capacity", "export_limit", "controller_limit"]
+    meter: Ref
+    direction: Literal["export", "import"]
+    value: Amount
+    unit: Ref
+    start_date: Ref | None = None
+    end_date: Ref | None = None
+
+
+class Band(InspectRecord):
+    kind: Literal["band"]
+    account: Ref
+    direction: Literal["import", "export"]
+    currency: Annotated[str, Field(pattern=r"^[A-Z]{3}$", max_length=3)]
+    rate: Amount
+    months: Annotated[tuple[Annotated[int, Field(ge=1, le=12)], ...], DistinctItems,
+                      BeforeValidator(_sequence), AfterValidator(_distinct)] | None = None
+    start_minute: Annotated[int, Field(ge=0, lt=1440)] | None = None
+    end_minute: Annotated[int, Field(gt=0, le=1440)] | None = None
+    day_type: Literal["all", "weekday", "weekend"] | None = None
+
+    @model_validator(mode="after")
+    def check_interval(self) -> Band:
+        if self.start_minute is not None and self.end_minute is not None and self.start_minute >= self.end_minute:
+            raise ValueError("empty or reversed tariff interval")
+        return self
+
+
+class Delta(InspectRecord):
+    kind: Literal["delta"]
+    base_type: Literal["run", "option", "survey"]
+    base_ref: Ref
+    operations: Annotated[tuple[DeltaOpSpec, ...], Field(min_length=1), BeforeValidator(_sequence)]
+    locked_fields: RefList | None = None
+
+
+DatumField = Literal[
+    "plane_origin", "capital_cost", "incremental_cost", "annual_opex", "incremental_opex", "quote_id",
+    "effective_date", "currency", "offer_status", "issue_date", "valid_until", "valuation_date",
+    "discount_rate", "study_years", "degradation", "tariff_escalation", "opex_escalation",
+    "terminal_current", "terminal_short_circuit", "mppt_min_voltage", "mppt_max_voltage", "absolute_voltage",
+    "cell_min_temperature", "cell_max_temperature", "rated_power", "module_width", "operating_voltage",
+    "open_circuit_voltage", "operating_current", "short_circuit_current", "mppt_count", "terminal_count",
+    "local_quantity", "total_quantity", "site", "weather_file", "equipment", "geometry", "roof_section",
+    "string_state", "settlement_boundary", "settlement_deduction", "study_only_authority", "installed_wiring",
+    "latitude", "longitude", "elevation_m", "utc_offset_minutes", "calendar", "cadence_seconds",
+    "tilt_deg", "azimuth_deg", "pitch_m", "wiring_loss", "mismatch",
+]
+
+
+class Datum(InspectRecord):
+    model_config = ConfigDict(json_schema_extra={"dependentRequired": {"account": ["period"], "period": ["account"]}})
+
+    kind: Literal["datum"]
+    field: DatumField
+    subject: Ref
+    scope: Scope
+    condition: Literal[
+        "declared", "installed", "energized", "disconnected", "locked_open", "STC", "operating", "approved", "study_only",
+    ]
+    value: Scalar
+    unit: Ref | None = None
+    account: Ref | None = None
+    period: Ref | None = None
+
+    @model_validator(mode="after")
+    def check_settlement(self) -> Datum:
+        if (self.account is None) != (self.period is None):
+            raise ValueError("supply account and period together")
+        return self
+
+
+class ClaimSpec(InspectRecord):
+    id: Ref
+    instrument: Ref
+    at: Anchors
+    body: Annotated[Grant | Restrict | Grid | Band | Delta | Datum, Field(discriminator="kind")]
+    option: Ref | None = None
+    supersedes: Ref | None = None
+
+
+class RemainingSpec(InspectRecord):
+    at: Anchors
+    state: Literal["background", "unresolved"]
+    reason: Text
+
+
+Claims = Annotated[tuple[ClaimSpec, ...], BeforeValidator(_sequence)]
+
+
+class BindSubmission(InspectRecord):
+    version: Literal["bind.v1"]
+    instruments: Annotated[tuple[InstrumentSpec, ...], BeforeValidator(_sequence)]
+    claims: Claims
+    remaining: Annotated[tuple[RemainingSpec, ...], BeforeValidator(_sequence)]
+    corrects: Sha256 | None = None
+
+
+class ReviewSubmission(InspectRecord):
+    version: Literal["review.v1"]
+    target_sha256: Sha256
+    uses: Uses
+    method: ReviewMethod
+    verdict: ReviewVerdict
+    proof_ref: Ref
+    findings: Annotated[tuple[Ref, ...], BeforeValidator(_sequence)] | None = None
+    independent_claims: Claims | None = None
+
+
+READ_ONLY_FIELDS = ("sources", "project", "variant", "cursor", "view")
+
+
+def _inspect_schema(schema: JsonSchemaValue) -> None:
+    schema["oneOf"] = [
+        {
+            "properties": {"action": {"const": "read"}, "submission": False, "submission_file": False},
+            "oneOf": [{"required": ["sources"]}, {"required": ["evidence_id"]}],
+            "dependentRequired": {"cursor": ["evidence_id"]},
+        },
+        *[
+            {
+                "required": ["action", "evidence_id"],
+                "properties": {
+                    "action": {"const": action}, **dict.fromkeys(READ_ONLY_FIELDS, False),
+                    "submission": {"properties": {"version": {"const": version}}},
+                },
+                "oneOf": [{"required": ["submission"]}, {"required": ["submission_file"]}],
+            }
+            for action, version in (("bind", "bind.v1"), ("review", "review.v1"))
+        ],
+    ]
+
+
+class Inspect(Request, InspectRecord):
+    model_config = ConfigDict(json_schema_extra=_inspect_schema)
+
+    action: Literal["read", "bind", "review"] = "read"
+    sources: References | None = None
+    evidence_id: Sha256 | None = None
+    project: Ref | None = None
+    variant: Ref | None = None
+    view: InspectView | None = None
+    cursor: Ref | None = None
+    submission: Annotated[BindSubmission | ReviewSubmission, Field(discriminator="version")] | None = None
+    submission_file: Ref | None = None
+
+    @model_validator(mode="after")
+    def check_action(self) -> Inspect:
+        if self.action == "read":
+            if (self.sources is None) == (self.evidence_id is None):
+                raise ValueError("supply exactly one of sources or evidence_id")
+            if self.cursor is not None and self.evidence_id is None:
+                raise ValueError("cursor requires evidence_id")
+            if self.submission is not None or self.submission_file is not None:
+                raise ValueError("read does not accept a submission")
+        else:
+            if self.evidence_id is None or any(getattr(self, field) is not None for field in READ_ONLY_FIELDS):
+                raise ValueError("bind and review require evidence_id without sources, project, variant, cursor or view")
+            if (self.submission is None) == (self.submission_file is None):
+                raise ValueError("supply exactly one of submission or submission_file")
+            expected = BindSubmission if self.action == "bind" else ReviewSubmission
+            if self.submission is not None and not isinstance(self.submission, expected):
+                raise ValueError("submission version does not match action")
+        return self
 
 
 class Component(EvidenceRequest):
@@ -286,9 +669,6 @@ class Verify(Request):
         return {key: value for key, value in handler(self).items() if value is not None}
 
 
-Text = Annotated[str, Field(pattern=r"\S")]
-
-
 class Table(WireModel):
     title: Text
     columns: tuple[Text, ...]
@@ -318,6 +698,58 @@ class ServiceResult(TypedDict):
     conflicts: tuple[ConflictRecord, ...]
 
 
+class BlockView(WireModel):
+    block: Positive
+    source_id: Reference
+    revision: Reference
+    locator: Text
+    text: str
+    start_utf8: Budget
+    end_utf8: Positive
+    view_sha256: Digest
+    content_sha256: Digest
+    disposition: BlockDispositionKind | None = None
+
+
+class CoverageView(WireModel):
+    total: Budget
+    claimed: Budget
+    background: Budget
+    unresolved: Budget
+    machine_decoded: Budget
+    documents: Budget = 0
+    extraction_gaps: Budget = 0
+
+
+class PageView(WireModel):
+    view: InspectView
+    total: Budget
+    next_cursor: Reference | None = None
+
+
+class DisclosureView(WireModel):
+    bundle_id: Digest
+    claim_set_sha256: Digest
+    disposition_sha256: Digest
+    disclosure_sha256: Digest
+    claim_count: Budget
+    background_count: Budget
+    unresolved_count: Budget
+    review_status: Text
+    granted_uses: tuple[Use, ...]
+    reviewed_uses: tuple[Use, ...]
+    accountable_uses: tuple[Use, ...]
+
+
+class VerificationView(WireModel):
+    archive_integrity: VerifyState
+    source_anchors: VerifyState
+    machine_reconstruction: VerifyState
+    documentary_review: VerifyState
+    engineering_recomputation: VerifyState
+    native_replay: VerifyState
+
+
 class Reply(WireModel):
     """Service-owned disposition and evidence. Only supplementary tables are abridged."""
 
@@ -334,6 +766,13 @@ class Reply(WireModel):
     run_ids: tuple[Digest, ...] | None = None
     remedy: Text | None = None
     evidence_id: Digest | None = None
+    intake_state: IntakeState | None = None
+    assurance_level: AssuranceLevel | None = None
+    coverage: CoverageView | None = None
+    blocks: tuple[BlockView, ...] | None = None
+    page: PageView | None = None
+    disclosure: DisclosureView | None = None
+    verification: VerificationView | None = None
     ledger_id: Digest | None = None
     policy_id: Digest | None = None
     candidate_ids: tuple[Text, ...] | None = None

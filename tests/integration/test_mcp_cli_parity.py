@@ -16,13 +16,14 @@ from zipfile import ZipFile
 from mcp import Client
 
 import pvsyst_auto
-from pvsyst_auto.bootstrap import build_operations
+from pvsyst_auto.bootstrap import build_operations, build_service
 from pvsyst_auto.domain import ConflictRecord, Hold, HoldSet, Withheld
 from pvsyst_auto.surface import REGISTRY, invoke
 from pvsyst_auto.surface.cli import main
 from pvsyst_auto.surface.mcp_server import create_server
+from pvsyst_auto.surface.operations import StudyOperations
 from scripts import arch_report
-from tests.support.loose_plant import write_composite
+from tests.support import plant
 from tests.support.offline_engine import OfflineEngine
 
 
@@ -44,7 +45,8 @@ MULTIPLE = {"mode": "plan_replay", "artifact": "study.zip", "run_ids": [RUN, "e"
 CASES = (
     ("pv_status", {}, ["status"]),
     ("pv_catalog", {"kind": "projects", "query": "roof"}, ["catalog", "--kind", "projects", "--query", "roof"]),
-    ("pv_inspect", {"sources": ["survey", "register"]}, ["inspect", "--sources", "survey", "--sources", "register"]),
+    ("pv_inspect", {"action": "read", "sources": ["survey", "register"]},
+     ["inspect", "--action", "read", "--sources", "survey", "--sources", "register"]),
     ("pv_component", {"action": "qualify", "kind": "PAN", "model": "panel", "evidence_id": EVIDENCE},
      ["component", "--action", "qualify", "--kind", "PAN", "--model", "panel", "--evidence-id", EVIDENCE]),
     ("pv_weather", {"action": "bind", "site": "site", "source": "station", "year": 2024},
@@ -143,7 +145,9 @@ class StdioBoundaryTests(unittest.IsolatedAsyncioTestCase):
         output, _ = await asyncio.wait_for(cli.communicate(), timeout=30)
         self.assertEqual(cli.returncode, 0, output)
         inspected = json.loads(output)
-        self.assertEqual(inspected["facts"][0]["normalized"], "Mesa")
+        self.assertEqual(inspected["intake_state"], "needs_binding")
+        self.assertEqual(inspected["blocks"][0]["text"], "Site: Mesa")
+        self.assertEqual(inspected["coverage"]["claimed"], 0)
         process = await asyncio.create_subprocess_exec(*command, "mcp-serve", cwd=root, env=env,
                                                        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
         try:
@@ -156,8 +160,8 @@ class StdioBoundaryTests(unittest.IsolatedAsyncioTestCase):
             metrics = arch_report.evaluate_mcp(listing["result"])
             self.assertEqual(metrics["findings"], [])
             self.assertEqual(len(metrics["tools"]), 16)
-            self.assertLessEqual(metrics["bytes"], 30000)
-            self.assertLessEqual(metrics["schema_depth"], 10)
+            self.assertLessEqual(metrics["bytes"], 25500)
+            self.assertLessEqual(metrics["schema_depth"], 8)
             params = {"name": "pv_inspect", "arguments": {"evidence_id": inspected["evidence_id"]}}
             request = json.dumps(dict(jsonrpc="2.0", id=3, method="tools/call", params=params)).encode()
             reply = await self.exchange(process, request)
@@ -215,125 +219,198 @@ class StdioBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(process.returncode, 0)
 
 
+class ComparisonEngine(OfflineEngine):
+    def dispatch(self, simulation, resumed):
+        # Repeat the same two distinct hourly profiles in the isolated replay.
+        self.grid = (8, 6)[len(self.starts)]
+        super().dispatch(simulation, resumed)
+
+
 class SurfaceParityTests(unittest.IsolatedAsyncioTestCase):
-    async def both(self, operations, name, **arguments):
+    async def both(self, operations, name, *, exit_code=0, **arguments):
         command = [REGISTRY[name].command, "--json", "-"]
         code, result = await asyncio.to_thread(cli_call, operations, command, arguments)
-        self.assertEqual(code, 0, result.get("remedy", result.get("message")))
+        self.assertEqual(code, exit_code, result.get("remedy", result.get("message")))
         async with Client(create_server(operations)) as client:
             response = await client.call_tool(name, arguments)
             self.assertEqual(response.structured_content, result)
         return result
 
+    async def read_options(self, root, scope):
+        docs = await asyncio.to_thread(plant.comparison_documents, scope, None)
+        for doc in docs:
+            (root / doc.name).write_bytes(doc.data)
+        engine = ComparisonEngine(root)
+        engine.stamps = self.timestamps((root / "Weather.csv").read_bytes())
+
+        def authenticate(payload, prior):
+            self.assertEqual(payload["target_sha256"], prior.review_target)
+            self.assertEqual(payload["proof_ref"], "signed-review-record")
+            return True, "host-engineer"
+
+        operations = StudyOperations(build_service(engine), root, reviewer_auth=authenticate)
+        raw = await self.both(operations, "pv_inspect", action="read", project=scope, sources=[d.name for d in docs])
+        self.assertEqual(raw["intake_state"], "needs_binding")
+        self.assertEqual(raw["page"]["view"], "blocks")
+        read = await asyncio.to_thread(operations.workspace.inspect, evidence_id=raw["evidence_id"])
+        return operations, read, plant.comparison_bind_payload(read, scope, None)
+
+    async def compare(self, operations, packet, starts):
+        plan = await self.both(operations, "pv_plan_comparison", authority_id=packet["authority_id"],
+                               evidence_id=packet["evidence_id"], case_id=packet["scope"], budget=2,
+                               policy_id=packet["policy_id"], candidate_ids=packet["candidate_ids"])
+        self.assertEqual(plan["required_starts"], starts)
+        code = 3 if starts else 0
+        return await self.both(operations, "pv_execute", exit_code=code, plan_sha256=plan["plan_sha256"])
+
     async def test_composite_documents_plan_and_zip_only_replay(self):
         with TemporaryDirectory() as sender, TemporaryDirectory() as receiver:
             root, target = Path(sender), Path(receiver)
-            sources = await asyncio.to_thread(write_composite, root, "Hayfield", seed=127, replacement=True)
-            engine = OfflineEngine(root)
-            engine.stamps = self.timestamps((root / "Meteo" / "arc.csv").read_bytes())
-            operations = build_operations(root=root, provider=engine)
-            packet = await self.both(operations, "pv_inspect", project="Hayfield", sources=sources)
-            owner, = [item for item in packet["facts"] if item["field"] == "authorization"]
-            self.assertEqual(set(packet["candidate_ids"]), {"Reed", "Juniper"})
+            operations, read, payload = await self.read_options(root, "Hayfield")
+            engine = operations.service.provider
+            packet = await self.both(operations, "pv_inspect", action="bind", evidence_id=read.evidence_id,
+                                     submission=payload)
+            self.assertEqual((packet["intake_state"], packet["assurance_level"]), ("ready", "operator_interpreted"))
+            self.assertEqual(packet["coverage"]["unresolved"], 0)
+            self.assertEqual(packet["candidate_ids"], ["candidate-1", "candidate-2"])
+            facts = await self.both(operations, "pv_inspect", action="read", view="facts",
+                                    evidence_id=packet["evidence_id"])
             tilts = {item["model_column"]: json.loads(item["normalized"])["tilt_deg"]
-                     for item in packet["facts"] if item["field"] == "geometry"}
-            self.assertEqual(tilts, {"project": 20, "candidate=Juniper": 20, "candidate=Reed": 23})
-            plan = await self.both(operations, "pv_plan_comparison", authority_id=owner["fact_id"],
-                                   evidence_id=packet["evidence_id"], case_id=packet["scope"], budget=2,
-                                   policy_id=packet["policy_id"], candidate_ids=packet["candidate_ids"])
-            self.assertEqual((plan["required_starts"], engine.starts), (2, []))
-            result = await asyncio.to_thread(invoke, operations, "pv_execute", dict(plan_sha256=plan["plan_sha256"]))
-            self.assertEqual(result["status"], "ok", result.get("remedy"))
+                     for item in facts["facts"] if item["field"] == "geometry"}
+            self.assertEqual(tilts, {"geometry": 18, "candidate=candidate-2": 8})
+            self.assertEqual(engine.starts, [])
+            original = await self.compare(operations, packet, 2)
+            self.assertEqual(original["outcome"], dict(type="Withheld", required_evidence=["independent_review_required"]))
+            self.assertEqual(original["permitted_uses"], ["compare"])
+            self.assertEqual([row["grid_kwh"] for row in original["quantities"]], [8760 * 8, 8760 * 6])
+            self.assertEqual(len(engine.starts), 2)
+            before, _ = await asyncio.to_thread(operations.workspace.study, study_id=original["study_id"])
+            for binding in before.adjudication.receipts:
+                self.assertTrue(all(finding.status == "verified" for finding in binding.receipt.findings))
+                self.assertFalse(binding.receipt.holds.prohibits("recommend"))
+            bound = await asyncio.to_thread(operations.workspace.inspect, evidence_id=packet["evidence_id"])
+            reviewed = await self.both(operations, "pv_inspect", action="review", evidence_id=bound.evidence_id,
+                                       submission=plant.review_payload(bound))
+            self.assertEqual(reviewed["assurance_level"], "independently_reviewed")
+            self.assertEqual(reviewed["disclosure"]["bundle_id"], packet["disclosure"]["bundle_id"])
+            result = await self.compare(operations, reviewed, 0)
+            self.assertEqual(result["outcome"]["type"], "Recommended")
+            self.assertEqual(result["outcome"]["selected_id"], "candidate-1")
+            self.assertEqual(result["outcome"]["margin"], 2 * 8760)
+            self.assertEqual(result["permitted_uses"], ["compare", "recommend", "construct", "quote"])
+            for key in ("quantities", "run_ids", "budget_used", "settlement"):
+                self.assertEqual(result[key], original[key])
+            self.assertNotEqual(result["study_id"], original["study_id"])
+            after, _ = await asyncio.to_thread(operations.workspace.study, study_id=result["study_id"])
+            self.assertEqual(after.adjudication.receipts, before.adjudication.receipts)
+            self.assertEqual(after.adjudication.plan.physical_request_sha256,
+                             before.adjudication.plan.physical_request_sha256)
             self.assertEqual(len(engine.starts), 2)
             exported = await asyncio.to_thread(invoke, operations, "pv_export",
                                                dict(study_id=result["study_id"], destination="signed.zip"))
             self.assertEqual(exported["status"], "ok", exported.get("remedy"))
             (target / "signed.zip").write_bytes((root / "signed.zip").read_bytes())
-            replay = OfflineEngine(target)
-            with ZipFile(target / "signed.zip") as archive:
-                replay.stamps = self.timestamps(archive.read("evidence/source/arc.csv"))
-            isolated = build_operations(root=target, provider=replay)
-            audit = await self.both(isolated, "pv_verify", artifact="signed.zip", mode="audit")
-            self.assertEqual(audit["authority_id"], owner["fact_id"])
-            self.assertEqual(audit["scope"], packet["scope"])
-            self.assertEqual(audit["run_ids"], [item["run_id"] for item in result["quantities"]])
-            preview = await self.both(isolated, "pv_verify", artifact="signed.zip", mode="plan_replay",
-                                      authority_id=audit["authority_id"], case_id=audit["scope"], budget=2,
-                                      run_ids=audit["run_ids"])
-            self.assertEqual((preview["required_starts"], replay.starts), (2, []))
-            async with Client(create_server(isolated)) as client:
-                response = await client.call_tool("pv_execute", dict(plan_sha256=preview["plan_sha256"]))
-            self.assertEqual(response.structured_content.get("study_id"), result["study_id"],
-                             response.structured_content.get("remedy"))
-            self.assertEqual(len(replay.starts), 2)
+            await self.audit_and_replay(target, operations.service.trusted_reviews, reviewed, result)
+
+    async def audit_and_replay(self, target, trusted, packet, result):
+        replay = ComparisonEngine(target)
+        with ZipFile(target / "signed.zip") as archive:
+            replay.stamps = self.timestamps(archive.read("evidence/source/Weather.csv"))
+        isolated = build_operations(root=target, provider=replay)
+        for attestation in trusted:
+            isolated.service.register_trusted_review(attestation)
+        audit = await self.both(isolated, "pv_verify", artifact="signed.zip", mode="audit")
+        dimensions = dict(archive_integrity="passed", source_anchors="passed", machine_reconstruction="passed",
+                          documentary_review="passed", engineering_recomputation="passed", native_replay="not_requested")
+        self.assertEqual(audit["verification"], dimensions)
+        integrity = await self.both(isolated, "pv_verify", artifact="signed.zip", mode="integrity")
+        self.assertEqual(integrity["verification"], dict(
+            archive_integrity="passed", source_anchors="not_checked", machine_reconstruction="not_checked",
+            documentary_review="not_checked", engineering_recomputation="not_checked", native_replay="not_requested"))
+        self.assertEqual(integrity["disclosure"], packet["disclosure"])
+        self.assertEqual(audit["disclosure"], packet["disclosure"])
+        self.assertEqual(audit["authority_id"], packet["authority_id"])
+        self.assertEqual(audit["scope"], packet["scope"])
+        self.assertEqual(audit["run_ids"], [item["run_id"] for item in result["quantities"]])
+        preview = await self.both(isolated, "pv_verify", artifact="signed.zip", mode="plan_replay",
+                                  authority_id=audit["authority_id"], case_id=audit["scope"], budget=2,
+                                  run_ids=audit["run_ids"])
+        self.assertEqual((preview["required_starts"], replay.starts), (2, []))
+        checked = await self.both(isolated, "pv_execute", plan_sha256=preview["plan_sha256"])
+        self.assertEqual(checked["study_id"], result["study_id"])
+        self.assertEqual(checked["verification"], dict(dimensions, native_replay="passed"))
+        self.assertEqual(checked["disclosure"], audit["disclosure"])
+        self.assertEqual(len(replay.starts), 2)
 
     @staticmethod
     def timestamps(data):
-        return tuple(row.split(";")[1].replace(" ", "T") for row in data.decode().splitlines()[1:])
+        return tuple(row.partition(",")[0] for row in data.decode().splitlines()[1:])
 
     async def test_physical_quote_cannot_supply_its_own_replacement_authority(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
-            sources = await asyncio.to_thread(write_composite, root, "OakTrace", seed=531, replacement=True)
-            letter = root / "Mandate.txt"
-            text = letter.read_text(encoding="utf-8")
-            engine = OfflineEngine(root)
-            operations = build_operations(root=root, provider=engine)
-            request = dict(project="OakTrace", sources=sources)
-            async with Client(create_server(operations)) as client:
-                for changed in (text.rsplit("\n", 1)[0], text + "\nLocked fields: geometry"):
-                    letter.write_text(changed, encoding="utf-8")
-                    rejected = await client.call_tool("pv_inspect", request)
-                    direct = await asyncio.to_thread(cli_call, operations, ["inspect", "--json", "-"], request)
-                    self.assertEqual(direct, (3, rejected.structured_content))
-                    self.assertIn("geometry", direct[1]["remedy"])
-                    self.assertIn("Reed", direct[1]["remedy"])
+            operations, read, payload = await self.read_options(root, "OakTrace")
+            adjustment = next(item for item in payload["claims"] if item["id"] == "adjust")
+            adjustment["instrument"] = "commercial"
+            rejected = await self.both(operations, "pv_inspect", exit_code=3, action="bind",
+                                       evidence_id=read.evidence_id, submission=payload)
+            self.assertEqual(rejected["intake_state"], "blocked")
+            self.assertTrue(any(h["subject"] == "adjust" and "launch" in h["prohibited_uses"]
+                                for h in rejected["holds"]))
+            adjustment["instrument"] = "owner"
+            adjustment["body"]["locked_fields"] = ["geometry"]
+            locked = await self.both(operations, "pv_inspect", action="bind", evidence_id=read.evidence_id,
+                                     submission=payload)
+            plan = await self.both(operations, "pv_plan_comparison", exit_code=3, case_id="OakTrace", budget=2,
+                                   evidence_id=locked["evidence_id"], authority_id=locked["authority_id"],
+                                   policy_id=locked["policy_id"], candidate_ids=locked["candidate_ids"])
+            self.assertIn("locked physical input", plan["remedy"])
+            self.assertIn("candidate-2", plan["remedy"])
+            engine = operations.service.provider
             self.assertEqual((engine.conversions, engine.starts), (0, []))
 
     async def test_original_files_preserve_authority_restrictions_and_stale_remedies(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
-        order = root / "authorization.txt"
-        order.write_bytes(b"Signed owner instruction\nProject: tidal\nInstruction: Design the proposed roof.\n"
-                          b"Zero loss comparison basis: Independent meter check")
-        (root / "outline.txt").write_bytes(b"Signed owner instruction\nProject: tidal\nStudy only planes: Loft")
-        (root / "purchases.txt").write_bytes(b"Export rate: 114 USD/MWh")
-        sources = ["outline.txt", "authorization.txt", "purchases.txt"]
+        docs = await asyncio.to_thread(plant.documents, roof=True, sensitivity=True,
+                                       authorization="Study only. Independent meter check.")
+        sources = []
+        for doc in docs:
+            if doc.kind != "PAN":
+                (root / doc.name).write_bytes(doc.data)
+                sources.append(doc.name)
         Random(853).shuffle(sources)
-        command = ["inspect", "--json", "-"]
-        code, inspected = await asyncio.to_thread(cli_call, build_operations(root=root), command,
-                                                 dict(project="tidal", sources=sources))
-        self.assertEqual(code, 0, inspected.get("remedy"))
-        facts = {item["field"]: item for item in inspected["facts"]}
-        self.assertEqual(facts["authorization"]["source_id"], order.name)
+        operations = build_operations(root=root, provider=OfflineEngine(root))
+        read = await self.both(operations, "pv_inspect", action="read", project="tidal", sources=sources)
+        reordered = await self.both(operations, "pv_inspect", project="tidal", sources=list(reversed(sources)))
+        self.assertEqual(reordered, read)
+        packet = await asyncio.to_thread(operations.workspace.inspect, evidence_id=read["evidence_id"])
+        submission = plant.bind_payload(packet, roof=True, sensitivity=True, zero_loss_basis="Independent meter check")
+        bound = await self.both(operations, "pv_inspect", action="bind", evidence_id=packet.evidence_id,
+                                submission=submission)
+        binding = dict(evidence_id=bound["evidence_id"])
+        resumed = await self.both(build_operations(root=root), "pv_inspect", action="read", **binding)
+        self.assertEqual(resumed, bound)
+        view = await self.both(operations, "pv_inspect", view="facts", **binding)
+        facts = {item["field"]: item for item in view["facts"]}
+        self.assertEqual(facts["authorization"]["source_id"], "Permit.txt")
         self.assertEqual(facts["authorization"]["applicability"], "tidal")
-        self.assertEqual(facts["tariff"]["normalized"], 0.114)
-        self.assertEqual(len(inspected["holds"]), 4)
-        for hold in inspected["holds"]:
-            self.assertIn(facts["study_only_authority"]["fact_id"], hold["evidence_ids"])
-        binding = dict(evidence_id=inspected["evidence_id"])
-        async with Client(create_server(build_operations(root=root))) as client:
-            resumed = await client.call_tool("pv_inspect", binding)
-            self.assertEqual(resumed.structured_content, inspected)
-            reordered = await client.call_tool("pv_inspect", dict(project="tidal", sources=list(reversed(sources))))
-            self.assertEqual(reordered.structured_content, inspected)
-            wrong = dict(binding, case_id="tidal", authority_id=facts["zero_loss_comparison_basis"]["fact_id"],
-                         family="ci_roof", purpose="design", budget=1)
-            blocked = await client.call_tool("pv_plan_design", wrong)
-            self.assertEqual(blocked.structured_content["status"], "blocked")
-            self.assertIn("owner authorization", blocked.structured_content["remedy"])
-            correct = dict(wrong, authority_id=facts["authorization"]["fact_id"])
-            missing = await client.call_tool("pv_plan_design", correct)
-            self.assertEqual(missing.structured_content["status"], "blocked")
-            self.assertIn("PAN", missing.structured_content["remedy"])
-            for request, detail in ((dict(binding, project="elsewhere"), "scope"), (binding, "stale")):
-                if detail == "stale":
-                    order.write_bytes(order.read_bytes() + b"\n")
-                response = await client.call_tool("pv_inspect", request)
-                cli = await asyncio.to_thread(cli_call, build_operations(root=root), command, request)
-                self.assertEqual(cli, (3, response.structured_content))
-                self.assertIn(detail, response.structured_content["remedy"])
+        self.assertEqual({f["normalized"] for f in view["facts"] if f["field"] == "tariff"}, {0.08, 0.18})
+        self.assertTrue(any(facts["study_only_authority"]["fact_id"] in h["evidence_ids"] for h in bound["holds"]))
+        wrong = dict(binding, case_id="tidal", authority_id=facts["zero_loss_comparison_basis"]["fact_id"],
+                     family="ci_roof", purpose="design", budget=1)
+        blocked = await self.both(operations, "pv_plan_design", exit_code=3, **wrong)
+        self.assertIn("owner authorization", blocked["remedy"])
+        correct = dict(wrong, authority_id=bound["authority_id"])
+        missing = await self.both(operations, "pv_plan_design", exit_code=3, **correct)
+        self.assertIn("module", missing["remedy"])
+        for request, detail in ((dict(binding, project="elsewhere"), "scope"), (binding, "stale")):
+            if detail == "stale":
+                order = root / "Permit.txt"
+                order.write_bytes(order.read_bytes() + b" amended")
+            rejected = await self.both(operations, "pv_inspect", exit_code=3, **request)
+            self.assertIn(detail, rejected["remedy"])
 
     async def test_revision_without_client_changes_and_comparison_parent_reach_both_transports(self):
         requests = (("pv_plan_revision", dict(BINDING, **VARIANT, baseline_run_id=RUN)),

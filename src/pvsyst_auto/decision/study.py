@@ -49,26 +49,28 @@ def _journal(plan, receipts, feasible):
 
 
 def _comparison_blockers(plan, feasible, holds, *, physical):
-    reasons = [f"{hold.code}: {hold.remedy}" for hold in holds.holds
+    reasons = [(hold.code, hold.remedy) for hold in holds.holds
                if "launch" in hold.prohibited_uses or
                ("compare" in hold.prohibited_uses and (not physical or hold.scope != "commercial"))]
     axes = set()
     outputs = [item.plan.output for item in feasible if type(item.plan) is NativeExecutionPlan]
     if any("E_Grid" not in output.required_variables for output in outputs):
-        reasons.append("required_channel_missing: E_Grid")
+        reasons.append(("required_channel_missing", "E_Grid"))
     if plan.baseline:
         outputs.append(plan.baseline.execution.output)
     for output in outputs:
         axes.add((output.calendar, output.start_utc, output.cadence_seconds, output.interval_count))
     if len(axes) > 1:
-        reasons.append("missing_coverage: align comparison intervals")
+        reasons.append(("missing_coverage", "align comparison intervals"))
     if not feasible:
-        reasons.append("no_feasible_option")
+        reasons.append(("no_feasible_option", None))
     priority = {"required_channel_missing": 0, "inconsistent_results": 1, "baseline_loss_not_observed": 2}
-    return tuple(sorted(dict.fromkeys(reasons), key=lambda reason: priority.get(reason.partition(":")[0], 3)))
+    ordered = sorted(dict.fromkeys(reasons), key=lambda reason: priority.get(reason[0], 3))
+    return tuple(f"{code}: {message}" if message else code for code, message in ordered)
 
 
-def comparison_state(plan: StudyPlan, receipts: tuple[ReceiptBinding, ...]) -> ComparisonState:
+def comparison_state(plan: StudyPlan, receipts: tuple[ReceiptBinding, ...], *,
+                     prior_holds: HoldSet | None = None) -> ComparisonState:
     """W1 has already proved the baseline, D3 basis and full candidate authority."""
     require(type(plan) is StudyPlan, "expected approved study plan")
     require(type(receipts) is tuple and all(type(item) is ReceiptBinding for item in receipts),
@@ -76,6 +78,8 @@ def comparison_state(plan: StudyPlan, receipts: tuple[ReceiptBinding, ...]) -> C
     feasible = tuple(item for item in plan.candidates if item.model.feasible)
     runs, remaining = _journal(plan, receipts, feasible)
     restrictions = [plan.policy.holds]
+    if prior_holds is not None:
+        restrictions.append(prior_holds)
     restrictions.extend(item.model.holds for item in feasible)
     restrictions.extend(run.holds for run in runs)
     holds = HoldSet(tuple(hold for group in restrictions for hold in group.holds))

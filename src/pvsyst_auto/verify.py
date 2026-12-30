@@ -6,13 +6,15 @@ import re
 from dataclasses import replace
 from hashlib import sha256
 from io import BytesIO
+from typing import NamedTuple
 from uuid import uuid4
 from zipfile import ZipFile
 
 from . import decision, domain
 from .delivery.integrity import verify_archive
-from .domain.evidence import unbound_controllers
-from .intake.packet import Document, inspect_documents
+from .domain.study import _same_execution_inputs
+from .intake.packet import reconstruct_inspection
+from .intake.registers import Conductor
 from .modeling.project import (
     approval, evidence_holds, field_geometry, placement, signed_topology, solve, validate_conductor_register,
 )
@@ -21,7 +23,7 @@ from .native.session import compile_native_plan, decode_component
 
 def approved_options(inspection, *, purpose=None):
     names = set()
-    for fact in inspection.batch.facts:
+    for fact in inspection.ledger.facts:
         if fact.field != "candidate":
             continue
         name = fact.normalized
@@ -33,45 +35,21 @@ def approved_options(inspection, *, purpose=None):
 
 
 def document_holds(inspection):
-    holds = []
-    facts = inspection.batch.facts
-    indexed = {item.fact_id: item for item in facts}
-    for conflict in inspection.conflicts:
-        code = "unresolved_conflict" if conflict.code in ("selectable", "equivalent") else conflict.code
-        scope = "commercial" if code == "commercial_dispute" else "project"
-        claims = [indexed[key] for key in conflict.candidate_ids if key in indexed]
-        readings = [f"{item.source_id}:{item.locator.partition(' | ')[0]} {item.field}={item.normalized} {item.unit}"
-                    for item in claims]
-        remedy = conflict.remedy + (" Evidence: " + "; ".join(readings) if readings else "")
-        holds.append(domain.Hold(code, inspection.scope, scope, conflict.affected_actions,
-                                 conflict.candidate_ids, remedy))
-    controllers = tuple(unbound_controllers(facts))
-    if controllers:
-        holds.append(domain.Hold("grid_authority", "export_limit", "project",
-                                 ("launch", "compare", "recommend", "construct", "quote"), controllers,
-                                 "Supply utility export approval at the commissioned meter and period; "
-                                 "a controller setting is not permission."))
-    for issue in inspection.batch.diagnostics:
-        if issue.startswith("commercial:"):
-            continue
-        sources = tuple(source.source_id for source in inspection.batch.sources if source.source_id in issue)
-        evidence = sources or tuple(source.source_id for source in inspection.batch.sources)
-        code = "incompatible_units" if "incompatible_units" in issue else "safety"
-        holds.append(domain.Hold(code, inspection.scope, "project", ("launch", "compare", "recommend", "construct", "quote"),
-                                 evidence, "Correct or clarify the cited source: " + issue))
-    return domain.HoldSet(tuple(holds)) | evidence_holds(inspection.batch, inspection.scope)
+    return inspection.holds | evidence_holds(inspection.ledger, inspection.scope)
 
 
 def check_documents(inspection):
-    manifest = {source.source_id: source for source in inspection.batch.sources}
+    manifest = {source.source_id: source for source in inspection.ledger.sources}
     domain.require(len(manifest) == len(inspection.documents) and all(
-        manifest.get(document.name) == document.source(inspection.scope) for document in inspection.documents),
+        manifest.get(document.logical_id) == document.source(inspection.scope) for document in inspection.documents),
         "stale original source or project binding")
-    domain.require(all(item.applicability == inspection.scope for item in inspection.batch.facts
+    domain.require(inspection.intake_state != "needs_binding", "bind documentary evidence before planning")
+    domain.require(all(item.applicability == inspection.scope for item in inspection.ledger.facts
                        if item.scope in ("project", "commercial")), "project_scope_mismatch: unrelated project evidence")
-    stops = [hold.code + ": " + hold.remedy for hold in document_holds(inspection).holds
-             if "launch" in hold.prohibited_uses]
-    domain.require(not stops, "; ".join(stops))
+    holds = document_holds(inspection)
+    if holds.prohibits("launch"):
+        raise ValueError("; ".join(hold.code + ": " + hold.remedy for hold in holds.holds
+                                   if "launch" in hold.prohibited_uses))
 
 
 def validate_option_set(inspection, plan):
@@ -87,17 +65,16 @@ def validate_option_set(inspection, plan):
 
 def check_approval(inspection, plan):
     policy = plan.policy
-    domain.require(policy.ledger.evidence_id == inspection.evidence_id and policy.scope == inspection.scope,
+    domain.require(policy.ledger == inspection.ledger and policy.scope == inspection.scope,
                    "stale plan source binding")
     domain.require(policy.budget > 0, "document-only review has no executable approval")
     check_documents(inspection)
     check_budget(inspection, policy.budget)
     names = validate_option_set(inspection, plan)
-    required = evidence_holds(inspection.batch, inspection.scope)
+    required = evidence_holds(inspection.ledger, inspection.scope)
     if plan.baseline:
         required = required | plan.baseline.holds
-    policy.ledger.holds.includes(required)
-    policy.holds.includes(required)
+    policy.holds.includes(required | inspection.holds)
     channels = set(policy.required_evidence).intersection(("IL_Imax", "IL_Pmax"))
     domain.require(len(channels) <= 1, "ambiguous loss requirement")
     loss = next(iter(channels), None)
@@ -112,26 +89,32 @@ def check_approval(inspection, plan):
 
 def check_budget(inspection, budget):
     domain.require(type(budget) is int and budget >= 0, "supply a nonnegative integer start budget")
-    limits = [item for item in inspection.batch.facts if item.field == "start_limit"]
+    limits = [item for item in inspection.ledger.facts if item.field == "start_limit"]
     domain.require(all(item.applicability == inspection.scope for item in limits)
                    and len({item.normalized for item in limits}) <= 1, "resolve the conflicting signed start limits")
     domain.require(not limits or budget <= limits[0].normalized, "inclusive budget exceeds the signed start limit")
 
 
+def _loss_channels(ledger, purpose):
+    issued = {item.instrument_id for item in ledger.instruments
+              if item.project_id == ledger.scope and item.signed and item.state == "issued"}
+    return {grant.loss_channel for grant in ledger.active_grants
+            if grant.instrument_id in issued and grant.project_id == ledger.scope
+            and grant.purpose == purpose and grant.disposition == "grant" and grant.loss_channel is not None}
+
+
 def loss_terms(packet, authority_id, parent, *, purpose=None):
-    authority = next((item for item in packet.batch.facts if item.fact_id == authority_id
+    authority = next((item for item in packet.ledger.facts if item.fact_id == authority_id
                       and item.field == "authorization" and item.applicability == packet.scope), None)
     domain.require(authority is not None, "cite an owner authorization for this project")
-    if not parent and len(approved_options(packet, purpose=purpose)) < 2:
-        return None, None
-    channels = set(re.findall(r"\bIL_(?:Imax|Pmax)\b", f"{authority.raw} {authority.normalized}"))
+    channels = _loss_channels(packet.ledger, purpose or packet.ledger.purpose)
     domain.require(len(channels) <= 1, "specify one loss channel per comparison mandate")
     if not channels:
         return None, None
     domain.require(parent is not None, "required_channel_missing: provide the verified baseline")
     channel, = channels
     observation = parent.observed_loss(channel)
-    bases = [item for item in packet.batch.facts if item.field == "zero_loss_comparison_basis"
+    bases = [item for item in packet.ledger.facts if item.field == "zero_loss_comparison_basis"
              and item.applicability == packet.scope]
     domain.require(len({item.normalized for item in bases}) <= 1, "resolve conflicting zero-loss authority")
     domain.require(not observation.observed_zero or bases,
@@ -156,7 +139,7 @@ def schedule_for(policy, inspection):
 
 def check_grid_authority(inspection, model, name):
     check_documents(inspection)
-    limits = [item for item in inspection.batch.facts if item.field == "export_limit"
+    limits = [item for item in inspection.ledger.facts if item.field == "export_limit"
               and (not item.model_column.startswith("candidate=")
                    or name is not None and item.model_column == f"candidate={name}")]
     intent = model.spec.intent
@@ -182,58 +165,71 @@ def grid_energy(receipt):
 
 def model_geometry(inspection, model):
     domain.require(inspection.scope == model.spec.ledger.scope, "survey and model project scopes differ")
-    return field_geometry(inspection.batch, model=model)
+    return field_geometry(inspection.ledger, model=model)
 
 
-def _active_endpoints(topology, members):
+class _ConductorBinding(NamedTuple):
+    endpoint: tuple[str, str, int]
+    conductor: Conductor | None
+
+
+def _conductors(rows):
+    return tuple(_ConductorBinding((row.assignment.string_id, row.assignment.inverter_id, row.assignment.mppt),
+                                   row.conductor) for row in rows)
+
+
+def _active_endpoints(ledger, topology):
+    # The six-column register does not identify a terminal. Only a cited socket can do so.
     active = {run.string_id for run in topology.strings}
-    return {item.endpoint[0]: item.endpoint[1:] for item in members if item.endpoint[0] in active}
+    return {fact.endpoint[0]: fact.endpoint[1:] for fact in ledger.facts
+            if fact.fact_id in ledger.resolved_ids and fact.endpoint and fact.endpoint[0] in active
+            and fact.condition not in ("disconnected", "locked_open")}
 
 
 def _reference_register(inspection, name, owner, members):
-    proposed = {item.name for item in inspection.documents if item.kind == "proposal"}
-    axes = {item.model_column for item in inspection.batch.facts if item.field == "local_quantity"
-            and item.source_id in proposed}
-    references = {item.normalized for item in inspection.batch.facts if item.field == "reference_candidate"}
-    reference = next(iter(references)) if len(references) == 1 else None
-    if "project" in axes:
-        reference = None
-    elif reference == name or f"candidate={reference}" not in axes:
+    references = {delta.base_ref for delta in inspection.ledger.deltas
+                  if delta.candidate_id == name and delta.base_type == "option"}
+    if not references:
+        references = {item.normalized for item in inspection.ledger.facts if item.field == "reference_candidate"}
+    if not references or references == {name}:
         return None
-    topology, original = inspection.register(False, candidate_id=reference)
-    validate_conductor_register(inspection.batch, owner, name, members, original)
-    return topology, _active_endpoints(topology, original)
+    domain.require(len(references) == 1, "identify the signed reference register")
+    topology, original = inspection.register(False, candidate_id=references.pop())
+    validate_conductor_register(inspection.ledger, owner, name, _conductors(members), _conductors(original))
+    return topology, _active_endpoints(inspection.ledger, topology)
 
 
 def _installed_reference(inspection, owner, name, members):
     installed, original = inspection.register(True)
-    references = {item.normalized for item in inspection.batch.facts if item.field == "reference_candidate"}
+    references = {item.normalized for item in inspection.ledger.facts if item.field == "reference_candidate"}
     domain.require(len(references) == 1, "identify the signed retained reference register")
     reference, = references
     retained, proposed = inspection.register(False, candidate_id=reference)
-    endpoints = _active_endpoints(installed, original)
-    domain.require(retained.strings == installed.strings and _active_endpoints(retained, proposed) == endpoints,
-                   "retained reference differs from the installed register")
-    domain.require({item.endpoint: item.conductor for item in original} ==
-                   {item.endpoint: item.conductor for item in proposed}, "retained conductors differ from installation")
-    validate_conductor_register(inspection.batch, owner, name, members, original)
+    endpoints = _active_endpoints(inspection.ledger, installed)
+    domain.require(retained.strings == installed.strings, "retained reference differs from the installed register")
+    domain.require({item.assignment.string_id: item.conductor for item in original} ==
+                   {item.assignment.string_id: item.conductor for item in proposed}, "retained conductors differ from installation")
+    validate_conductor_register(inspection.ledger, owner, name, _conductors(members), _conductors(original))
     return installed, endpoints
 
 
 def _proposal_context(inspection, name, authority, parent, proposed, topology, members):
-    endpoints = _active_endpoints(topology, members)
-    specific = proposed and (parent is not None or any(item.field == "local_quantity" and
-                            item.model_column == f"candidate={name}" for item in inspection.batch.facts))
+    endpoints = _active_endpoints(parent.execution.model.spec.ledger if parent else inspection.ledger, topology)
+    operations = [op for delta in inspection.ledger.deltas if delta.candidate_id == (name or "field")
+                  for op in delta.operations]
+    endpoints.update((op.target, op.destination_socket) for op in operations if op.op == "transfer")
+    installed = any(item.document.kind == "installed" and item.register for item in inspection.decoded)
+    specific = proposed and (parent is not None or installed or any(op.op == "register" for op in operations))
     reference = None
     options = {}
-    if specific and not parent and any(item.kind == "installed" for item in inspection.documents):
+    if specific and not parent and installed:
         reference = _installed_reference(inspection, authority, name, members)
         options["installed_reference"] = reference[0]
     elif specific and not parent:
         reference = _reference_register(inspection, name, authority, members)
     if specific and reference is None:
-        validate_conductor_register(inspection.batch, authority, name, members, ())
-    topology = signed_topology(inspection.batch, topology, endpoints, authority, name, parent,
+        validate_conductor_register(inspection.ledger, authority, name, _conductors(members), ())
+    topology = signed_topology(inspection.ledger, topology, endpoints, authority, name, parent,
                                specific=specific, reference=reference)
     if "installed_reference" in options and topology.strings == reference[0].strings:
         domain.require(endpoints == reference[1], "unsigned terminal transfer on retained strings")
@@ -243,10 +239,10 @@ def _proposal_context(inspection, name, authority, parent, proposed, topology, m
 def project_context(inspection, installed, name, owner, *, parent=None):
     options = {} if name is None else {"candidate_id": name}
     options["comparison"] = name is not None and len(approved_options(inspection)) > 1
-    mandates = [item for item in inspection.batch.facts if item.field == "authorization"]
-    if owner and (name is not None or len(mandates) != 1 or mandates[0].model_column == "project"):
+    mandates = [item for item in inspection.ledger.facts if item.field == "authorization"]
+    if owner:
         options["authority_id"] = owner
-    proposed = any(item.kind == "proposal" for item in inspection.documents)
+    proposed = any(item.register and item.document.kind != "installed" for item in inspection.decoded)
     if parent and not proposed:
         topology, members = parent.execution.model.spec.wiring.topology, ()
     else:
@@ -257,6 +253,14 @@ def project_context(inspection, installed, name, owner, *, parent=None):
     else:
         options["topology"] = topology
     return options
+
+
+def inspection_policy(policy, inspection):
+    """Attach permissions only once the exact authorized candidate set is assembled."""
+    domain.require(policy.ledger == inspection.ledger, "planning changed the source ledger")
+    return replace(policy, granted_uses=inspection.granted_uses, reviewed_uses=inspection.reviewed_uses,
+                   accountable_uses=inspection.accountable_uses, holds=policy.holds | inspection.holds,
+                   disclosure_sha256=inspection.disclosure_sha256)
 
 
 def combined_policy(policies, names, budget):
@@ -284,24 +288,40 @@ def combined_policy(policies, names, budget):
                    changes=tuple(merged), holds=holds)
 
 
-def verify_study(artifact, *, assets=None, provider=None, sessions=None, replay=True):
+def _dimensions(inspection, replayed):
+    review = "unreviewed"
+    if any(item.trusted and item.verdict != "agree" for item in inspection.reviews):
+        review = "failed"
+    elif inspection.assurance_level == "machine_structured":
+        review = "not_requested"
+    elif inspection.assurance_level == "independently_reviewed" and inspection.reviewed_uses:
+        review = "passed"
+    return dict(archive_integrity="passed", source_anchors="passed", machine_reconstruction="passed",
+                documentary_review=review, engineering_recomputation="passed",
+                native_replay="passed" if replayed else "not_requested")
+
+
+def verify_study(artifact, *, assets=None, provider=None, sessions=None, replay=True,
+                 trusted_reviews: tuple[domain.ReviewAttestation, ...] = ()):
     """Verify a sealed study using source and native bytes, not stored verdict text."""
     if type(artifact) is bytes:
         domain.require(assets is None, "ZIP verification uses only packaged assets")
         package = artifact
-        artifact = verify_archive(package)
+        artifact = verify_archive(package, trusted_reviews=trusted_reviews)
         with ZipFile(BytesIO(package)) as archive:
             assets = {item.name: archive.read(item.name) for item in artifact.assets}
     domain.require(type(artifact) is domain.StudyArtifact, "expected sealed StudyArtifact")
     files = _files(artifact, assets)
-    inspection = _inspection(artifact.adjudication.plan.policy.ledger, files, "evidence/")
+    inspection = _inspection(artifact.adjudication.plan.policy.ledger, files, "evidence/",
+                             trusted_reviews=trusted_reviews)
     domain.require(callable(getattr(provider, "validate", None)), "native evidence validator required")
-    native = _reconstruct(artifact.adjudication, files, inspection, provider)
+    native = _reconstruct(artifact.adjudication, files, inspection, provider, trusted_reviews)
     recomputed = _recompute(artifact, inspection, files)
     domain.require(recomputed == artifact.adjudication, "independent adjudication mismatch")
     replayed = _replay(artifact, native, provider, sessions) if replay else False
     return {"verified": True, "study_id": artifact.study_id,
             "evidence_id": artifact.request.evidence_id, "replayed": replayed,
+            "verification": _dimensions(inspection, replayed), "disclosure": inspection.disclosure_summary(),
             "replay_parity": "0.0000%" if replayed else None,
             "selected_id": getattr(recomputed.outcome, "selected_id", None),
             "holds": tuple(hold.code for hold in recomputed.holds.holds)}
@@ -318,48 +338,73 @@ def _files(artifact, assets):
     return files
 
 
-def _inspection(ledger, files, prefix):
-    raw = files.get(prefix + "inputs.json")
-    domain.require(raw is not None, "missing packaged evidence manifest")
-    manifest = json.loads(raw.decode("utf-8"))
-    domain.require(type(manifest) is list and all(type(row) is list and len(row) == 3
-                   and all(type(value) is str for value in row) and f"{prefix}source/{row[0]}" in files
-                   for row in manifest), "missing or invalid packaged original document")
-    documents = tuple(Document(name, kind, revision, files[f"{prefix}source/{name}"])
-                      for name, kind, revision in manifest)
-    inspection = inspect_documents(ledger.scope, documents)
+def _inspection(ledger, files, prefix, *, trusted_reviews=()):
+    inspection = reconstruct_inspection(ledger.scope, files, prefix, trusted_reviews=trusted_reviews)
     domain.require(inspection.evidence_id == ledger.evidence_id, "stale packaged evidence")
     check_documents(inspection)
-    domain.require(all(files.get(prefix + key.removeprefix("evidence/")) == value
-                       for key, value in inspection.assets().items()), "packaged interpretation differs")
     return inspection
 
 
-def _components(inspection, model):
-    inventory = {}
-    for document in inspection.documents:
-        if document.kind in ("PAN", "OND"):
-            snapshot = decode_component(document.data, kind=document.kind)
-            inventory.setdefault((snapshot.kind, snapshot.model), {})[snapshot.sha256] = snapshot
+def component_kind(document):
+    if document.kind in ("PAN", "OND"):
+        return document.kind
+    return document.extension.upper() if document.extension in ("pan", "ond") else None
+
+
+def _component_changes(inspection, option, role, models):
+    return tuple(op for delta in inspection.ledger.deltas if delta.candidate_id == (option or "field")
+                 for op in delta.operations if op.op in ("replace", "add")
+                 and (op.target == role or op.component_model in models and op.target not in ("module", "inverter")))
+
+
+def _component_choice(inspection, option, role, purpose):
+    citations = [item for item in inspection.ledger.facts if item.field == "equipment" and item.scope == role]
+    common = [item for item in citations if not item.model_column.startswith("candidate=")]
+    if purpose == "as_built":
+        domain.require(option is None, "installed equipment cannot be selected from a proposed option")
+        specific = [item for item in common if item.condition == "installed"]
+    else:
+        specific = [item for item in citations if option and item.model_column == f"candidate={option}"]
+    models = {item.normalized for item in specific or common}
+    changes = _component_changes(inspection, option, role, models) if purpose != "as_built" else ()
+    if changes:
+        models = {op.component_model for op in changes}
+    digests = {op.component_sha256 for op in changes if op.component_sha256 is not None}
+    domain.require(len(models) == 1 and len(digests) <= 1, f"ambiguous {role} selection")
+    return models.pop(), digests
+
+
+def component_pair(packet, inventory, option, *, purpose):
     selected = []
-    for role, kind in (("module", "PAN"), ("inverter", "OND")):
-        equipment, = [item for item in model.spec.equipment if item.kind == role]
-        matches = inventory.get((kind, equipment.model), {})
-        domain.require(set(matches) == {equipment.sha256}, "missing or ambiguous original component")
-        selected.append(matches[equipment.sha256])
+    for kind, role in (("PAN", "module"), ("OND", "inverter")):
+        model, digests = _component_choice(packet, option, role, purpose)
+        matches = {item.sha256: item for item in inventory if item.kind == kind and item.model == model
+                   and (not digests or item.sha256 in digests)}
+        domain.require(len(matches) == 1,
+                       f"{option or 'field'}: supply one unambiguous {kind} matching the cited {role} model")
+        selected.append(next(iter(matches.values())))
     return tuple(selected)
+
+
+def _components(inspection, model, name):
+    inventory = tuple(decode_component(doc.data, kind=kind) for doc in inspection.documents
+                      if (kind := component_kind(doc)))
+    return component_pair(inspection, inventory, name, purpose=model.spec.purpose)
 
 
 def _solve(inspection, model, owner, name, budget, parent=None, loss=None, basis=None):
     options = project_context(inspection, model.spec.purpose == "as_built", name, owner, parent=parent)
     policy, rebuilt, field, authority = solve(
-        inspection.batch, scope=inspection.scope, purpose=model.spec.purpose, components=_components(inspection, model),
+        inspection.ledger, scope=inspection.scope, purpose=model.spec.purpose, components=_components(inspection, model, name),
+        granted_uses=inspection.granted_uses, disclosure_sha256=inspection.disclosure_sha256,
         weather_digest=model.spec.intent.weather_sha256, mapped_wind=model.spec.intent.mapped_wind,
         budget=budget, parent=parent, loss_channel=loss, basis=basis, **options,
     )
     domain.require(rebuilt == model and authority == owner, "independent model or authority reconstruction mismatch")
     check_grid_authority(inspection, rebuilt, name)
     domain.require(field == model_geometry(inspection, rebuilt), "independent geometry mismatch")
+    if not options["comparison"]:
+        policy = inspection_policy(policy, inspection)
     return policy, field, options.get("installed_reference")
 
 
@@ -383,7 +428,7 @@ def _native(execution, receipt, inspection, field, files, provider, parent_varia
     domain.require(fresh == execution and dict(compiled.inputs) == inputs, "independent native compilation mismatch")
     if receipt is None:
         return None
-    domain.require(receipt.execution == execution and receipt.holds == execution.model.holds,
+    domain.require(_same_execution_inputs(receipt.execution, execution) and receipt.holds == execution.model.holds,
                    "receipt differs from reconstructed model or restrictions")
     result = files.get(prefix + "UserHourly/Intervals.csv")
     domain.require(result is not None and sha256(result).hexdigest() == receipt.result_sha256,
@@ -393,11 +438,11 @@ def _native(execution, receipt, inspection, field, files, provider, parent_varia
     return receipt, inputs, weather, origins
 
 
-def _parent(receipt, files, provider, inspection):
+def _parent(receipt, files, provider, inspection, trusted_reviews):
     model = receipt.execution.model
     domain.require(model.spec.parent is None, "incomplete parent lineage; require an original verified baseline")
     ledger = model.spec.ledger
-    parent = _inspection(ledger, files, "evidence/parent/")
+    parent = _inspection(ledger, files, "evidence/parent/", trusted_reviews=trusted_reviews)
     check_budget(parent, sum(item.charged for item in receipt.attempts))
     domain.require(parent.site() == inspection.site() and parent.weather() == inspection.weather(),
                    "verified parent site or weather mismatch")
@@ -415,7 +460,7 @@ def _parent(receipt, files, provider, inspection):
     raise ValueError("cannot reconstruct verified parent from its signed evidence")
 
 
-def _reconstruct(adjudication, files, inspection, provider):
+def _reconstruct(adjudication, files, inspection, provider, trusted_reviews):
     plan = adjudication.plan
     policy = plan.policy
     names, loss = check_approval(inspection, plan)
@@ -427,7 +472,7 @@ def _reconstruct(adjudication, files, inspection, provider):
     native = []
     parent_variant = None
     if plan.baseline:
-        parent = _parent(plan.baseline, files, provider, inspection)
+        parent = _parent(plan.baseline, files, provider, inspection, trusted_reviews)
         native.append(parent)
         variant, = [item.name for item in plan.baseline.execution.dependencies if item.role == "variant"]
         parent_variant = parent[1][variant]
@@ -449,7 +494,7 @@ def _reconstruct(adjudication, files, inspection, provider):
         proof = _native(item.plan, receipts.get(item.candidate_id), inspection, field, files, provider, parent_variant)
         if proof:
             native.append(proof)
-    expected = combined_policy(tuple(rebuilt), identifiers, policy.budget)
+    expected = inspection_policy(combined_policy(tuple(rebuilt), identifiers, policy.budget), inspection)
     domain.require(policy == expected, "independent restriction reconstruction mismatch")
     if len(identifiers) > 1:
         physical = domain.fingerprint("comparison-request", tuple((item.candidate_id, item.model.model_id)
@@ -500,6 +545,6 @@ def _recompute(artifact, inspection, files):
     terms = schedule.terms_sha256(load) if settlements else None
     domain.require(artifact.request.tariff_sha256 == terms, "stale or missing settlement terms")
     signed = any(fact.field in ("objective", "absolute_tolerance", "relative_tolerance")
-                 for fact in inspection.batch.facts)
+                 for fact in inspection.ledger.facts)
     return decision.adjudicate(plan, adjudication.receipts, settlement=settlements,
                                uncertainty=0.0 if signed else adjudication.uncertainty)
