@@ -131,6 +131,8 @@ def _station_and_survey_fields():
         FieldSpec("pitch_m", "number", "m", 0, None, (), plane, conditions, 0, "surveyor"),
         FieldSpec("wiring_loss", "number", "fraction", 0, 1, (), losses, conditions, 0, "installer"),
         FieldSpec("mismatch", "number", "fraction", 0, 1, (), losses, conditions, 0, "installer"),
+        FieldSpec("dxf_ring", "text", "m", None, None, (), plane, conditions, 0, "surveyor"),
+        FieldSpec("roof_footprint", "text", "m", None, None, (), plane, conditions, 0, "surveyor"),
     )
 
 

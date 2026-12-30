@@ -20,6 +20,7 @@ _MEDIA = {
     "csv": "text/csv", "tsv": "text/tab-separated-values", "dxf": "application/dxf",
     "pdf": "application/pdf", "txt": "text/plain", "md": "text/markdown", "eml": "message/rfc822",
     "json": "application/json", "pan": "text/plain", "ond": "text/plain",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 }
 _CIRCUIT = ("string", "plane", "module", "count", "inverter", "mppt")
 _LEADS = {"circuit_ref", "destination", "positive_m", "negative_m", "metal", "area_mm2", "loop20_ohm", "loop55_ohm"}
@@ -273,11 +274,38 @@ def _component(doc, book):
 def _drawing(doc, book):
     drawing = layout.extract_dxf(_text(doc))
     gaps = tuple(_gap(doc, "extraction_gap", locator, code) for code, locator in drawing.issues)
+    rows, spans = [], []
+    offset = 0
     for ring in drawing.rings:
-        vertices = json.dumps({"unit": "m", "vertices": ring.vertices_m}, separators=(",", ":"))
-        book.add(Token(vertices, ring.locator), "geometry", vertices, "declared", "plane", ring.layer)
+        payload = json.dumps({"layer": ring.layer, "unit": "m", "area_m2": ring.area_m2,
+                              "vertices": ring.vertices_m}, ensure_ascii=False, separators=(",", ":"))
+        book.add(Token(payload, ring.locator), "dxf_ring", payload, "declared", "plane", ring.layer)
+        coords = json.dumps(ring.vertices_m, separators=(",", ":"))
+        line = f"layer={ring.layer}\tunit=m\tarea_m2={ring.area_m2:g}\tvertices={coords}"
+        rows.append(line)
+        end = offset + len(line.encode())
+        spans.append((ring.locator, offset, end))
+        offset = end + 1
     require(drawing.rings or gaps, "missing DXF entities")
-    return _machine(doc, "dxf", drawing=drawing, facts=tuple(book.facts), gaps=gaps)
+    return Decoded(doc, "dxf", "\n".join(rows), tuple(spans), machine=True,
+                   drawing=drawing, facts=tuple(book.facts), gaps=gaps)
+
+
+def _xlsx(doc):
+    workbook = tables.extract_xlsx(doc.data)
+    rows, spans = [], []
+    offset = 0
+    for sheet in workbook.sheets:
+        for row in sheet.rows:
+            text = "\t".join(cell.raw for cell in row)
+            rows.append(text)
+            end = offset + len(text.encode())
+            spans.append((f"sheet:{sheet.name}:row:{row[0].row}", offset, end))
+            offset = end + 1
+    gaps = tuple(_gap(doc, code, locator, detail) for code, locator, detail in workbook.issues)
+    if not rows and not gaps:
+        gaps = (_gap(doc, "extraction_gap", "document", "No nonempty worksheet cells."),)
+    return Decoded(doc, "xlsx", "\n".join(rows), tuple(spans), gaps=gaps)
 
 
 def _register(doc, book):
@@ -384,6 +412,8 @@ def _decode(doc, scope, site):
             return _table(doc, book, site)
         if ext == "dxf":
             return _drawing(doc, book)
+        if ext == "xlsx":
+            return _xlsx(doc)
         if ext == "pdf":
             return _pdf(doc)
         if ext == "eml":

@@ -14,7 +14,7 @@ from ..domain.values import Value, finite_number, require
 from .electrical import _fields, _number, validate_electrical
 from .ground import GroundOptions, plan_ground_layout
 from .reconcile import ReconciliationIntent, _ledger_extras, _policy, _typed_holds, reconcile
-from .roof import RoofOptions, plan_roof_layout, validate_roof_revision
+from .roof import RoofFitError, RoofOptions, plan_roof_layout, validate_roof_revision
 from .wiring import propose_wiring
 
 __all__ = ("Field", "field_geometry", "evidence_holds", "validate_conductor_register", "signed_topology",
@@ -57,7 +57,7 @@ def _facts(batch, name, candidate_id, applicability=None):
 
 def _fact(source, name, candidate=None, subject=None, *, scope=None, optional=False, revision=None):
     items = [f for f in _facts(source, name, candidate, subject) if scope is None or f.scope == scope]
-    if candidate is not None and name in ("geometry", "equipment", "total_quantity", "roof_section"):
+    if candidate is not None and name in ("geometry", "equipment", "total_quantity", "roof_section", "roof_footprint"):
         items = [f for f in items if _option(f) == candidate] or items
     if not items and optional:
         return None
@@ -666,6 +666,12 @@ def _validate_parent(parent, spec, policy):
     require(len({p.normalized if p else None for p in permits}) == 1, "unapproved AC permit change")
     if spec.family == "ci_roof":
         validate_roof_revision(original, spec, policy=policy)
+        if not any(change.key == "geometry" for change in policy.changes):
+            old_fp = {p.plane_id: _footprint(original.ledger, _physical_option(original), p.plane_id)
+                      for p in original.planes}
+            new_fp = {p.plane_id: _footprint(spec.ledger, _physical_option(spec), p.plane_id)
+                      for p in spec.planes}
+            require(old_fp == new_fp, "unapproved roof footprint change")
 
 
 def approval(model, policy, owner, execution, parent, *, installed_reference=None):
@@ -731,14 +737,77 @@ def _origins(spec):
         origins.append(tuple(map(finite_number, point)))
     return tuple(origins)
 
-def _local_tables(plane, field):
+def _ring_key(points):
+    if points and points[-1] == points[0]:
+        points = points[:-1]
+    forward = tuple((round(float(x), 6), round(float(y), 6)) for x, y in points)
+    variants = []
+    for seq in (forward, tuple(reversed(forward))):
+        variants.extend(seq[i:] + seq[:i] for i in range(len(seq)))
+    return min(variants)
+
+
+def _polygon(raw):
+    require(type(raw) is list and len(raw) >= 3, "invalid roof polygon")
+    points = []
+    for point in raw:
+        require(type(point) is list and len(point) == 2, "expected polygon [x,y] pairs in metres")
+        points.append((finite_number(point[0]), finite_number(point[1])))
+    if points[-1] == points[0]:
+        points.pop()
+    require(len(points) >= 3, "invalid roof polygon")
+    return tuple(points)
+
+
+def _footprint(ledger, candidate, plane_id):
+    citation = _fact(ledger, "roof_footprint", candidate, plane_id, optional=True)
+    if citation is None:
+        return None
+    ledger.cite(citation.fact_id, "roof_footprint")
+    data = json.loads(citation.normalized)
+    require(type(data) is dict and "boundary" in data
+            and set(data) <= {"unit", "boundary", "cutouts", "setback_m", "cutout_clearance_m"},
+            "invalid roof_footprint payload")
+    require(data.get("unit", "m") == "m", "roof_footprint requires metre units")
+    boundary = _polygon(data["boundary"])
+    cutouts_raw = data.get("cutouts", [])
+    require(type(cutouts_raw) is list, "invalid roof cutouts")
+    cutouts = tuple(_polygon(item) for item in cutouts_raw)
+    setback = finite_number(data.get("setback_m", 0.0))
+    clearance = finite_number(data.get("cutout_clearance_m", 0.0))
+    require(setback >= 0 and clearance >= 0, "negative roof setback or clearance")
+    dxf_rings = [f for f in ledger.facts if f.field == "dxf_ring" and f.source_id == citation.source_id]
+    if dxf_rings:
+        allowed = {_ring_key(_polygon(json.loads(item.normalized)["vertices"])) for item in dxf_rings}
+        require(_ring_key(boundary) in allowed and all(_ring_key(hole) in allowed for hole in cutouts),
+                "roof_footprint polygon does not match cited DXF rings")
+    return boundary, cutouts, setback, clearance
+
+
+def _pack_roof(boundary, cutouts, plane, options):
+    try:
+        return plan_roof_layout(boundary, cutouts, plane=plane, options=options)
+    except RoofFitError as error:
+        raise _HardInfeasible(str(error)) from error
+
+
+def _local_tables(plane, field, footprint=None):
     boundary = ((0., 0.), (field.width_m, 0.), (field.width_m, field.depth_m), (0., field.depth_m))
+    cutouts, setback, clearance = (), 0.0, 0.0
+    if footprint is not None:
+        boundary, cutouts, setback, clearance = footprint
     quantity = field.columns * field.rows
     if field.family == "ci_roof":
         if plane.module_capacity > quantity:
-            return _roof_tables(plane, field, boundary, quantity)
+            return _roof_tables(plane, field, boundary, quantity, cutouts, setback, clearance)
+        if footprint is not None:
+            options = RoofOptions(field.columns * field.module_width_m, field.rows * field.module_length_m,
+                                  0, 0, setback, clearance, field.elevation_m, "flush")
+            tables = _pack_roof(boundary, cutouts, replace(plane, azimuth_deg=0, module_capacity=1), options)
+            _fits(len(tables) == 1 and quantity == plane.module_capacity, "roof capacity mismatch")
+            return (tables[0][0],)
         options = RoofOptions(field.module_width_m, field.module_length_m, 0, 0, 0, 0, field.elevation_m, "flush")
-        panels = plan_roof_layout(boundary, (), plane=replace(plane, azimuth_deg=0), options=options)
+        panels = _pack_roof(boundary, (), replace(plane, azimuth_deg=0), options)
         _fits(len(panels) == quantity == plane.module_capacity, "roof capacity mismatch")
         starts = [panel[0] for panel in panels]
         _fits(len({round(point[0], 6) for point in starts}) == field.columns, "roof columns mismatch")
@@ -752,14 +821,16 @@ def _local_tables(plane, field):
     return tuple((min(point[0] for point in table), -max(point[1] for point in table), field.elevation_m)
                  for table in tables)
 
-def _roof_tables(plane, field, boundary, quantity):
+
+def _roof_tables(plane, field, boundary, quantity, cutouts=(), setback=0.0, clearance=0.0):
     count, remainder = divmod(plane.module_capacity, quantity)
     _fits(not remainder, "partial roof table")
     length = field.rows * field.module_length_m
     gap = field.pitch_m - length * math.cos(math.radians(field.tilt_deg))
     _fits(gap > 0, "roof pitch must exceed projected table depth")
-    options = RoofOptions(field.columns * field.module_width_m, length, 0, gap, 0, 0, field.elevation_m, "raised")
-    tables = plan_roof_layout(boundary, (), plane=replace(plane, azimuth_deg=0, module_capacity=count), options=options)
+    options = RoofOptions(field.columns * field.module_width_m, length, 0, gap, setback, clearance,
+                          field.elevation_m, "raised")
+    tables = _pack_roof(boundary, cutouts, replace(plane, azimuth_deg=0, module_capacity=count), options)
     _fits(len(tables) == count, "roof capacity mismatch")
     return tuple(table[0] for table in tables)
 
@@ -768,11 +839,13 @@ def placement(model, field):
     planes = model.spec.planes
     fields = (field,) if len(planes) == 1 else field
     require(field_geometry(model.spec.ledger, model=model) == field, "survey changed after solving")
+    candidate = _physical_option(model.spec)
     groups = []
     for plane, survey, origin in zip(planes, fields, _origins(model.spec), strict=True):
         angle = math.radians(plane.azimuth_deg)
         cosine, sine = math.cos(angle), math.sin(angle)
-        points = _local_tables(plane, survey)
+        footprint = _footprint(model.spec.ledger, candidate, plane.plane_id) if survey.family == "ci_roof" else None
+        points = _local_tables(plane, survey, footprint)
         groups.append(tuple((origin[0] + across * cosine + uphill * sine,
                              origin[1] - across * sine + uphill * cosine, height)
                             for across, uphill, height in points))

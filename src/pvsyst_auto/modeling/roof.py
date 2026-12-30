@@ -17,6 +17,10 @@ Point = tuple[float, float, float]
 Quad = tuple[Point, Point, Point, Point]
 
 
+class RoofFitError(ValueError):
+    """The requested roof array cannot fit within the boundary, setbacks, cutouts, or height limit."""
+
+
 def _finite(value):
     try:
         return type(value) in (int, float) and math.isfinite(value)
@@ -133,7 +137,8 @@ def plan_roof_layout(
 
     blocks = pack_roof_grid_rs(local, exclusions, options.setback_m, options.module_width_m,
                                depth, options.column_spacing_m, pitch, False, 1, plane.module_capacity)
-    require(blocks, "no roof modules fit; review dimensions, setbacks and cutouts")
+    if not blocks:
+        raise RoofFitError("no roof modules fit; review dimensions, setbacks and cutouts")
     eave = min(point[1] for point in local)
     quads = []
     for across, uphill, rows, columns, count in blocks:
@@ -141,8 +146,8 @@ def plan_roof_layout(
         low = options.eave_height_m + ((uphill - eave) * math.tan(tilt) if flush else 0.0)
         high = low + rise
         require(math.isfinite(high), "nonfinite roof elevation")
-        if options.max_high_edge_m is not None:
-            require(high <= options.max_high_edge_m + 1e-9, "roof section high edge exceeded")
+        if options.max_high_edge_m is not None and high > options.max_high_edge_m + 1e-9:
+            raise RoofFitError("roof section high edge exceeded")
         right = across + options.module_width_m
         back = uphill + depth
         quads.append((frame.world(across, uphill, low), frame.world(right, uphill, low),

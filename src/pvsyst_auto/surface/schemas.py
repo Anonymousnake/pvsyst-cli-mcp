@@ -406,7 +406,7 @@ DatumField = Literal[
     "local_quantity", "total_quantity", "site", "weather_file", "equipment", "geometry", "roof_section",
     "string_state", "settlement_boundary", "settlement_deduction", "study_only_authority", "installed_wiring",
     "latitude", "longitude", "elevation_m", "utc_offset_minutes", "calendar", "cadence_seconds",
-    "tilt_deg", "azimuth_deg", "pitch_m", "wiring_loss", "mismatch",
+    "tilt_deg", "azimuth_deg", "pitch_m", "wiring_loss", "mismatch", "roof_footprint",
 ]
 
 

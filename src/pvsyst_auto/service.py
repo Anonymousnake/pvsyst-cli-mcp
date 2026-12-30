@@ -281,11 +281,12 @@ class StudyService:
         packet = self._inspection(plan.policy.ledger.evidence_id)
         check_approval(packet, plan)
         schedule = schedule_for(plan.policy, packet)
+        packet_load = packet.optional_load() if schedule else None
         bindings = ()
         candidates = {item.candidate_id: item for item in plan.candidates}
         while pending := decision.next_candidates(plan, bindings, scores=()):
             bindings += (self._execute_candidate(plan, candidates[pending[0]]),)
-        settlement = tuple(decision.settle_columnar_year1(item.receipt, schedule=schedule, load=None)
+        settlement = tuple(decision.settle_columnar_year1(item.receipt, schedule=schedule, load=packet_load)
                            for item in bindings) if schedule else ()
         result = decision.adjudicate(plan, bindings, settlement=settlement, uncertainty=uncertainty)
         self._adjudications[plan.plan_sha256] = result
@@ -448,6 +449,9 @@ class StudyService:
         series = weather or inspected.weather()
         if weather is not None:
             domain.require(series == inspected.weather(), "weather differs from source packet")
+        if (packet_load := inspected.optional_load()) is not None:
+            domain.require(packet_load.timestamps_utc == series.timestamps_utc,
+                           "load and weather intervals differ")
         wind = series.wind_m_s is not None if mapped_wind is None else mapped_wind
         domain.require(wind == (series.wind_m_s is not None), "wind mapping differs from source packet")
         station = inspected.site()
@@ -556,6 +560,10 @@ class StudyService:
         load_sha = load.source_sha256 if load is not None else None
         if load_sha is None and "evidence/load.json" in self._repricing.get(adjudication, {}):
             load_sha = json.loads(self._repricing[adjudication]["evidence/load.json"])["source_sha256"]
+        if load_sha is None and adjudication.settlement and adjudication not in self._repricing:
+            packet_load = self._inspection(adjudication.plan.policy.ledger.evidence_id).optional_load()
+            if packet_load is not None:
+                load_sha = packet_load.source_sha256
         request = domain.SealedRequest(adjudication.plan.physical_request_sha256,
                                        adjudication.plan.policy.ledger.evidence_id, tariff, load_sha)
         return domain.StudyArtifact(request, adjudication.plan.plan_sha256, adjudication,
@@ -581,9 +589,13 @@ class StudyService:
             files.update(self._repricing[adjudication])
         elif adjudication.settlement:
             schedule = schedule_for(plan.policy, packet)
-            domain.require(schedule is not None and schedule.terms_sha256(None) == adjudication.settlement[0].tariff_sha256,
+            packet_load = packet.optional_load()
+            domain.require(schedule is not None
+                           and schedule.terms_sha256(packet_load) == adjudication.settlement[0].tariff_sha256,
                            "missing original commercial binding")
             files["evidence/approved-tariff.json"] = domain.canonical_bytes(schedule)
+            if packet_load is not None:
+                files["evidence/load.json"] = domain.canonical_bytes(packet_load)
         return files
 
     def _result_bytes(self, receipt):

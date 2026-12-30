@@ -387,3 +387,29 @@ class ReconstructionTests(unittest.TestCase):
             reconstruct_inspection("P", {**assets, "evidence/source/extra": b"unused"})
         with self.assertRaises(ValueError):
             reconstruct_inspection("Q", assets)
+
+    def test_xlsx_and_dxf_ring_blocks_with_optional_load(self):
+        buf = BytesIO()
+        with ZipFile(buf, "w") as zf:
+            zf.writestr("xl/workbook.xml",
+                        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>'
+                        '<sheet name="Data" sheetId="1" r:id="r1"/></sheets></workbook>')
+            zf.writestr("xl/_rels/workbook.xml.rels",
+                        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                        '<Relationship Id="r1" Target="worksheets/sheet1.xml"/></Relationships>')
+            zf.writestr("xl/worksheets/sheet1.xml",
+                        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+                        '<row r="1"><c r="A1" t="inlineStr"><is><t>Total</t></is></c><c r="B1"><v>52</v></c></row>'
+                        '</sheetData></worksheet>')
+        dxf = ("0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n6\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n"
+               "0\nLWPOLYLINE\n8\nEast\n90\n4\n70\n1\n10\n0\n20\n0\n10\n20\n20\n0\n10\n20\n20\n10\n10\n0\n20\n10\n"
+               "0\nENDSEC\n0\nEOF\n")
+        read = inspect_documents("P", (Document("Roof.dxf", "dxf", "A", dxf.encode()),
+                                       Document("Quote.xlsx", "xlsx", "A", buf.getvalue())))
+        self.assertIsNone(read.optional_load())
+        self.assertEqual([f.field for f in read.batch.facts], ["dxf_ring"])
+        self.assertIn("Total\t52", read.block_texts.values())
+        self.assertEqual(read.intake_state, "needs_binding")
+        with_load = inspect_documents("P", (source("load.csv", "timestamp,Load_kW\n2026-01-01 08:00,2\n2026-01-01 09:00,3\n"),))
+        self.assertEqual(with_load.optional_load(), with_load.load())

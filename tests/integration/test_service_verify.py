@@ -638,3 +638,82 @@ class ServiceVerificationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "hourly replay mismatch"):
             self.service.verify_study(archive)
         self.assertEqual(len(self.engine.starts), 2)
+
+    def test_dxf_roof_footprint_cutouts_flow_into_scene_and_reject_blocked_or_forged_rings(self):
+        def dxf_doc(cutout_y):
+            def poly(layer, pts):
+                body = "".join(f"10\n{x}\n20\n{y}\n" for x, y in pts)
+                return f"0\nLWPOLYLINE\n8\n{layer}\n90\n{len(pts)}\n70\n1\n{body}"
+            text = ("0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n"
+                    + poly("Boundary", [(0, 0), (20000, 0), (20000, 22000), (0, 22000)])
+                    + poly("Skylight", [(0, 0), (20000, 0), (20000, cutout_y), (0, cutout_y)])
+                    + "0\nENDSEC\n0\nEOF\n")
+            return Document("Roof.dxf", "dxf", "A", text.encode())
+
+        def bind_roof(cutout_y, footprint_cutouts):
+            docs = documents(roof=True) + (dxf_doc(cutout_y),)
+            read = self.service.inspect("campus", docs)
+            payload = plant.bind_payload(read, roof=True)
+            dxf_blocks = [b.block_id for b in read.blocks if b.source_id == "Roof.dxf"]
+            footprint = json.dumps(dict(unit="m", boundary=[[0, 0], [20, 0], [20, 22], [0, 22]],
+                                        cutouts=footprint_cutouts, setback_m=0.0, cutout_clearance_m=0.5),
+                                   separators=(",", ":"))
+            payload["claims"].append(dict(
+                id="roof-footprint", instrument="surveyor", at=[dict(block=b) for b in dxf_blocks],
+                body=dict(kind="datum", field="roof_footprint", subject="South", scope="plane",
+                          condition="declared", value=footprint)))
+            return self.service.bind_inspection(read, payload)
+
+        feasible = bind_roof(5000, [[[0, 0], [20, 0], [20, 5], [0, 5]]])
+        self.set_weather(feasible)
+        plan = self.service.plan_design(feasible, components(self.service, feasible))
+        result = self.service.execute_plan(plan, plan_sha256=plan.plan_sha256)
+        archive = self.service.export_study(result)
+        with ZipFile(BytesIO(archive)) as package:
+            scene = package.read(f"runs/{result.receipts[0].receipt.run_id}/native/Field.SHD").decode("utf-8-sig")
+        origin_line, = [line.strip() for line in scene.splitlines() if "DOrigine=" in line]
+        origin_y = float(origin_line.partition("=")[2].split(",")[1])
+        self.assertGreaterEqual(origin_y, 5.5)
+        self.assertTrue(self.service.verify_study(archive, replay=False)["verified"])
+
+        blocked = bind_roof(12000, [[[0, 0], [20, 0], [20, 12], [0, 12]]])
+        with self.assertRaisesRegex(ValueError, "hard_infeasible"):
+            self.service.plan_design(blocked, components(self.service, blocked))
+
+        forged = bind_roof(5000, [[[1, 1], [2, 1], [2, 2], [1, 2]]])
+        with self.assertRaisesRegex(ValueError, "does not match cited DXF rings"):
+            self.service.plan_design(forged, components(self.service, forged))
+
+    def test_packet_load_series_unifies_execution_export_and_verify_settlement(self):
+        rows = station().decode().splitlines()[1:]
+        load_csv = "timestamp,load_kW\n" + "\n".join(f"{row.partition(',')[0]},3.0" for row in rows) + "\n"
+        terms = b"Yard 2025 settlement: net E_Grid with deductions included."
+        docs = documents(roof=True) + (Document("Terms.txt", "commercial", "A", terms),
+                                       Document("Load.csv", "load", "A", load_csv.encode()))
+        read = self.service.inspect("campus", docs)
+        payload = plant.bind_payload(read, roof=True, objective="year1_revenue")
+        term_block, = [b.block_id for b in read.blocks if b.source_id == "Terms.txt"]
+        payload["remaining"] = [item for item in payload["remaining"] if item["at"] != [dict(block=term_block)]]
+        for field, val in (("settlement_boundary", "E_Grid"), ("settlement_deduction", "included")):
+            payload["claims"].append(dict(id=field, instrument="commercial", at=[dict(block=term_block)],
+                                          body=dict(kind="datum", subject="project", scope="commercial",
+                                                    condition="declared", field=field, value=val,
+                                                    account="Yard", period="2025")))
+        packet = self.service.bind_inspection(read, payload)
+        self.set_weather(packet)
+        plan = self.service.plan_design(packet, components(self.service, packet))
+        result = self.service.execute_plan(plan, plan_sha256=plan.plan_sha256)
+        self.assertEqual(result.settlement[0].amount_minor, 8760 * 94)
+        archive = self.service.export_study(result)
+        study = verify_archive(archive)
+        self.assertEqual(study.request.load_sha256, packet.optional_load().source_sha256)
+        self.assertTrue(self.service.verify_study(archive, replay=False)["verified"])
+
+        bad_csv = load_csv.replace("2025-", "2026-")
+        bad_docs = tuple(replace(d, data=bad_csv.encode()) if d.name == "Load.csv" else d for d in docs)
+        bad_read = self.service.inspect("campus", bad_docs)
+        bad_packet = self.service.bind_inspection(bad_read, payload)
+        starts_before = len(self.engine.starts)
+        with self.assertRaisesRegex(ValueError, "load and weather intervals differ"):
+            self.service.plan_design(bad_packet, components(self.service, bad_packet))
+        self.assertEqual(len(self.engine.starts), starts_before)

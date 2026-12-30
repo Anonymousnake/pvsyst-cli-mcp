@@ -2,7 +2,7 @@
 
 [English](README.md) · **简体中文** · [从 v0.109.0 迁移](docs/v2/migration-guide.md) · [MIT 许可证](LICENSE)
 
-**V2 (0.210.0)**
+**V2 (0.211.0)**
 
 CLI 和 MCP 共用同一个研究服务，负责结构化资料录入、仿真和复核。[V2 工程约定](docs/v2/v2-contracts.md)说明本版架构，[能力清单](docs/v2/capability-ledger.json)记录验证进度。
 
@@ -25,7 +25,7 @@ Windows x64 的 `cp310-abi3` wheel 包含 Rust 内核。持续集成使用 CPyth
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install ".\pvsyst_cli_mcp-0.210.0-cp310-abi3-win_amd64.whl[pdf]"
+python -m pip install ".\pvsyst_cli_mcp-0.211.0-cp310-abi3-win_amd64.whl[pdf]"
 pvsyst status
 pvsyst catalog --kind components
 pvsyst inspect --action read --sources survey.txt --project campus
@@ -37,7 +37,7 @@ pvsyst inspect --action read --sources survey.txt --project campus
 
 ## 读取资料并绑定声明
 
-1. **读取。** 调用 `pv_inspect(action="read")`，提供项目范围和相对于工作区的 `sources`。服务按固定格式解析有效的 `Station.json`、`Tariff.json`、`*.spec.json`、`.PAN`、`.OND`、支持的 `.DXF` 几何数据、气象和负荷 CSV 文件以及回路台账。完全由这类数据组成的资料包（`machine_structured`）无须手动绑定。对于 `.pdf`、`.txt`、`.md`、`.eml` 和一般表格，服务将提取的文本划分为 `SourceBlock`，以 UTF-8 字节标明各块的起止位置。
+1. **读取。** 调用 `pv_inspect(action="read")`，提供项目范围和相对于工作区的 `sources`。服务按固定格式解析有效的 `Station.json`、`Tariff.json`、`*.spec.json`、`.PAN`、`.OND`、支持的 `.DXF` 几何数据、气象和负荷 CSV 文件以及回路台账。完全由这类数据组成的资料包（`machine_structured`）无须手动绑定。对于 `.pdf`、`.xlsx`、`.txt`、`.md`、`.eml` 和一般表格，服务将提取的文本划分为 `SourceBlock`，以 UTF-8 字节标明各块的起止位置。
 2. **绑定文档证据。** 当 `intake_state` 为 `needs_binding` 时，操作员或 AI 阅读文档后调用 `pv_inspect(action="bind")`，传入上一步返回的 `evidence_id`，并通过内联 `submission` 或相对于工作区的 `submission_file` 提交 `bind.v1`。将授权、限制、并网限值、电价时段、方案变更和数据值绑定为类型化声明。[可引用整块，也可精确引用原文](docs/v2/v2-contracts.md#anchors-and-coverage)，例如 `{"block": 1, "quote": "Site: Mesa"}`。每个文档块的每段文字都须标为已引用（`claimed`）、背景（`background`）或待厘清（`unresolved`）。启动前须检查 `coverage` 并厘清所有遗留问题。
 
 使用最新的 `evidence_id`，将项目范围作为 `case_id`，将所引用的授权事实编号作为 `authority_id`。比选时还要提交获准的 `candidate_ids` 和 `policy_id`。修订预算包含已核验的母方案，比选预算只计剩余的新启动次数。CLI 退出码 3 不授权重试。

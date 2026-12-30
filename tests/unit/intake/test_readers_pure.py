@@ -5,10 +5,12 @@ from datetime import datetime, timedelta, timezone
 from decimal import Inexact, localcontext
 from hashlib import sha256
 from importlib.util import resolve_name
+from io import BytesIO
 import os
 from pathlib import Path
 import sys
 import unittest
+from zipfile import ZipFile
 import zlib
 
 # Direct isolated unittest discovery otherwise finds a system wheel before this checkout.
@@ -358,6 +360,45 @@ class TableTests(unittest.TestCase):
         for invalid in ('A,B;C', 'a,b\n"unclosed,b', 'a,b\nx,\0'):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 tables.extract_table_rows(invalid)
+
+    def test_xlsx_cells_hidden_sheets_formulas_and_unsafe_xml(self):
+        def build(extra=(), *, doctype=False):
+            buf = BytesIO()
+            wb = ('<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                  'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>'
+                  '<sheet name="报价单" sheetId="1" r:id="r1"/>'
+                  '<sheet name="Secret" sheetId="2" state="hidden" r:id="r2"/>'
+                  '</sheets></workbook>')
+            rels = ('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                    '<Relationship Id="r1" Target="worksheets/sheet1.xml"/>'
+                    '<Relationship Id="r2" Target="worksheets/sheet2.xml"/></Relationships>')
+            shared = '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>组件</t></si></sst>'
+            sheet1 = ('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+                      '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="inlineStr"><is><t>Mono361</t></is></c>'
+                      '<c r="C1" t="b"><v>1</v></c><c r="D1"><v>108</v></c><c r="E1"><f>SUM(D1:D1)</f></c></row>'
+                      '</sheetData></worksheet>')
+            if doctype:
+                sheet1 = '<!DOCTYPE x>' + sheet1
+            with ZipFile(buf, 'w') as zf:
+                zf.writestr('xl/workbook.xml', wb)
+                zf.writestr('xl/_rels/workbook.xml.rels', rels)
+                zf.writestr('xl/sharedStrings.xml', shared)
+                zf.writestr('xl/worksheets/sheet1.xml', sheet1)
+                zf.writestr('xl/worksheets/sheet2.xml', '<worksheet><sheetData/></worksheet>')
+                for name, body in extra:
+                    zf.writestr(name, body)
+            return buf.getvalue()
+
+        extracted = tables.extract_xlsx(build((('xl/comments1.xml', '<comments/>'), ('xl/charts/chart1.xml', '<c/>'))))
+        self.assertEqual([sheet.name for sheet in extracted.sheets], ['报价单'])
+        self.assertEqual([(c.locator, c.raw) for c in extracted.sheets[0].rows[0]],
+                         [('sheet:报价单!A1', '组件'), ('sheet:报价单!B1', 'Mono361'),
+                          ('sheet:报价单!C1', 'TRUE'), ('sheet:报价单!D1', '108')])
+        codes = {(code, loc) for code, loc, _ in extracted.issues}
+        self.assertEqual(codes, {('extraction_gap', 'sheet:报价单!E1'), ('extraction_gap', 'sheet:Secret'),
+                                 ('extraction_gap', 'xl/comments1.xml'), ('unsupported_format', 'xl/charts/chart1.xml')})
+        with self.assertRaisesRegex(ValueError, 'unsafe_xlsx_xml'):
+            tables.extract_xlsx(build(doctype=True))
 
 
 _CIRCUIT = b'string,plane,module,count,inverter,mppt'

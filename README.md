@@ -2,7 +2,7 @@
 
 **English** · [简体中文](README.zh-CN.md) · [Migration from v0.109.0](docs/v2/migration-guide.md) · [MIT license](LICENSE)
 
-**V2 (0.210.0)**
+**V2 (0.211.0)**
 
 The CLI and MCP server share one study service for structured intake, simulation and review. The [V2 contract](docs/v2/v2-contracts.md) defines the release architecture. The [capability ledger](docs/v2/capability-ledger.json) tracks verification.
 
@@ -25,7 +25,7 @@ The Windows x64 `cp310-abi3` wheel includes the Rust kernel. CI tests CPython 3.
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install ".\pvsyst_cli_mcp-0.210.0-cp310-abi3-win_amd64.whl[pdf]"
+python -m pip install ".\pvsyst_cli_mcp-0.211.0-cp310-abi3-win_amd64.whl[pdf]"
 pvsyst status
 pvsyst catalog --kind components
 pvsyst inspect --action read --sources survey.txt --project campus
@@ -37,7 +37,7 @@ Set `PVSYST_WORKSPACE` to a dedicated project directory (defaulting to the curre
 
 ## Read sources and bind claims
 
-1. **Read.** Call `pv_inspect(action="read")` with the project scope and workspace-relative `sources`. The service uses deterministic decoders for `Station.json`, `Tariff.json`, `*.spec.json`, `.PAN`, `.OND`, supported `.DXF` geometry, weather and load CSV files and circuit registers. A `machine_structured` bundle needs no manual binding. For `.pdf`, `.txt`, `.md`, `.eml` and general tables, it returns `SourceBlock` records with UTF-8 byte ranges in the extracted text.
+1. **Read.** Call `pv_inspect(action="read")` with the project scope and workspace-relative `sources`. The service uses deterministic decoders for `Station.json`, `Tariff.json`, `*.spec.json`, `.PAN`, `.OND`, supported `.DXF` geometry, weather and load CSV files and circuit registers. A `machine_structured` bundle needs no manual binding. For `.pdf`, `.xlsx`, `.txt`, `.md`, `.eml` and general tables, it returns `SourceBlock` records with UTF-8 byte ranges in the extracted text.
 2. **Bind documentary evidence.** When `intake_state` is `needs_binding`, an operator or AI reader calls `pv_inspect(action="bind")` with the returned `evidence_id` and a `bind.v1` object, either inline as `submission` or in a workspace-relative `submission_file`. Use typed claims for grants, restrictions, grid limits, tariff bands, option deltas and data values. [Cite a whole block or an exact quote](docs/v2/v2-contracts.md#anchors-and-coverage), such as `{"block": 1, "quote": "Site: Mesa"}`. Account for every passage in every documentary block as `claimed`, `background` or `unresolved`. Check `coverage` and resolve outstanding passages before launch.
 
 Use the latest `evidence_id`, the project scope as `case_id` and the cited authorization fact as `authority_id`. For comparisons include the authorized `candidate_ids` and `policy_id`. Revision budgets include the verified parent. Comparison budgets count remaining new starts. CLI exit code 3 gives no permission to retry.

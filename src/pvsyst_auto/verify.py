@@ -526,7 +526,6 @@ def _recompute(artifact, inspection, files):
     schedule = schedule_for(plan.policy, inspection)
     load = None
     approved = files.get("evidence/approved-tariff.json")
-    domain.require("evidence/load.json" not in files or "evidence/reprice.json" in files, "unbound load evidence")
     if "evidence/reprice.json" in files:
         domain.require(approved is None and "settlement" not in plan.policy.required_evidence
                        and len(plan.candidates) == len(adjudication.receipts) == 1,
@@ -539,6 +538,9 @@ def _recompute(artifact, inspection, files):
     else:
         expected = domain.canonical_bytes(schedule) if schedule and adjudication.receipts else None
         domain.require(approved == expected, "missing or altered approved tariff evidence")
+        load = inspection.optional_load() if schedule and adjudication.receipts else None
+        expected_load = domain.canonical_bytes(load) if load is not None else None
+        domain.require(files.get("evidence/load.json") == expected_load, "unbound or altered load evidence")
     domain.require(artifact.request.load_sha256 == (load.source_sha256 if load else None), "stale load evidence")
     settlements = tuple(decision.settle_columnar_year1(item.receipt, schedule=schedule, load=load)
                         for item in adjudication.receipts) if schedule else ()

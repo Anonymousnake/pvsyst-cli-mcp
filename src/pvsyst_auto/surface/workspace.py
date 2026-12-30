@@ -14,7 +14,7 @@ from .schemas import BindSubmission, ReviewSubmission, decode_object
 
 KINDS = {
     ".pan": "PAN", ".ond": "OND", ".pdf": "pdf", ".txt": "text", ".md": "text",
-    ".eml": "email", ".json": "json", ".csv": "csv", ".tsv": "csv", ".dxf": "dxf",
+    ".eml": "email", ".json": "json", ".csv": "csv", ".tsv": "csv", ".dxf": "dxf", ".xlsx": "xlsx",
 }
 
 

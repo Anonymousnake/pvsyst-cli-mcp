@@ -111,6 +111,11 @@ class Inspection:
     def load(self) -> domain.LoadSeries:
         return _single([x.series for x in self.decoded if isinstance(x.series, domain.LoadSeries)], "load")
 
+    def optional_load(self) -> domain.LoadSeries | None:
+        loads = [x.series for x in self.decoded if isinstance(x.series, domain.LoadSeries)]
+        require(len(loads) <= 1, "ambiguous load")
+        return loads[0] if loads else None
+
     def register(self, installed: bool, *, candidate_id: str | None = None
                  ) -> tuple[domain.Topology, tuple[CircuitRow, ...]]:
         require(type(installed) is bool, "expected installation status")
