@@ -701,6 +701,7 @@ class ServiceResult(TypedDict):
 class BlockView(WireModel):
     block: Positive
     source_id: Reference
+    display_name: Text | None = None
     revision: Reference
     locator: Text
     text: str

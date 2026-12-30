@@ -160,12 +160,21 @@ class Inspection:
                     review_status=status, granted_uses=self.granted_uses, reviewed_uses=self.reviewed_uses,
                     accountable_uses=self.accountable_uses)
 
-    def _block(self, block):
+    def _block(self, block, *, summarize_machine=False):
         number = block.block_id
-        return dict(block=number, source_id=block.source_id, revision=block.revision, locator=block.locator,
-                    text=self.block_texts[number], start_utf8=block.start_utf8, end_utf8=block.end_utf8,
-                    view_sha256=block.view_sha256, content_sha256=block.content_sha256,
-                    disposition=_kind(self.spans.get(number, ())))
+        disposition = _kind(self.spans.get(number, ()))
+        text = self.block_texts[number]
+        if summarize_machine and disposition == "machine_decoded" and len(text.encode()) > 4096:
+            head = "\n".join(text.splitlines()[:4])
+            total_bytes = block.end_utf8 - block.start_utf8
+            total_lines = text.count("\n") + 1
+            text = (f"{head}\n... [machine_decoded: {total_bytes} bytes, {total_lines} lines omitted; "
+                    "no manual binding required]")
+        display_name = next((doc.display_name for doc in self.source_documents
+                             if doc.logical_id == block.source_id), block.source_id)
+        return dict(block=number, source_id=block.source_id, display_name=display_name, revision=block.revision,
+                    locator=block.locator, text=text, start_utf8=block.start_utf8, end_utf8=block.end_utf8,
+                    view_sha256=block.view_sha256, content_sha256=block.content_sha256, disposition=disposition)
 
     def disclosure_rows(self) -> tuple[dict, ...]:
         by_id = {c.claim_id: _wire(c) for c in self.bound_claims}
@@ -191,7 +200,7 @@ class Inspection:
             require(0 < start < len(self.blocks), "invalid cursor")
         rows, size = [], 2
         for block in self.blocks[start:start + limit]:
-            row = self._block(block)
+            row = self._block(block, summarize_machine=True)
             size += len(_json(row)) + bool(rows)
             if size > max_bytes:
                 require(rows, "increase max_bytes for this block")

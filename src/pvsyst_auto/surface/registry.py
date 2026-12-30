@@ -35,7 +35,8 @@ OPERATIONS = (
     Operation("pv_status", schemas.Status, "Check runtime, native capabilities and license status or administer the license."),
     Operation("pv_catalog", schemas.Catalog, "Search projects, variants, components or sites in the workspace."),
     Operation("pv_inspect", schemas.Inspect,
-              "Read sources or evidence_id. Bind claims or review a submission against evidence_id."),
+              "Read sources or evidence_id; bind claims or review a submission. "
+              "JSON fields: geometry (13 Field keys), plane_origin ([x,y]), roof_footprint ({unit,boundary,cutouts})."),
     Operation("pv_component", schemas.Component,
               "Qualify or prepare a component from workspace sources or a bound evidence_id."),
     Operation("pv_weather", schemas.Weather, "Acquire, bind or validate site weather from a named source."),

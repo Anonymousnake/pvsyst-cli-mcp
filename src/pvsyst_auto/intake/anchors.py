@@ -66,7 +66,9 @@ def _segments(block, text, spans, machine):
                 yield BlockDisposition(block.block_id, "machine_decoded", previous, point, ())
             else:
                 uncovered = data[previous - block.start_utf8:point - block.start_utf8]
-                require(not uncovered.decode().strip(), f"coverage_incomplete: block {block.block_id}")
+                snippet = uncovered.decode().strip()
+                preview = snippet[:32] + ("..." if len(snippet) > 32 else "")
+                require(not snippet, f"coverage_incomplete: block {block.block_id} uncovered {preview!r}")
         for span, change in events[point]:
             active[span] += change
             if not active[span]:

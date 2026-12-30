@@ -101,6 +101,80 @@ def _finite(value):
     return number
 
 
+_GEOMETRY_FLOATS = ("tilt_deg", "azimuth_deg", "width_m", "depth_m", "elevation_m", "pitch_m",
+                    "module_width_m", "module_length_m", "wiring_loss", "mismatch")
+_GEOMETRY_INTS = ("columns", "rows")
+_GEOMETRY_KEYS = frozenset(("family", *_GEOMETRY_FLOATS, *_GEOMETRY_INTS))
+
+
+def _canonical_geometry(raw):
+    try:
+        data = json.loads(raw)
+    except ValueError as error:
+        raise ValueError("invalid geometry JSON: provide an object with family, tilt_deg, azimuth_deg, width_m, "
+                         "depth_m, elevation_m, pitch_m, module_width_m, module_length_m, columns, rows, "
+                         "wiring_loss, mismatch") from error
+    require(type(data) is dict, "invalid geometry JSON: expected object")
+    if "type" in data:
+        require(data["type"] == "Field", "invalid geometry record tag")
+    keys = set(data) - {"type"}
+    require(keys == _GEOMETRY_KEYS,
+            f"invalid geometry fields: missing={sorted(_GEOMETRY_KEYS - keys)}, extra={sorted(keys - _GEOMETRY_KEYS)}")
+    family = data["family"]
+    require(family in ("fixed_ground", "ci_roof"), "invalid geometry family")
+    out = {"type": "Field", "family": family}
+    for key in _GEOMETRY_INTS:
+        require(type(data[key]) is int and data[key] > 0, f"invalid geometry {key}")
+        out[key] = data[key]
+    for key in _GEOMETRY_FLOATS:
+        out[key] = finite_number(data[key])
+    require(0 <= out["tilt_deg"] < 90 and -180 < out["azimuth_deg"] <= 180, "invalid geometry orientation")
+    require(out["elevation_m"] >= 0 and out["pitch_m"] >= 0, "invalid geometry elevation or pitch")
+    require(0 <= out["wiring_loss"] <= 1 and 0 <= out["mismatch"] <= 1, "invalid geometry loss fraction")
+    require(min(out["width_m"], out["depth_m"], out["module_width_m"], out["module_length_m"]) > 0,
+            "invalid geometry extent")
+    return json.dumps(out, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _canonical_origin(raw):
+    try:
+        point = json.loads(raw)
+    except ValueError as error:
+        raise ValueError("invalid plane_origin JSON: expected [x, y] in metres") from error
+    require(type(point) is list and len(point) == 2, "invalid plane_origin JSON: expected [x, y] in metres")
+    return json.dumps([finite_number(point[0]), finite_number(point[1])], separators=(",", ":"), allow_nan=False)
+
+
+def _canonical_footprint(raw):
+    try:
+        data = json.loads(raw)
+    except ValueError as error:
+        raise ValueError("invalid roof_footprint JSON: expected object with unit('m'), boundary, cutouts") from error
+    allowed = {"unit", "boundary", "cutouts", "setback_m", "cutout_clearance_m"}
+    require(type(data) is dict and "boundary" in data and set(data) <= allowed,
+            "invalid roof_footprint payload: expected unit, boundary, cutouts, setback_m, cutout_clearance_m")
+    require(data.get("unit", "m") == "m", "roof_footprint requires unit='m'")
+    def _poly(pts):
+        require(type(pts) is list and len(pts) >= 3, "invalid roof polygon")
+        return [[finite_number(p[0]), finite_number(p[1])] for p in pts
+                if type(p) is list and len(p) == 2]
+    boundary = _poly(data["boundary"])
+    require(len(boundary) == len(data["boundary"]), "invalid roof boundary points")
+    cutouts_raw = data.get("cutouts", [])
+    require(type(cutouts_raw) is list, "invalid roof cutouts")
+    cutouts = []
+    for hole in cutouts_raw:
+        pts = _poly(hole)
+        require(len(pts) == len(hole), "invalid roof cutout points")
+        cutouts.append(pts)
+    setback = finite_number(data.get("setback_m", 0.0))
+    clearance = finite_number(data.get("cutout_clearance_m", 0.0))
+    require(setback >= 0 and clearance >= 0, "negative roof setback or clearance")
+    out = {"unit": "m", "boundary": boundary, "cutouts": cutouts,
+           "setback_m": setback, "cutout_clearance_m": clearance}
+    return json.dumps(out, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
 def scalar(field, value, unit=None):
     require(type(field) is str and field in domain.FIELD_SPECS, "unknown field")
     spec = domain.FIELD_SPECS[field]
@@ -114,6 +188,12 @@ def scalar(field, value, unit=None):
             require(date.fromisoformat(value).isoformat() == value, "invalid ISO date")
         if field == "calendar":
             require(value in ("standard", "gregorian", "no_leap"), "invalid calendar")
+        if field == "geometry":
+            return _canonical_geometry(value)
+        if field == "plane_origin":
+            return _canonical_origin(value)
+        if field == "roof_footprint":
+            return _canonical_footprint(value)
         return value
     with localcontext(Context(prec=96)):
         normalized = _decimal(value, amount=field in _GRID) * Decimal(factor)

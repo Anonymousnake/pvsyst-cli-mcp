@@ -413,3 +413,32 @@ class ReconstructionTests(unittest.TestCase):
         self.assertEqual(read.intake_state, "needs_binding")
         with_load = inspect_documents("P", (source("load.csv", "timestamp,Load_kW\n2026-01-01 08:00,2\n2026-01-01 09:00,3\n"),))
         self.assertEqual(with_load.optional_load(), with_load.load())
+
+    def test_geometry_canonicalization_display_name_machine_summary_and_uncovered_hint(self):
+        big_csv = "timestamp,Load_kW\n" + "".join(f"2026-01-01 {h:02d}:00,2\n" for h in range(24)) * 20
+        doc = Document("勘测记录.txt", "text", "A", "South 几何与原点\n".encode())
+        read = inspect_documents("P", (doc, Document("BigLoad.csv", "load", "A", big_csv.encode())))
+        rows, _ = read.paged_blocks(limit=10)
+        by_name = {row["display_name"]: row for row in rows}
+        self.assertIn("勘测记录.txt", by_name)
+        self.assertIn("machine_decoded:", by_name["BigLoad.csv"]["text"])
+        geom_raw = json.dumps({"family": "fixed_ground", "tilt_deg": 20, "azimuth_deg": 0, "width_m": 18.1,
+                               "depth_m": 20, "elevation_m": 0.8, "pitch_m": 10, "module_width_m": 1,
+                               "module_length_m": 1.8, "columns": 18, "rows": 3, "wiring_loss": 0.015, "mismatch": 0.01})
+        sub = dict(version="bind.v1",
+                   instruments=[dict(id="S", role="surveyor", issuer="Sur", revision="A", state="issued", signed=True,
+                                     at=[dict(block=by_name["勘测记录.txt"]["block"])])],
+                   claims=[
+                       dict(id="G", instrument="S", at=[dict(block=by_name["勘测记录.txt"]["block"])],
+                            body=dict(kind="datum", field="geometry", subject="South", scope="plane",
+                                      condition="declared", value=geom_raw)),
+                       dict(id="O", instrument="S", at=[dict(block=by_name["勘测记录.txt"]["block"])],
+                            body=dict(kind="datum", field="plane_origin", subject="South", scope="plane",
+                                      condition="declared", value="[0, 0]")),
+                   ], remaining=[])
+        bound = bind_submission(read, sub)
+        g_fact, = [f for f in bound.batch.facts if f.field == "geometry"]
+        self.assertIn('"type":"Field"', g_fact.normalized)
+        bad = dict(sub, claims=[dict(sub["claims"][0], at=[dict(block=by_name["勘测记录.txt"]["block"], quote="South")])])
+        with self.assertRaisesRegex(ValueError, "uncovered '几何与原点'"):
+            bind_submission(read, bad)
