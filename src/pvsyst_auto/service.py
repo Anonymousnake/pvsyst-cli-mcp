@@ -137,7 +137,8 @@ class StudyService:
         prior = self._adjudication(reference)
         reviewed = self._inspection(reviewed_inspection)
         plan = self.reviewed_plan(prior.plan, reviewed)
-        upgraded = decision.re_adjudicate_with_review(prior, plan)
+        packet_load = None if prior in self._repricing else reviewed.optional_load()
+        upgraded = decision.re_adjudicate_with_review(prior, plan, load=packet_load)
         self._remember_plan(plan)
         self._adjudications[plan.plan_sha256] = upgraded
         if prior in self._repricing:
@@ -288,7 +289,7 @@ class StudyService:
             bindings += (self._execute_candidate(plan, candidates[pending[0]]),)
         settlement = tuple(decision.settle_columnar_year1(item.receipt, schedule=schedule, load=packet_load)
                            for item in bindings) if schedule else ()
-        result = decision.adjudicate(plan, bindings, settlement=settlement, uncertainty=uncertainty)
+        result = decision.adjudicate(plan, bindings, settlement=settlement, uncertainty=uncertainty, load=packet_load)
         self._adjudications[plan.plan_sha256] = result
         return result
 
@@ -351,7 +352,7 @@ class StudyService:
         settlements = tuple(decision.settle_columnar_year1(binding.receipt, schedule=schedule, load=load)
                             for binding in adjudication.receipts)
         repriced = decision.adjudicate(adjudication.plan, adjudication.receipts,
-                                       settlement=settlements, uncertainty=adjudication.uncertainty)
+                                       settlement=settlements, uncertainty=adjudication.uncertainty, load=load)
         terms = schedule.terms_sha256(load)
         files = {"evidence/reprice.json": domain.canonical_bytes(schedule)}
         if load is not None:

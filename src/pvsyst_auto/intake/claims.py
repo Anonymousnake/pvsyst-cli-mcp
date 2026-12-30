@@ -305,7 +305,8 @@ def _datum(inspection, item, body, anchors):
     require(type(body["subject"]) is str, "invalid subject")
     scope = body["scope"]
     subject = inspection.scope if scope in ("project", "commercial") else body["subject"]
-    column = body["subject"] if scope == "commercial" else field
+    column = "project" if scope == "commercial" and body["subject"] == inspection.scope else (
+        body["subject"] if scope == "commercial" else field)
     settlement = None
     if "option" in item:
         column = "candidate=" + item["option"]

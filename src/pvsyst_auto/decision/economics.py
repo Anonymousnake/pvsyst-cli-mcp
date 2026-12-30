@@ -37,7 +37,7 @@ def _terms(ledger, candidates):
             require(candidate in offers and fact.field in _OFFER, f"unsupported {fact.field} scope: {column}")
             target = offers[candidate]
         else:
-            require(column in ("project", fact.field), f"unsupported {fact.field} scope: {column}")
+            require(column in ("project", ledger.scope, fact.field), f"unsupported {fact.field} scope: {column}")
             require(fact.field not in ("incremental_cost", "incremental_opex"), f"identify the option for {fact.field}")
         require(target.setdefault(fact.field, fact.normalized) == fact.normalized, f"disputed {fact.field}")
     for field in _SHARED:
@@ -146,9 +146,9 @@ def _round_minor(amount):
     return -rounded if amount < 0 else rounded
 
 
-def financial_values(plan, feasible, receipts, settlement, objective, reference):
+def financial_values(plan, feasible, receipts, settlement, objective, reference, *, load=None):
     """Rebuild fractional scores, retaining verified year-one amounts even on a hold."""
-    schedule = verified_schedule(plan.policy.ledger, receipts, settlement)
+    schedule = verified_schedule(plan.policy.ledger, receipts, settlement, load=load)
     scale = 10 ** schedule.minor_digits
     prices = {item.run_id: item for item in settlement}
     revenue = {}
@@ -158,7 +158,7 @@ def financial_values(plan, feasible, receipts, settlement, objective, reference)
         if price is None:
             errors.append(f"commercial_terms: supply verified year-one settlement for {binding.candidate_id}")
             continue
-        amount = year_one_minor(binding.receipt, schedule, None)
+        amount = year_one_minor(binding.receipt, schedule, load)
         require(price.amount_minor == amount.to_integral_value(rounding=ROUND_HALF_UP),
                 f"reconcile year-one settlement for {binding.candidate_id}")
         revenue[binding.candidate_id] = Fraction(amount)

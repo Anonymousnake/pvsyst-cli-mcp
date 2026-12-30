@@ -549,4 +549,4 @@ def _recompute(artifact, inspection, files):
     signed = any(fact.field in ("objective", "absolute_tolerance", "relative_tolerance")
                  for fact in inspection.ledger.facts)
     return decision.adjudicate(plan, adjudication.receipts, settlement=settlements,
-                               uncertainty=0.0 if signed else adjudication.uncertainty)
+                               uncertainty=0.0 if signed else adjudication.uncertainty, load=load)

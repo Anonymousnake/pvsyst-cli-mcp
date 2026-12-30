@@ -1,4 +1,4 @@
-# V2 engineering contract — v0.211.3
+# V2 engineering contract — v0.211.4
 
 V2 supports as-built reconstruction, new design and authorized revision for fixed-tilt ground arrays and conventional C&I roofs. The published `pvsyst-cli-mcp==0.109.0` at `b5f85863b9e6b8333a49f64c3e06bb5a9c32f20f` serves only as an external reference. V2 has no V1 runtime dependency or compatibility adapter. See the [capability ledger](capability-ledger.json) and [machine-readable limits](guardrails-policy.json). Pending capabilities still require verification.
 

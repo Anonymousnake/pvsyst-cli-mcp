@@ -721,6 +721,7 @@ class ServiceVerificationTests(unittest.TestCase):
         self.set_weather(packet)
         plan = self.service.plan_design(packet, components(self.service, packet))
         result = self.service.execute_plan(plan, plan_sha256=plan.plan_sha256)
+        self.assertEqual(result.outcome, domain.Withheld(("independent_review_required",)))
         self.assertEqual(result.settlement[0].amount_minor, 8760 * 94)
         archive = self.service.export_study(result)
         study = verify_archive(archive)

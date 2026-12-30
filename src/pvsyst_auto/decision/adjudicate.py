@@ -35,7 +35,7 @@ def _declared_terms(policy):
             require(fact.model_column == "candidate=" + fact.normalized, "identify the signed candidate")
             named.add(fact.normalized)
             continue
-        require(fact.model_column in ("project", fact.field), f"supply project-wide {fact.field}")
+        require(fact.model_column in ("project", policy.scope, fact.field), f"supply project-wide {fact.field}")
         yield fact.field, fact.normalized
     if named:
         yield "candidates", frozenset(named)
@@ -67,10 +67,11 @@ def _owner_terms(plan, feasible):
     return terms
 
 
-def _scores(plan, feasible, receipts, settlement, terms):
+def _scores(plan, feasible, receipts, settlement, terms, *, load=None):
     objective = terms.get("objective")
     if objective in ("incremental_npv", "year1_revenue"):
-        return financial_values(plan, feasible, receipts, settlement, objective, terms.get("reference_candidate"))
+        return financial_values(plan, feasible, receipts, settlement, objective, terms.get("reference_candidate"),
+                                load=load)
     if "settlement" in plan.policy.required_evidence:
         prices = {item.run_id: item.amount_minor for item in settlement}
         values = {binding.candidate_id: prices[run_id] for binding in receipts
@@ -128,7 +129,7 @@ def _rank(scope, holds, values, threshold):
     return Recommended(ranked[0], scope, margin, holds=holds)
 
 
-def _evaluate(plan, state, receipts, settlement, uncertainty):
+def _evaluate(plan, state, receipts, settlement, uncertainty, *, load=None):
     settlement = tuple(replace(item, incremental_npv_minor=None) if item.incremental_npv_minor is not None else item
                        for item in settlement)
     feasible = tuple(item.candidate_id for item in state.feasible)
@@ -139,7 +140,7 @@ def _evaluate(plan, state, receipts, settlement, uncertainty):
             terms, values, scale, errors = {}, {}, 1, ["comparison_terms"]
         else:
             try:
-                values, settlement, scale, errors = _scores(plan, feasible, receipts, settlement, terms)
+                values, settlement, scale, errors = _scores(plan, feasible, receipts, settlement, terms, load=load)
             except (ValueError, OverflowError):
                 if terms.get("objective") not in ("incremental_npv", "year1_revenue"):
                     raise
@@ -150,7 +151,7 @@ def _evaluate(plan, state, receipts, settlement, uncertainty):
 
 
 def adjudicate(plan: StudyPlan, receipts: tuple[ReceiptBinding, ...], *, settlement: tuple[Settlement, ...],
-               uncertainty: float) -> Adjudication:
+               uncertainty: float, load=None) -> Adjudication:
     """Compare the entire authorized feasible set, never a screened subset."""
     uncertainty = finite_number(uncertainty)
     require(uncertainty >= 0, "negative uncertainty")
@@ -158,20 +159,20 @@ def adjudicate(plan: StudyPlan, receipts: tuple[ReceiptBinding, ...], *, settlem
     require(type(settlement) is tuple and all(type(item) is Settlement for item in settlement),
             "expected immutable settlements")
     distinct((item.run_id for item in settlement), "settlements", required=False)
-    outcome, settlement, threshold = _evaluate(plan, state, receipts, settlement, uncertainty)
+    outcome, settlement, threshold = _evaluate(plan, state, receipts, settlement, uncertainty, load=load)
     policy = plan.policy
     permitted = effective_permitted_uses(outcome, policy.granted_uses, state.holds, policy.ledger.assurance_level,
                                          policy.reviewed_uses, policy.accountable_uses)
     return Adjudication(plan, receipts, settlement, outcome, threshold, permitted, state.holds)
 
 
-def re_adjudicate_with_review(adjudication: Adjudication, reviewed_plan: StudyPlan) -> Adjudication:
+def re_adjudicate_with_review(adjudication: Adjudication, reviewed_plan: StudyPlan, *, load=None) -> Adjudication:
     """Reassess the same verified runs and restrictions after a review-only change."""
     require(type(adjudication) is Adjudication and type(reviewed_plan) is StudyPlan, "expected decision and plan")
     require(review_lineage_compatible(adjudication.plan, reviewed_plan), "incompatible review lineage")
     state = comparison_state(reviewed_plan, adjudication.receipts, prior_holds=adjudication.holds)
     outcome, settlement, threshold = _evaluate(reviewed_plan, state, adjudication.receipts,
-                                               adjudication.settlement, adjudication.uncertainty)
+                                               adjudication.settlement, adjudication.uncertainty, load=load)
     require(settlement == adjudication.settlement and threshold == adjudication.uncertainty,
             "review changed settlement or uncertainty")
     return adjudication.with_review(reviewed_plan, outcome)

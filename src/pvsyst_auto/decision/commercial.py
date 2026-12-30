@@ -99,7 +99,7 @@ def bound_schedule(ledger: EvidenceLedger, *, utc_offset_minutes: int) -> Tariff
         return None
 
 
-def verified_schedule(ledger, receipts, settlement):
+def verified_schedule(ledger, receipts, settlement, *, load=None):
     """Recover the fixed local year start; never accept a different tariff or load binding."""
     schedule = bound_schedule(ledger, utc_offset_minutes=0)
     require(schedule is not None, "supply complete import/export rates and net E_Grid settlement clauses")
@@ -108,13 +108,13 @@ def verified_schedule(ledger, receipts, settlement):
     terms = settlement[0].tariff_sha256
     require(receipts, "missing settlement receipts")
     output = receipts[0].receipt.execution.output
-    if output.interval_count * output.cadence_seconds >= 365 * 86400 or schedule.terms_sha256(None) != terms:
+    if output.interval_count * output.cadence_seconds >= 365 * 86400 or schedule.terms_sha256(load) != terms:
         first = datetime(1970, 1, 1) + timedelta(seconds=output.start_utc)
         start = datetime(first.year + (first.month == 12), 1, 1)
         require((start - first) % timedelta(minutes=1) == timedelta(0), "unaligned annual tariff calendar")
         offset = (start - first) // timedelta(minutes=1)
         require(-720 <= offset <= 840, "align tariff with local January 1 midnight")
         schedule = replace(schedule, utc_offset_minutes=offset)
-    require(schedule.terms_sha256(None) == terms, "settlement does not match the approved tariff calendar")
+    require(schedule.terms_sha256(load) == terms, "settlement does not match the approved tariff calendar")
     require(all(item.currency == schedule.currency for item in settlement), "settlement currency mismatch")
     return schedule
