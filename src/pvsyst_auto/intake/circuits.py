@@ -7,7 +7,7 @@ import re
 
 from .. import domain
 from .sheets import OPTION, PROJECT, column, degrees, identifier, labels, metres, number, table, table_parts, unit_value
-from .tokens import Token, cited, measurement
+from .tokens import Token, cited, key, measurement
 
 
 ALIASES = {
@@ -30,14 +30,24 @@ ALIASES = {
     "azimuth from south east negative": "azimuth", "pvsyst azimuth": "azimuth", "plane azimuth": "azimuth",
     "bearing clockwise from north": "bearing from north", "azimuth clockwise from north": "bearing from north",
     "string tag": "string", "run id": "string", "plane name": "plane", "array id": "plane",
+    "face": "plane", "face id": "plane", "roof face": "plane", "active face": "plane", "roof face id": "plane",
+    "roof plane id": "plane", "array plane id": "plane", "dc string": "string", "dc string id": "string",
     "modules in series": "count", "series modules": "count", "modules in string": "count",
     "inverter unit": "inverter", "inverter unit id": "inverter", "physical inverter": "inverter",
     "mppt index": "mppt", "tracker index": "mppt", "dc input": "terminal", "dc terminal": "terminal",
     "terminal number": "terminal", "socket id": "terminal", "input terminal": "terminal",
+    "dc terminal id": "terminal", "mppt terminal": "terminal", "tracker terminal": "terminal",
+    "mppt tracker": "mppt", "mppt tracker id": "mppt", "mppt no": "mppt",
     "conductor id": "cable id", "cable tag": "cable id", "wire id": "cable id", "wire material": "metal",
     "conductor metal": "metal", "wire length": "length", "one way length": "length", "one way": "length",
     "one way cable length": "length", "one way conductor length": "length", "route length": "length",
+    "one way route length": "length", "one way run": "length", "one way distance": "length",
+    "length one way": "length", "cable length one way": "length", "route length one way": "length",
+    "conductor length one way": "length", "one way route": "length", "cable one way": "length",
+    "cable": "cable id", "cable identifier": "cable id", "conductor tag": "cable id",
     "cable cross section": "area", "conductor cross section": "area", "conductor size": "area",
+    "cable cross sectional area": "area", "conductor cross sectional area": "area", "cable csa": "area",
+    "conductor material type": "metal", "conductor section": "area", "cable section": "area",
     "cable size": "area", "wire area": "area", "csa": "area", "conductor csa": "area",
     "wiring status": "state", "operating state": "state",
     "lower edge elevation": "elevation", "plane pitch": "pitch", "plane elevation": "elevation",
@@ -58,8 +68,13 @@ ENERGIZED = {"connected", "energized", "energised", "in service", "operating"}
 CURRENT = {"installed", "as built", "current", "existing"}
 AS_BUILT = CURRENT | ENERGIZED | ISOLATED
 PROPOSED = {"proposal", "proposed", "design", "planned", "required", "proposed requirement"}
-TITLES = re.compile(r"(?:(installed|as built|current|existing|proposed|proposal|design|planned|required) )?"
-                    r"(?:fixed )?(?:dc )?(?:circuit|string|wiring|home run|conductor) (?:schedule|register|list)")
+TITLES = re.compile(r"(?:this is |below is |the following is )?(?:the )?(?:following )?"
+                    r"(?:(installed|as[ -]built|current|existing|proposed|proposal|design|planned|required) )?"
+                    r"(?:fixed )?(?:dc )?(?:circuit|string|wiring|home[ -]run|conductor|cable|dc)"
+                    r"(?: (?:and |& )?(?:circuit|wiring|conductor|cable))? (?:schedule|register|list|table)"
+                    r"(?: (?:for |[–—-] )?project (?P<project>[\w.-]+))?"
+                    r"(?: (?:for |[–—-] )?(?:option|candidate|alternative) (?P<option>[\w.-]+))?"
+                    r"(?: (?:on|with) fixed routes)?(?: follows| is as follows| is shown below)?", re.I)
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,9 +100,15 @@ class Circuit:
         return run.string_id, run.inverter_id, str(run.mppt), self.terminal
 
 
-def _titles(text):
+def _headings(text):
     prefix, _ = table_parts(text)
-    return tuple(match for name, token in labels(prefix) if not name and (match := TITLES.fullmatch(token.key)))
+    for name, token in labels(prefix):
+        if name:
+            continue
+        if match := TITLES.fullmatch(token.value):
+            yield match, token
+        elif (match := TITLES.fullmatch(token.key)) and not match["project"] and not match["option"]:
+            yield match, token
 
 
 def _kind(value):
@@ -116,7 +137,7 @@ def _row_role(text, purpose):
 
 def role(text, *, purpose=None):
     domain.require(purpose in (None, "design", "as_built", "revision"), "unknown signed circuit purpose")
-    kinds = {_kind(match[1]) for match in _titles(text) if match[1]}
+    kinds = {_kind(key(match[1])) for match, token in _headings(text) if match[1]}
     domain.require(len(kinds) <= 1, "contradictory register title")
     explicit = next(iter(kinds), None) or _row_role(text, purpose)
     if explicit and purpose in ("design", "as_built"):
@@ -204,9 +225,16 @@ def _values(row):
     return values
 
 
-def _circuit(book, row, title, kind):
+def _circuit(book, row, headings, kind):
     values = _values(row)
     domain.require("project" not in values or values["project"].value == book.project, "project_scope_mismatch")
+    title = None
+    for match, token in headings:
+        if match[1]:
+            title = key(match[1])
+        if match["option"]:
+            option = values.setdefault("option", cited(token.part(match["option"]), token))
+            domain.require(option.value == match["option"], "contradictory register option at " + option.locator)
     conductor = _conductor(values)
     axis = column(values.get("option"))
     domain.require(kind != "installed" or axis == "project", "cannot scope installed wiring to an option")
@@ -221,7 +249,7 @@ def _circuit(book, row, title, kind):
     model = values.get("inverter model")
     circuit = Circuit(run, identifier(values["terminal"].value), state, model.value if model else None,
                       tuple(_geometry(values)), conductor)
-    proof = cited(values["string"], *values.values())
+    proof = cited(values["string"], *values.values(), *(token for match, token in headings))
     _evidence(book, circuit, values, proof, axis)
     return axis, circuit, proof
 
@@ -277,17 +305,18 @@ def _membership(book, axis, entries, installed):
 
 
 def register(book, text, kind, *, purpose=None):
-    matches = _titles(text)
-    roles = [match[1] for match in matches if match[1]]
-    domain.require(kind == "circuits" or all(_kind(value) == kind for value in roles), "contradictory register title")
+    headings = tuple(_headings(text))
+    for match, token in headings:
+        domain.require(not match["project"] or match["project"] == book.project, "project_scope_mismatch at " + token.locator)
+        domain.require(kind == "circuits" or not match[1] or _kind(key(match[1])) == kind, "contradictory register title")
     resolved = role(text, purpose=purpose)
     domain.require(kind == "circuits" or kind == resolved, "contradictory register role")
     kind = resolved
     groups = defaultdict(list)
-    title = next(iter(roles), None)
-    for row in table(text, ALIASES, book=book, titles={match[0] for match in matches}, defaults=DEFAULTS):
+    titles = {token.key for match, token in headings}
+    for row in table(text, ALIASES, book=book, titles=titles, defaults=DEFAULTS):
         try:
-            axis, circuit, proof = _circuit(book, row, title, kind)
+            axis, circuit, proof = _circuit(book, row, headings, kind)
             groups[axis].append((circuit, proof, row.get("total")))
         except ValueError as error:
             book.issue(next(iter(row.values()))[0], "register: " + str(error))

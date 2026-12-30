@@ -3,6 +3,7 @@
 from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timezone
 from decimal import localcontext
+from fractions import Fraction
 from hashlib import sha256
 import unittest
 
@@ -10,6 +11,7 @@ from pvsyst_auto import domain
 from pvsyst_auto.decision import bound_schedule
 from pvsyst_auto.decision.adjudicate import adjudicate
 from pvsyst_auto.decision.diagnostics import diagnose_simulation_csv
+from pvsyst_auto.decision.economics import financial_values
 from pvsyst_auto.decision.screening import ScreeningInput, ScreeningScore, screen_candidates
 from pvsyst_auto.decision.settlement import RatePeriod, TariffSchedule, settle_columnar_year1
 from pvsyst_auto.decision.study import next_candidates
@@ -191,13 +193,19 @@ class CommercialTests(DecisionCase):
              ("tariff", "tariff:import:USD", 0.25), ("tariff", "tariff:export:USD", 1))
     dune = "candidate=Dune"
     marsh = "candidate=Marsh"
-    assumptions = (("reference_candidate", "project", "Marsh"), ("discount_rate", "project", 0.1),
-                   ("valuation_date", "project", "2026-06-30"), ("study_years", "project", 2),
+    valuation = (("reference_candidate", "project", "Marsh"), ("discount_rate", "project", 0.1),
+                 ("valuation_date", "project", "2026-06-30"), ("study_years", "project", 2))
+    assumptions = (*valuation,
                    ("issue_date", "project", "2026-06-01"), ("valid_until", "project", "2026-06-30"),
                    ("offer_status", "project", "firm"), ("currency", "project", "USD"),
                    ("capital_cost", marsh, 100), ("capital_cost", dune, 140), ("incremental_cost", dune, 40),
                    ("annual_opex", marsh, 2), ("annual_opex", dune, 5),
                    ("degradation", marsh, 0), ("degradation", dune, 0.1))
+    retained = (*valuation, ("degradation", "project", 0),
+                ("incremental_cost", marsh, 0), ("incremental_opex", marsh, 0),
+                ("incremental_cost", dune, -3.25), ("incremental_opex", dune, -1.5),
+                ("currency", dune, "USD"), ("offer_status", dune, "firm"),
+                ("issue_date", dune, "2026-05-15"), ("valid_until", dune, "2026-07-15"))
 
     def commercial_ledger(self, rows):
         ledger = self.policy.ledger
@@ -210,14 +218,14 @@ class CommercialTests(DecisionCase):
         return replace(ledger, facts=ledger.facts + tuple(facts),
                        resolved_ids=ledger.resolved_ids + tuple(fact.fact_id for fact in facts))
 
-    def example(self, objective="incremental_npv", *, amend=None, extra=(), grid=(125, 100), required=None):
+    def example(self, objective="incremental_npv", *, amend=None, extra=(), grid=(125, 100), required=None, terms=None):
         rows = (("candidate", self.dune, "Dune"), ("candidate", self.marsh, "Marsh"),
                 ("objective", "project", objective), *self.rates)
         evidence = ("native_readback",)
         if objective != "E_Grid":
             evidence += ("settlement",)
         if objective == "incremental_npv":
-            rows += self.assumptions
+            rows += self.assumptions if terms is None else terms
             evidence += ("incremental_npv",)
         changes = amend or {}
         revised = tuple((field, column, changes.get((field, column), value)) for field, column, value in rows)
@@ -315,6 +323,161 @@ class CommercialTests(DecisionCase):
         result = adjudicate(plan, bindings[::-1], settlement=prices, uncertainty=0)
         self.assertEqual(result.outcome, domain.Recommended("Dune", "site", 5400, holds=CLEAR))
         self.assertEqual(result.settlement[0].incremental_npv_minor, 5400)
+
+    def test_retained_delta_only_savings_use_exact_discounted_cash_flows(self):
+        plan, bindings, prices = self.example(terms=self.retained)
+        values, disclosed, scale, errors = financial_values(plan, ("Dune", "Marsh"), bindings, prices,
+                                                            "incremental_npv", "Marsh")
+        expected = 325 + Fraction(26500, 11) + Fraction(265000, 121)
+        self.assertEqual(errors, [])
+        self.assertEqual(scale, 100)
+        self.assertEqual(values, {"Dune": expected, "Marsh": 0})
+        self.assertEqual([item.incremental_npv_minor for item in disclosed], [4924, 0])
+        result = adjudicate(plan, bindings[::-1], settlement=prices, uncertainty=0)
+        self.assertEqual(result.outcome, domain.Recommended("Dune", "site", float(expected), holds=CLEAR))
+        self.assertEqual(result.settlement, disclosed)
+
+    def test_quote_identifier_alone_does_not_price_the_retained_reference_as_a_purchase(self):
+        amend = {("incremental_cost", self.dune): 15000, ("incremental_opex", self.dune): 0}
+        expected = -1500000 + Fraction(25000, 11) + Fraction(250000, 121)
+        for column in ("project", self.marsh):
+            with self.subTest(column=column):
+                plan, bindings, prices = self.example(terms=self.retained, amend=amend,
+                                                      extra=(("quote_id", column, "R-832"),))
+                values, disclosed, _, errors = financial_values(plan, ("Dune", "Marsh"), bindings, prices,
+                                                                "incremental_npv", "Marsh")
+                self.assertEqual(errors, [])
+                self.assertEqual(values, {"Dune": expected, "Marsh": 0})
+                result = adjudicate(plan, bindings, settlement=prices, uncertainty=0)
+                self.assertEqual(result.outcome, domain.Recommended("Marsh", "site", float(-expected), holds=CLEAR))
+                self.assertEqual(result.settlement, disclosed)
+
+    def test_delta_only_disclosure_rounds_half_minor_away_from_zero(self):
+        for sign in (-1, 1):
+            with self.subTest(sign=sign):
+                amend = {("study_years", "project"): 1, ("discount_rate", "project"): 0.2,
+                         ("incremental_cost", self.dune): sign, ("incremental_opex", self.dune): sign * 0.03}
+                plan, bindings, prices = self.example(terms=self.retained, amend=amend, grid=(50, 50))
+                result = adjudicate(plan, bindings, settlement=prices, uncertainty=102.5)
+                self.assertIsInstance(result.outcome, domain.Tie)
+                self.assertEqual([item.incremental_npv_minor for item in result.settlement], [-sign * 103, 0])
+
+    def test_retained_whole_costs_require_currency_for_nonzero_upkeep_but_no_purchase_quote(self):
+        amend = {("incremental_cost", self.marsh): None, ("incremental_opex", self.marsh): None,
+                 ("incremental_cost", self.dune): 3.25}
+        whole = (("capital_cost", self.marsh, 0), ("annual_opex", self.marsh, 2))
+        plan, bindings, prices = self.example(terms=self.retained, amend=amend, extra=whole)
+        missing = adjudicate(plan, bindings, settlement=prices, uncertainty=0)
+        self.assertIsInstance(missing.outcome, domain.Withheld)
+        self.assertIn("currency", missing.outcome.required_evidence[0])
+        plan, bindings, prices = self.example(terms=self.retained, amend=amend,
+                                              extra=whole + (("currency", self.marsh, "USD"),))
+        result = adjudicate(plan, bindings, settlement=prices, uncertainty=0)
+        self.assertEqual([item.incremental_npv_minor for item in result.settlement], [4274, 0])
+
+    def test_retained_upkeep_compares_higher_and_lower_whole_plant_costs_exactly(self):
+        terms = tuple(row for row in self.retained if row[0] not in ("incremental_cost", "incremental_opex"))
+        terms += (("capital_cost", self.marsh, 0), ("annual_opex", self.marsh, 1800),
+                  ("currency", self.marsh, "USD"), ("capital_cost", self.dune, 120))
+        for upkeep, winner in ((1680, "Dune"), (1920, "Marsh")):
+            with self.subTest(upkeep=upkeep):
+                plan, bindings, prices = self.example(terms=terms, grid=(80, 80),
+                                                      extra=(("annual_opex", self.dune, upkeep),))
+                values, _, _, errors = financial_values(plan, ("Dune", "Marsh"), bindings, prices,
+                                                        "incremental_npv", "Marsh")
+                expected = -12000 + (1800 - upkeep) * 100 * Fraction(210, 121)
+                self.assertEqual(errors, [])
+                self.assertEqual(values, {"Dune": expected, "Marsh": 0})
+                result = adjudicate(plan, bindings, settlement=prices, uncertainty=0)
+                self.assertEqual(result.outcome, domain.Recommended(winner, "site", float(abs(expected)), holds=CLEAR))
+
+    def test_retained_reference_rejects_stale_indicative_or_partial_quote(self):
+        quote = (("offer_status", self.marsh, "firm"), ("issue_date", self.marsh, "2026-06-01"),
+                 ("valid_until", self.marsh, "2026-06-30"), ("effective_date", self.marsh, "2026-06-30"))
+        terms = self.retained + (("quote_id", "project", "R-832"),) + quote
+        plan, bindings, prices = self.example(terms=terms)
+        self.assertIsInstance(adjudicate(plan, bindings, settlement=prices, uncertainty=0).outcome, domain.Recommended)
+        invalid = (("offer_status", "indicative", "firm"), ("issue_date", "2026-07-01", "issued"),
+                   ("valid_until", "2026-06-29", "expired"), ("effective_date", "2026-07-01", "effective"))
+        for field, value, reason in invalid:
+            with self.subTest(field=field):
+                plan, bindings, prices = self.example(terms=terms, amend={(field, self.marsh): value})
+                result = adjudicate(plan, bindings, settlement=prices, uncertainty=0)
+                self.assertIsInstance(result.outcome, domain.Withheld)
+                self.assertIn(reason, result.outcome.required_evidence[0])
+                self.assertEqual(result.settlement, prices)
+        for field, _, value in quote:
+            for column in ("project", self.marsh):
+                with self.subTest(partial=field, column=column):
+                    plan, bindings, prices = self.example(terms=self.retained, extra=((field, column, value),))
+                    result = adjudicate(plan, bindings, settlement=prices, uncertainty=0)
+                    self.assertIsInstance(result.outcome, domain.Withheld)
+                    self.assertEqual(result.settlement, prices)
+
+    def test_shared_quote_validity_still_applies_to_retained_reference(self):
+        for field, value, reason in (("offer_status", "indicative", "firm"), ("valid_until", "2026-06-29", "expired")):
+            with self.subTest(field=field):
+                amend = {("capital_cost", self.marsh): 0, ("incremental_cost", self.dune): 140,
+                         (field, "project"): value}
+                plan, bindings, prices = self.example(amend=amend, extra=(("quote_id", "project", "R-832"),))
+                result = adjudicate(plan, bindings, settlement=prices, uncertainty=0)
+                self.assertIsInstance(result.outcome, domain.Withheld)
+                self.assertIn(reason, result.outcome.required_evidence[0])
+                self.assertEqual(result.settlement, prices)
+
+    def test_retained_reference_never_exempts_the_challenger(self):
+        for field in ("offer_status", "issue_date", "valid_until", "currency", "degradation",
+                      "incremental_cost", "incremental_opex"):
+            with self.subTest(missing=field):
+                amend = {("incremental_cost", self.dune): 0, ("incremental_opex", self.dune): 0}
+                extra = ()
+                if field == "degradation":
+                    amend[field, "project"] = None
+                    extra = ((field, self.marsh, 0),)
+                else:
+                    amend[field, self.dune] = None
+                plan, bindings, prices = self.example(terms=self.retained, amend=amend, extra=extra)
+                result = adjudicate(plan, bindings, settlement=prices, uncertainty=0)
+                self.assertIsInstance(result.outcome, domain.Withheld)
+                self.assertIn("Dune", result.outcome.required_evidence[0])
+                self.assertEqual([item.incremental_npv_minor for item in result.settlement], [None, 0])
+
+    def test_retained_reference_requires_explicit_zero_deltas_and_valid_terms(self):
+        cases = (
+            ({("incremental_cost", self.marsh): 1}, (), "reference incremental_cost must be zero"),
+            ({("incremental_opex", self.marsh): -1}, (), "reference incremental_opex must be zero"),
+            ({("incremental_cost", self.marsh): None}, (), "capital_cost"),
+            ({("incremental_opex", self.marsh): None}, (), "annual_opex"),
+            ({}, (("currency", self.marsh, "CAD"),), "currency"),
+            ({("degradation", "project"): None}, (("degradation", self.dune, 0),), "degradation"),
+            ({}, (("capital_cost", self.marsh, 8), ("currency", self.marsh, "USD")), "offer_status"),
+        )
+        for amend, extra, reason in cases:
+            with self.subTest(reason=reason):
+                plan, bindings, prices = self.example(terms=self.retained, amend=amend, extra=extra)
+                result = adjudicate(plan, bindings, settlement=prices, uncertainty=0)
+                self.assertIsInstance(result.outcome, domain.Withheld)
+                self.assertIn(reason, result.outcome.required_evidence[0])
+                self.assertEqual(result.settlement, prices)
+
+    def test_explicit_zero_and_delta_only_cost_bases_are_distinct_for_each_field(self):
+        for whole, delta in (("capital_cost", "incremental_cost"), ("annual_opex", "incremental_opex")):
+            with self.subTest(whole=whole):
+                with self.assertRaisesRegex(ValueError, "below field minimum"):
+                    self.example(terms=self.retained, extra=((whole, self.dune, -1),))
+                explicit = ((whole, self.marsh, 0),)
+                plan, bindings, prices = self.example(terms=self.retained, extra=explicit)
+                result = adjudicate(plan, bindings, settlement=prices, uncertainty=0)
+                self.assertIsInstance(result.outcome, domain.Withheld)
+                self.assertIn("nonnegative " + whole, result.outcome.required_evidence[0])
+                amend = {(delta, self.dune): 1}
+                plan, bindings, prices = self.example(terms=self.retained, amend=amend, extra=explicit)
+                self.assertIsInstance(adjudicate(plan, bindings, settlement=prices, uncertainty=0).outcome,
+                                      domain.Recommended)
+                plan, bindings, prices = self.example(terms=self.retained, amend=amend, extra=((whole, self.dune, 2),))
+                conflict = adjudicate(plan, bindings, settlement=prices, uncertainty=0)
+                self.assertIsInstance(conflict.outcome, domain.Withheld)
+                self.assertIn("reconcile " + whole, conflict.outcome.required_evidence[0])
 
     def test_signed_recurring_delta_and_separate_escalators_start_after_year_one(self):
         terms = (("incremental_opex", self.dune, -1), ("tariff_escalation", "project", 0.2),

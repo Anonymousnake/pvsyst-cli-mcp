@@ -413,8 +413,28 @@ class ElectricalTests(KernelCase):
         self.assertTrue(any("terminal short-circuit" in item.detail for item in rejected))
         self.assertTrue(all("cert-cell_min_temperature" in item.evidence_ids for item in rejected))
 
-    def test_missing_design_basis_or_contradictory_rating_is_not_a_design_exclusion(self):
-        for values in ({"cell_min_temperature": 5}, {"cell_min_temperature": 39, "cell_max_temperature": 10},
+    def test_single_design_temperature_checks_declared_endpoint_and_reports_missing_bound(self):
+        for field, temperature, missing, point in (
+            ("cell_min_temperature", 5, "maximum", (40.2, 9.44, 47.1, 9.9)),
+            ("cell_max_temperature", 65, "minimum", (33.4, 9.58, 40.6, 10.2)),
+        ):
+            with self.subTest(field=field):
+                kernel = known_kernel()
+                matrix = kernel.evaluate_single_diode_matrix_rs
+                voltage, current, voc, isc = point
+                matrix.return_value.append((voltage * current, voltage, current, voc, isc))
+                spec = self.certified(self.spec, **{field: temperature})
+                with patch.dict(sys.modules, {"pvsyst_auto.native.kernel": kernel}):
+                    results = validate_electrical(spec, INVERTERS, components=components())
+                self.assertEqual(matrix.call_args.args[8][-1], (1000, temperature))
+                self.assertFalse(any(item.status == "hard_infeasible" for item in results))
+                review, = [item for item in results if "missing design cell temperature" in item.detail]
+                self.assertEqual(review.status, "review")
+                self.assertIn("cert-" + field, review.evidence_ids)
+                self.assertTrue(review.detail.endswith("Module " + missing))
+
+    def test_reversed_design_temperatures_or_contradictory_rating_is_not_a_design_exclusion(self):
+        for values in ({"cell_min_temperature": 39, "cell_max_temperature": 10},
                        {"mppt_count": 1}, {"open_circuit_voltage": 53}):
             with self.subTest(values=values), self.assertRaisesRegex(ValueError, "cell temperatures|contradicts"):
                 validate_electrical(self.certified(self.spec, **values), INVERTERS, components=components())

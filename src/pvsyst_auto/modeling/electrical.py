@@ -2,6 +2,7 @@
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from decimal import Decimal
 import math
 import re
 
@@ -120,7 +121,9 @@ def _solve(params, points):
         params.isc, params.voc, params.series, params.shunt, gamma, params.mu_isc,
         params.mu_gamma, params.cells, points, params.rp_zero, params.rp_exp,
     )
-    require(len(matrix) == len(points), "incomplete single-diode matrix")
+    require(len(matrix) == len(points),
+            f"incomplete single-diode matrix: received {len(matrix)} rows for {len(points)} requested "
+            f"irradiances and cell temperatures (W/m2, degC): {points}")
     _validate_matrix(matrix, point)
     require(abs(point[0] / (voltage * current) - 1) <= 0.01, "PAN Gamma contradicts STC fit")
     return matrix
@@ -150,6 +153,7 @@ class _Module:
     max_voltage: float | None
     matrix: tuple[tuple[float, ...], ...]
     extremes: tuple[tuple[float, tuple[float, ...]], ...]
+    mu_voc_mv: float | None
 
 
 def _certificates(ledger, snapshots):
@@ -160,26 +164,46 @@ def _certificates(ledger, snapshots):
         spec = FIELD_SPECS[fact.field]
         if spec.authority != "manufacturer" or fact.field == "equipment" or fact.fact_id not in resolved:
             continue
-        key = ("PAN" if fact.scope == "module" else "OND", fact.model_column)
-        if key not in snapshots or fact.applicability not in (ledger.scope, fact.model_column):
-            continue
         if fact.scope == "module" and fact.condition == "operating":
             continue
         field = "total_terminals" if fact.scope == "inverter" and fact.field == "terminal_count" else fact.field
-        values = certificates[key]
-        previous = values.setdefault(field, fact.normalized)
-        require(abs(previous - fact.normalized) <= spec.tolerance, f"conflicting certificate {field} for {key[1]}")
-        citations[key].add(fact.fact_id)
+        for key in _certificate_targets(fact, ledger.scope, snapshots):
+            previous = certificates[key].setdefault(field, fact.normalized)
+            require(abs(previous - fact.normalized) <= spec.tolerance, f"conflicting certificate {field} for {key[1]}")
+            citations[key].add(fact.fact_id)
     return certificates, citations
+
+
+def _certificate_targets(fact, scope, snapshots):
+    if fact.field in ("cell_min_temperature", "cell_max_temperature"):
+        for kind, model in snapshots:
+            columns = ("project", "survey", fact.field, scope, model)
+            if kind == "PAN" and fact.applicability in (scope, model) and fact.model_column in columns:
+                yield kind, model
+        return
+    key = ("PAN" if fact.scope == "module" else "OND", fact.model_column)
+    if key in snapshots and fact.applicability in (scope, fact.model_column):
+        yield key
 
 
 def _temperature_points(certificate):
     low = certificate.get("cell_min_temperature")
     high = certificate.get("cell_max_temperature")
-    if low is None and high is None:
-        return ()
-    require(low is not None and high is not None and low <= high, "supply ordered minimum and maximum cell temperatures")
-    return tuple(dict.fromkeys(((1000, low), (1000, high))))
+    if low is not None and high is not None:
+        require(low <= high, "supply ordered minimum and maximum cell temperatures")
+    return tuple((1000, value) for value in dict.fromkeys((low, high)) if value is not None)
+
+
+def _temperature_coverage(modules, certificates):
+    if not any(module.extremes for module in modules.values()):
+        return "STC and reference matrix only; verify site temperature and irradiance extremes"
+    missing = [f"{model} {label}" for model in sorted(modules)
+               for key, label in (("cell_min_temperature", "minimum"), ("cell_max_temperature", "maximum"))
+               if key not in certificates["PAN", model]]
+    coverage = "Declared cell temperatures checked at 1000 W/m2; verify site irradiance extremes"
+    if missing:
+        coverage += "; supply missing design cell temperature: " + ", ".join(missing)
+    return coverage
 
 
 def _module(pan, certificate):
@@ -203,7 +227,8 @@ def _module(pan, certificate):
             "PAN nominal and STC power differ by more than 1 percent")
     return _Module(min(params.vmp, voltage), max(params.vmp, voltage), params.voc,
                    max(params.imp, current), params.isc, min(limits, default=None), tuple(matrix[:len(_REFERENCE_POINTS)]),
-                   tuple((point[1], matrix[points.index(point)]) for point in extremes))
+                   tuple((point[1], matrix[points.index(point)]) for point in extremes),
+                   _number(fields, "muVocSpec", optional=True))
 
 
 @dataclass(frozen=True, slots=True)
@@ -337,6 +362,28 @@ def _allocation(spec, inverters, snapshots):
     return physical, groups
 
 
+def _quantity(value):
+    return format(Decimal(str(value)).normalize(), "f")
+
+
+def _thermal_violations(model, module, count, limits, ceiling):
+    bound = "VAbsMax" if ceiling == limits.absolute else "module system voltage"
+    for temperature, point in module.extremes:
+        basis = f"{model} at {_quantity(temperature)} degC, 1000 W/m2"
+        vmp, voc = count * point[1], count * point[3]
+        if not limits.minimum <= vmp <= limits.maximum or voc > ceiling:
+            yield (f"{basis}, single-diode: Vmp {count} x {point[1]} = {vmp} V "
+                   f"(MPPT range {_quantity(limits.minimum)}..{_quantity(limits.maximum)} V), "
+                   f"Voc {count} x {point[3]} = {voc} V ({bound} {_quantity(ceiling)} V)")
+        if module.mu_voc_mv is not None:
+            slope = Decimal(str(module.mu_voc_mv)) / 1000
+            linear = count * (Decimal(str(module.voc)) + slope * (Decimal(str(temperature)) - 25))
+            if linear > Decimal(str(ceiling)):
+                yield (f"{basis}, PAN muVocSpec {module.mu_voc_mv} mV/degC: Voc = "
+                       f"{count} x ({module.voc} + ({slope}) x ({_quantity(temperature)} - 25)) = {_quantity(linear)} V "
+                       f"> {bound} {_quantity(ceiling)} V")
+
+
 def _series_findings(subject, types, modules, limits, evidence):
     findings = []
     for model, count in sorted(types):
@@ -345,31 +392,34 @@ def _series_findings(subject, types, modules, limits, evidence):
         lower = math.ceil(limits.minimum / module.vmp_min)
         upper = math.floor(min(limits.maximum / module.vmp_max, ceiling / module.voc))
         if not lower <= count <= upper:
-            detail = f"{model} series count {count} violates STC MPPT or absolute voltage range {lower}..{upper}"
+            detail = (f"{model} series count {count} violates STC MPPT or absolute voltage range {lower}..{upper}: "
+                      f"Vmp {count} x {module.vmp_min}..{module.vmp_max} = "
+                      f"{count * module.vmp_min}..{count * module.vmp_max} V "
+                      f"(MPPT {_quantity(limits.minimum)}..{_quantity(limits.maximum)} V), "
+                      f"Voc {count} x {module.voc} = {count * module.voc} V (VAbsMax {_quantity(limits.absolute)} V, "
+                      f"effective ceiling {_quantity(ceiling)} V)")
             findings.append(Finding("hard_infeasible", subject, evidence, detail))
         elif any(not limits.minimum <= row[1] * count <= limits.maximum or row[3] * count > ceiling
                  for row in module.matrix[1:]):
             findings.append(Finding("review", subject, evidence, "reference matrix voltage outside window"))
         if module.max_voltage is None:
             findings.append(Finding("review", subject, evidence, f"verify {model} system voltage rating"))
-        for temperature, point in module.extremes:
-            vmp, voc = count * point[1], count * point[3]
-            if not limits.minimum <= vmp <= limits.maximum or voc > ceiling:
-                detail = (f"{model} x {count} at {temperature:g} degC, 1000 W/m2: Vmp {vmp:.8g} V "
-                          f"(range {limits.minimum:g}..{limits.maximum:g} V), Voc {voc:.8g} V (max {ceiling:g} V)")
-                findings.append(Finding("hard_infeasible", subject, evidence, detail))
+        findings.extend(Finding("hard_infeasible", subject, evidence, detail)
+                        for detail in _thermal_violations(model, module, count, limits, ceiling))
     return findings
 
 
 def _terminal_findings(subject, strings, modules, limits, evidence):
     for string in strings:
         module = modules[string.module_model]
-        operating = max([module.imp] + [point[2] for temperature, point in module.extremes])
-        short = max([module.isc] + [point[4] for temperature, point in module.extremes])
-        checks = (("operating", operating, limits.terminal_current), ("short-circuit", short, limits.terminal_short))
-        for name, current, rating in checks:
+        checks = (("operating", module.imp, 2, limits.terminal_current),
+                  ("short-circuit", module.isc, 4, limits.terminal_short))
+        for name, nominal, index, rating in checks:
+            samples = [(point[index], f"{_quantity(temperature)} degC") for temperature, point in module.extremes]
+            current, basis = max([(nominal, "STC"), *samples])
             if rating is not None and current > rating:
-                detail = f"{string.string_id} terminal {name} current {current:.8g} A exceeds {rating:g} A"
+                detail = (f"{string.string_id} at {basis}, 1000 W/m2: terminal {name} current "
+                          f"{current} A exceeds {_quantity(rating)} A")
                 yield Finding("hard_infeasible", subject, evidence, detail)
 
 
@@ -385,20 +435,22 @@ def _tracker_findings(subject, strings, modules, planes, limits, evidence):
     types = {(item.module_model, item.module_count) for item in strings}
     orientations = {(planes[item.plane_id].tilt_deg, planes[item.plane_id].azimuth_deg % 360)
                     for item in strings}
-    operating = math.fsum(modules[item.module_model].imp for item in strings)
-    short = math.fsum(modules[item.module_model].isc for item in strings)
+    currents = tuple(modules[item.module_model].imp for item in strings)
+    shorts = tuple(modules[item.module_model].isc for item in strings)
+    operating, short = math.fsum(currents), math.fsum(shorts)
     checks = (
         (len(types) > 1, "incompatible parallel string lengths or module models"),
         (len(strings) > limits.terminals, "terminal count exceeded"),
-        (operating > limits.operating, f"operating current {operating:.6g} A exceeds {limits.operating:g} A"),
-        (short > limits.short_circuit, f"short-circuit current {short:.6g} A exceeds {limits.short_circuit:g} A"),
+        (operating > limits.operating, f"STC operating current sum{currents} = {operating} A exceeds {_quantity(limits.operating)} A"),
+        (short > limits.short_circuit, f"STC short-circuit current sum{shorts} = {short} A exceeds {_quantity(limits.short_circuit)} A"),
     )
     findings = [Finding("hard_infeasible", subject, evidence, detail) for failed, detail in checks if failed]
     findings.extend(_terminal_findings(subject, strings, modules, limits, evidence))
     for temperature, amps, isc in _concurrent_currents(strings, modules):
         if amps > limits.operating or isc > limits.short_circuit:
-            detail = (f"At {temperature:g} degC, 1000 W/m2 concurrent operating current {amps:.8g} A "
-                      f"(max {limits.operating:g} A), short-circuit {isc:.8g} A (max {limits.short_circuit:g} A)")
+            detail = (f"At {_quantity(temperature)} degC, 1000 W/m2 sum of {len(strings)} strings: "
+                      f"concurrent operating current {amps} A (max {_quantity(limits.operating)} A), "
+                      f"short-circuit {isc} A (max {_quantity(limits.short_circuit)} A)")
             findings.append(Finding("hard_infeasible", subject, evidence, detail))
     if len(orientations) > 1:
         findings.append(Finding("review", subject, evidence, "mixed orientations share one tracker"))
@@ -450,15 +502,16 @@ def validate_electrical(
                                     "verify the undeclared converter total operating current rating"))
         elif math.fsum(currents) > maximum:
             findings.append(Finding("hard_infeasible", inverter_id, tuple(sorted(evidence[inverter_id])),
-                                    f"converter total operating current {math.fsum(currents):.8g} A exceeds {maximum:g} A"))
+                                    f"STC converter total operating current sum{tuple(currents)} = "
+                                    f"{math.fsum(currents)} A exceeds {_quantity(maximum)} A"))
         if maximum is not None:
             connected = [item for item in wiring.topology.strings if item.inverter_id == inverter_id]
             for temperature, amps, short in _concurrent_currents(connected, modules):
                 if amps > maximum:
-                    detail = f"At {temperature:g} degC, converter total operating current {amps:.8g} A exceeds {maximum:g} A"
+                    detail = (f"At {_quantity(temperature)} degC, 1000 W/m2 sum of {len(connected)} strings: "
+                              f"converter total operating current {amps} A exceeds {_quantity(maximum)} A")
                     findings.append(Finding("hard_infeasible", inverter_id, tuple(sorted(evidence[inverter_id])), detail))
-    coverage = "STC and reference matrix only; verify site temperature and irradiance extremes"
-    if all(module.extremes for module in modules.values()):
-        coverage = "Specified cell temperature endpoints checked at 1000 W/m2; verify site irradiance extremes"
-    findings.append(Finding("review", spec.ledger.scope, tuple(sorted(citations.values())), coverage))
+    coverage = _temperature_coverage(modules, certificates)
+    references = set(citations.values()).union(*(proof["PAN", model] for model in modules))
+    findings.append(Finding("review", spec.ledger.scope, tuple(sorted(references)), coverage))
     return tuple(findings)

@@ -39,10 +39,13 @@ def _documents(packet, *, review=None, problem=None):
         reasons.append(problem)
     details = {}
     status = "blocked" if problem or holds.prohibits("launch") else "ok"
-    if status == "ok" and not review and document_only(packet):
-        review = document_review(packet, approved_owner(packet), 0)
     if review:
         status = "withheld"
+    elif not problem and document_only(packet):
+        review = document_review(packet, approved_owner(packet), 0)
+        if status == "ok":
+            status = "withheld"
+    if review:
         reasons.extend(review.required_evidence[1:])
         details.update(outcome=review, required_evidence=review.required_evidence, permitted_uses=(),
                        message="Document-only review; no launch approval issued.",

@@ -51,7 +51,8 @@ def document_review(packet, authority_id, budget):
     holds = cited_restrictions(packet)
     reasons = ["document_only"]
     reasons.extend(hold.code + ": " + hold.remedy for hold in holds.holds)
-    if not any(item.fact_id == authority_id and item.field == "authorization" and item.applicability == packet.scope
+    if not any(item.fact_id == authority_id and item.field == "authorization" and item.condition == "approved"
+               and item.applicability == packet.scope
                for item in packet.batch.facts):
         reasons.append("Cite a signed owner instruction for this project.")
     return domain.Withheld(tuple(dict.fromkeys(reasons)))
@@ -369,8 +370,8 @@ class StudyService:
                 domain.require(len(changes) == len(policy.changes) and set(changes) == set(policy.changes),
                                "changes differ from the authorized revision")
             check_grid_authority(inspected, model, name)
-            schedule_for(policy, inspected)
             if model.feasible:
+                schedule_for(policy, inspected)
                 placement(model, field)
             return options, policy, model, owner
         except ValueError as error:
@@ -411,12 +412,13 @@ class StudyService:
         plans = []
         for options, initial_policy, initial_model, initial_owner in requests:
             policy, model, field, owner = solve(inspected.batch, weather_digest=sha256(met).hexdigest(), **options)
-            domain.require((policy, model.feasible, owner) == (initial_policy, initial_model.feasible, initial_owner),
+            domain.require((policy, model.findings, owner) == (initial_policy, initial_model.findings, initial_owner),
                            "weather conversion changed the authorized policy or feasibility")
             if model.feasible:
                 execution, inputs = self._compile(model, field, placement(model, field), station, series, met, sit,
                                                   options["components"], parent)
-                plan = approval(model, policy, owner, execution, parent)
+                plan = approval(model, policy, owner, execution, parent,
+                                installed_reference=options.get("installed_reference"))
                 self._inputs[execution.execution_id] = inputs
             else:
                 candidate = domain.CandidatePlan(options["candidate_id"], model)

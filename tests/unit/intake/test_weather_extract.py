@@ -10,6 +10,20 @@ from pvsyst_auto.intake.weather import extract_load, extract_weather, extract_we
 
 
 class WeatherExtractionTests(unittest.TestCase):
+    def test_prose_declarations_cannot_contradict_an_explicit_channel_legend(self):
+        text = ("Station code: Balsa-8. UTC offset UTC-04:00.\n"
+                "Channel legend: clock=interval start; post=station ID; light=GHI W/m2; "
+                "dry=ambient degC; vane=wind m/s; sky=DHI W/m2.\n"
+                "WindVel (m/s) is mapped. DHI (W/m²) is provided.")
+        legend = extract_weather_legend(text.encode())
+        data = b"post,dry,clock,light,sky,vane\nBalsa-8,8,2027-04-01 10:00,125,3,0"
+        series = extract_weather(data, utc_offset_minutes=-240, cadence_seconds=3600, channel_legend=legend)
+        self.assertEqual((series.wind_m_s, series.dhi_w_m2), ((0,), (3,)))
+        for before, after in (("(m/s)", "(knots)"), ("is mapped", "omitted"), ("(W/m²)", "(Wh/m²)"),
+                              ("is provided", "is not provided")):
+            with self.subTest(after=after), self.assertRaises(ValueError):
+                extract_weather_legend(text.replace(before, after).encode())
+
     def test_channel_legends_cannot_erase_a_custom_heading_unit_or_station_requirement(self):
         for heading in ('X7 [kW]', 'X7_kW', 'X7 (Wh/m2)'):
             data = f'record_time,Tamb_C,{heading}\n2025-01-01 01:00,9,180'.encode()

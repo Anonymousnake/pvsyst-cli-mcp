@@ -25,6 +25,14 @@ class Token:
     def part(self, text):
         return Token(text, self.locator, self.x)
 
+    def span(self, start: int, end: int):
+        """Locate a substring within a single text line, preserving composite citations."""
+        text = self.text[start:end]
+        match = re.fullmatch(r'(line:\d+:char:)(\d+)', self.locator)
+        if not match:
+            return self.part(text)
+        return Token(text, f'{match[1]}{int(match[2]) + start}', self.x)
+
 
 def key(text):
     return re.sub(r'[\s_\-]+', ' ', text.strip().casefold())

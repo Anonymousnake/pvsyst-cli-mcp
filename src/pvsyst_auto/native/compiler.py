@@ -86,8 +86,9 @@ def _circuit(nodes):
             "  End of PVObject pvCircuit"]
 
 
-def _array(model, fields, rating, panel):
+def _array(model, rating, panel):
     orientations = {plane.plane_id: index for index, plane in enumerate(model.spec.planes, 1)}
+    losses = {item.kind: Decimal(str(item.fraction)) for item in model.losses}
     nodes, arrays = [], []
     start = 1
     iam = single(lines(panel), "pvIAM")
@@ -109,17 +110,17 @@ def _array(model, fields, rating, panel):
             strings = quantity * sum(size for kind, size in layout if kind == key)
             channels = 1 if ports == 1 else quantity * trackers[key]
             arrays.extend(_subarray(identifier, orientation, series, strings, quantity, channels,
-                                    start if shared else -1, rating / ports, fields[orientation - 1], iam))
+                                    start if shared else -1, rating / ports, losses, iam))
         start += len(identifiers)
     return ["  PVObject_PVMainArray=pvMainArray", "    Flags=$00100400", "  Flags2=$082A", "  UFactor=20.0",
             "  Alpha=0.9", "  UFAverEffic=18.4", "  MVNbTransfos=1", "  UseSpectralCorr=False",
             *_circuit(nodes), "  SubArrays=Start", *arrays, "  EndTags", "  End of PVObject pvMainArray"]
 
 
-def _subarray(identifier, orientation, series, strings, devices, channels, sharing, rating, field, iam):
+def _subarray(identifier, orientation, series, strings, devices, channels, sharing, rating, losses, iam):
     flags = "$001A0402" if sharing >= 0 else "$001A0002"
-    mismatch = Decimal(str(field.mismatch)) * 100
-    wiring = Decimal(str(field.wiring_loss)) * 100
+    mismatch = losses["mismatch"] * 100
+    wiring = losses["dc_wiring"] * 100
     return ["    PVObject_=pvSubArray", f"      Comment=Field {identifier}",
             "      Version=8.1.7", f"      Flags={flags}", "      Flags2=$0020", f"      SubArrayId={identifier}",
             "      PVModule=Panel.PAN", "      GInverter=Grid.OND", f"      NModSerie={series}",
@@ -132,7 +133,7 @@ def _subarray(identifier, orientation, series, strings, devices, channels, shari
             *_nested(iam, 8), "      End of PVObject pvIAM",
             "      WiringResistance=TWiringResistance", "        TypeLayout=1", "        TypeMetal=1",
             "        NGroupS=1", "        NGroupP=1", "        NChamp=1", "        Resistivity=18.800",
-            f"        TargetLoss={Decimal(str(field.wiring_loss)):f}", "        NoSect=1,1,1,", "      EndTags",
+            f"        TargetLoss={losses['dc_wiring']:f}", "        NoSect=1,1,1,", "      EndTags",
             "      ACWireNoSect=0", "      ACWireLength=0.0", "    End of PVObject pvSubArray"]
 
 
@@ -262,7 +263,7 @@ def compile_field(model, field, origins, station, weather, met, sit, panel, inve
             {"module": digest(panel), "inverter": digest(inverter)}, "component changed after solving")
     limit = model.spec.intent.export_limit_kw
     scene = _scene(groups, fields, model.spec.wiring.topology.strings[0].module_model)
-    variant = _variant(site, _meteo(met, station, weather), fields, _array(model, fields, rating, panel), scene, limit)
+    variant = _variant(site, _meteo(met, station, weather), fields, _array(model, rating, panel), scene, limit)
     verify_scene(variant, _encoded(scene), model, origins)
     assets = [("PRJ", "Field.PRJ", _project(site)), ("variant", "Field.VC1" if parent_variant else "Field.VC0", variant),
               ("PAN", "Panel.PAN", panel), ("OND", "Grid.OND", inverter), ("MET", "Station.MET", met),

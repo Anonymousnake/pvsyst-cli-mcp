@@ -60,6 +60,8 @@ OFFER_NAMES.update({"upfront cost": "capital_cost", "annual o&m": "annual_opex",
                     "annual delta opex": "incremental_opex", "option id": "option", "alternative id": "option"})
 COSTS = {"capital_cost", "incremental_cost", "annual_opex", "incremental_opex"}
 DELTA_BASIS = {"incremental_cost": "capital_cost", "incremental_opex": "annual_opex"}
+PRICE_ALTERNATIVES = {**DELTA_BASIS, **{whole: delta for delta, whole in DELTA_BASIS.items()}}
+RETAINED = {"retained", "existing", "retained baseline", "existing baseline", "retain", "no purchase", "no new purchase"}
 PERCENTAGES = {"degradation", "tariff_escalation", "opex_escalation"}
 QUOTE_TERMS = {"currency", "quote_id", "issue_date", "effective_date", "valid_until", "offer_status"}
 OFFER_TITLES = {"offer", "commercial offer", "signed offer", "price quotation", "quotation", "equipment offer",
@@ -95,13 +97,49 @@ TERM_FIELDS = set(SETTLEMENT) | set(RATES) | ACCOUNT | PERIOD | TOTALS | {
     "signed by", "issued by", "invoice id", "invoice number", "invoice date", "currency", "tou window", "time window"}
 HOUR = r"(\d{1,2}(?::\d\d)?)"
 WINDOW = rf"{HOUR}(?:\s+inclusive)?\s*(?:-|–|—|to|until)\s*{HOUR}(?:\s+exclusive)?"
+FLOW = r"(?:grid )?(imports?|exports?|imported energy|exported energy)"
+PROSE_LABEL = re.compile("(" + "|".join(re.escape(label).replace(r"\ ", "[ -]")
+                         for label in sorted((TERM_FIELDS | OFFER_NAMES.keys()) - PROVENANCE,
+                                             key=lambda label: (-len(label), label))) + r")\s+(?:(?:is|of|at)\s+)?(.+)", re.I)
+TERM_BREAK = re.compile(r"(?:,\s*(?:and |while )?|\s+(?:and|while|with)\s+)(?=(?:the )?(?:"
+                        r"(?:flat |tou |time[ -]of[ -]use )?(?:grid )?(?:imports?|exports?|imported|exported)|"
+                        r"credit exports?|charge imports?|settle|deduct|no (?:further |additional )?deductions?|"
+                        r"(?:service and )?losses)\b)", re.I)
 
 
 def settlement_title(token):
     return token.key in TITLES
 
 
+def _directional_rate(text):
+    if paid := re.fullmatch(r"pay (.+) for imports?", text, re.I):
+        return "import", paid[1]
+    prefix = re.fullmatch(rf"(?:from |during )?{WINDOW},?\s+(.+)", text, re.I)
+    statement = prefix[3] if prefix else text
+    passive = re.fullmatch(rf"{FLOW}\s+(?:(?:is|are|will be)\s+)?(credited|charged|priced|billed|paid|settled|costs?|earns?)"
+                           r"\s+(?:at |for )?(.+)", statement, re.I)
+    imperative = re.fullmatch(r"(credit|charge|price|pay for) (imports?|exports?) (?:at |for )?(.+)", statement, re.I)
+    if passive:
+        flow, verb, rate = passive.groups()
+    elif imperative:
+        verb, flow, rate = imperative.groups()
+    else:
+        return None
+    direction = flow[:6].lower()
+    reversed_verbs = {"export": {"charge", "charged", "billed", "cost", "costs"},
+                      "import": {"credit", "credited", "paid", "pay for", "earn", "earns"}}
+    if verb.lower() in reversed_verbs[direction]:
+        return direction, text
+    if prefix:
+        rate = f"{prefix[1]}-{prefix[2]} {rate}"
+    return direction, rate
+
+
 def clause(name, token):
+    if name.startswith(("tou ", "time of use ")):
+        rate = re.sub(r"^(?:tou|time of use) ", "", name)
+        if rate in RATES:
+            return rate, token
     if name in TERM_FIELDS or not name and settlement_title(token):
         return name, token
     if name:
@@ -109,20 +147,25 @@ def clause(name, token):
         if band and band[1] in RATES:
             return band[1], cited(token.part(f"{band[2]}-{band[3]} {token.value}"), token)
         return name, token
-    text = token.value
+    text = re.sub(r"^(?:the )?(?:(?:tou|time[ -]of[ -]use) (?=(?:import|export)\b))?", "", token.value, flags=re.I)
     if re.match(r"(?:module|panel) (?:width|length)\b", text, re.I):
         return name, token
-    if match := re.fullmatch(r"(?:use |settle (?:on|at) )(E_Grid|EOutInv)(?: only)?", text, re.I):
+    if match := re.fullmatch(r"(?:use |settle (?:on|at|using) |settlement (?:uses|is (?:on|at|based on)) )"
+                             r"(E_Grid|EOutInv)(?: only)?(?: for settlement)?", text, re.I):
         return "settlement boundary", cited(token.part(match[1]), token)
+    if match := re.fullmatch(r"(E_Grid|EOutInv) is (?:the )?settlement boundary", text, re.I):
+        return "settlement boundary", cited(token.part(match[1]), token)
+    if re.fullmatch(r"(?:service and )?losses (?:are )?(?:already )?included in (?:the )?(?:metered )?E_Grid", text, re.I):
+        return "settlement deduction", cited(token.part("included"), token)
+    if rate := _directional_rate(text):
+        return rate[0], cited(token.part(rate[1]), token)
+    if match := re.fullmatch(r"for (?:the )?(?:settlement )?account (.+)", text, re.I):
+        return "account", cited(token.part(match[1]), token)
     if re.fullmatch(r"(?:(?:service and )?losses (?:are )?(?:already )?included|deduct nothing|no (?:further |additional )?deductions?|"
                     r"deduct (?:external )?service(?: once (?:each|per) hour)?)", text, re.I):
-        return "settlement deduction", token
-    for label in sorted(TERM_FIELDS | OFFER_NAMES.keys(), key=len, reverse=True):
-        if label in PROVENANCE:
-            continue
-        match = re.fullmatch(label.replace(" ", r"[ -]") + r"\s+(?:(?:is|of|at)\s+)?(.+)", text, re.I)
-        if match:
-            return label, cited(token.part(match[1]), token)
+        return "settlement deduction", cited(token.part(text), token) if text != token.value else token
+    if match := PROSE_LABEL.fullmatch(text):
+        return key(match[1]), cited(token.part(match[2]), token)
     return name, token
 
 
@@ -226,7 +269,8 @@ def _title_status(row, entries):
             if "offer_status" in row:
                 stated = row["offer_status"][0].key
                 allowed = {"firm", "binding", "firm and binding"} if status == "firm" else {"indicative", "budgetary"}
-                require(stated in allowed, "commercial: contradictory quotation status at " + token.locator)
+                if stated and stated not in RETAINED:
+                    require(stated in allowed, "commercial: contradictory quotation status at " + token.locator)
             else:
                 row["offer_status"] = (token, "")
     return row
@@ -239,6 +283,14 @@ def _replacements(facts):
         if fact.field != "authorization":
             continue
         for text in fact.normalized.splitlines():
+            replacement = re.fullmatch(r"for ([\w.-]+) replace (?:the )?inverter with ([\w.-]+?)\.?", text, re.I)
+            if replacement and (fact.source_id, fact.revision, fact.applicability, replacement[1]) in options:
+                axis = "candidate=" + replacement[1]
+                models = {item.normalized for item in facts if item.field == "equipment" and item.scope == "inverter"
+                          and item.model_column == axis}
+                if models == {replacement[2]}:
+                    yield axis, "equipment", fact
+                continue
             match = pattern.fullmatch(text)
             if not match or (fact.source_id, fact.revision, fact.applicability, match[1]) not in options:
                 continue
@@ -355,7 +407,7 @@ def _axes(book, row, reference):
         require(row["project"][0].value == book.project, "project_scope_mismatch at " + row["project"][0].locator)
     base = row.get("reference_candidate", (None, ""))[0]
     if base and base.value and base.value != reference:
-        book.issue(base, "commercial: offer reference differs from signed reference")
+        book.issue(base, "commercial: offer reference differs from signed reference for " + column(option))
     currency = row.get("currency", (None, ""))[0]
     return option, base, currency if currency and currency.value else None
 
@@ -366,34 +418,83 @@ def _objective(facts):
 
 
 def _delta_context(field, row, reference, base, facts):
-    whole = row.get(DELTA_BASIS[field])
-    require(base or whole and whole[0].value, "identify the quote reference for a delta-only price")
-    require(reference and (not base or base.value == reference), "signed cost reference required")
     signed = [fact for fact in facts if fact.field == "reference_candidate"]
+    explicit = base and base.value
+    whole = row.get(DELTA_BASIS[field])
+    paired = explicit and whole and whole[0].value
+    require(reference and (signed or paired), "signed cost reference required")
+    require(not explicit or explicit == reference, "offer reference differs from signed reference")
     require(all(fact.normalized == reference for fact in signed), "conflicting signed cost reference")
     return tuple(_reference(fact) for fact in sorted(signed, key=lambda fact: fact.fact_id))
 
 
+def _retained(row, option, reference, base):
+    if not option or option.value != reference or base and base.value and base.value != reference:
+        return False
+    status = row["offer_status"][0].key if "offer_status" in row else ""
+    if status and status not in RETAINED:
+        return False
+    prices = {field: token.value for field, (token, unit) in row.items() if field in COSTS and token.value}
+    for field in {"incremental_cost", "incremental_opex", "capital_cost"} & prices.keys():
+        match = NUMBER.fullmatch(_denomination(prices[field]))
+        if not match or not re.fullmatch(r"[+-]?(?:0+(?:\.0*)?|\.0+)", match[1]):
+            return False
+    deltas = DELTA_BASIS.keys() & row.keys()
+    return status in RETAINED or "capital_cost" in prices or bool(deltas and deltas <= prices.keys())
+
+
+def _missing_offer(book, field, token, row, option, retained, physical):
+    if field in ("module", "inverter"):
+        book.issue(token, "missing equipment for " + column(option))
+        return
+    if physical and field in COSTS | QUOTE_TERMS | PERCENTAGES:
+        return
+    if retained and field in COSTS | QUOTE_TERMS:
+        return
+    if field in COSTS:
+        alternative = row.get(PRICE_ALTERNATIVES[field])
+        if alternative and alternative[0].value:
+            return
+    book.issue(token, f"commercial: missing_value {field} for {column(option)}")
+
+
+def _physical_quote(book, row, option):
+    terms = [token for field, (token, unit) in row.items() if field in COSTS | QUOTE_TERMS - {"currency"}]
+    if terms and not any(token.value for token in terms):
+        book.issue(terms[0], "commercial: no quotation supplied for " + column(option))
+
+
+def _owner_terms(book, facts):
+    return tuple({fact.fact_id: fact for fact in (*facts, *book.facts) if fact.scope == "project" and
+                  fact.applicability == book.project and fact.model_column in ("project", fact.field) and
+                  fact.condition == "approved" and fact.field in {"reference_candidate", "objective"}}.values())
+
+
 def offers(book, text, reference, *, facts=()):
     facts = tuple(facts)
-    owner = [fact for fact in facts if fact.scope == "project" and fact.applicability == book.project]
+    owner = _owner_terms(book, facts)
+    signed = {fact.normalized for fact in owner if fact.field == "reference_candidate"}
+    signed_reference = next(iter(signed)) if len(signed) == 1 else None
+    if reference is None:
+        reference = signed_reference
     physical = _objective(owner) == "E_Grid"
     for row in _offer_rows(book, text):
         option, base, currency = _axes(book, row, reference)
         _physical(book, row, facts, option)
+        retained = reference == signed_reference and _retained(row, option, signed_reference, base)
+        if physical and not retained:
+            _physical_quote(book, row, option)
         context = tuple(token for field, (token, unit) in row.items() if field in QUOTE_TERMS | {"reference_candidate"})
         for field, (token, unit) in row.items():
-            if field in PHYSICAL:
-                continue
-            if field in ("option", "project", "reference_candidate"):
+            if field in PHYSICAL | {"option", "project", "reference_candidate"}:
                 continue
             if field not in OFFER_NAMES.values():
                 book.issue(token, "unknown_offer_column: " + field)
                 continue
             if not token.value:
-                if field in COSTS or physical and field in QUOTE_TERMS | PERCENTAGES:
-                    continue
-                book.issue(token, "missing equipment" if field in ("module", "inverter") else "commercial: missing_value")
+                _missing_offer(book, field, token, row, option, retained, physical)
+                continue
+            if retained and field == "offer_status":
                 continue
             try:
                 evidence = context
@@ -401,7 +502,8 @@ def offers(book, text, reference, *, facts=()):
                     evidence += _delta_context(field, row, reference, base, owner)
                 _offer_item(book, field, token, unit, option, currency, evidence)
             except ValueError as error:
-                book.issue(token, ("" if field in {"module", "inverter"} else "commercial: ") + str(error))
+                prefix = "" if field in {"module", "inverter"} else "commercial: "
+                book.issue(token, f"{prefix}{error} for {column(option)}")
 
 
 def _hours(start, end):
@@ -413,6 +515,7 @@ def _hours(start, end):
 
 
 def _intervals(text):
+    text = re.sub(rf"between {HOUR} and {HOUR}", r"\1-\2", text, flags=re.I)
     return re.sub(rf"\[\s*{HOUR}\s*,\s*{HOUR}\s*\)", r"\1-\2", text)
 
 
@@ -434,7 +537,7 @@ def _rate_band(text, band):
     if match:
         require(":h" not in band, "ambiguous tariff window")
         return match[1], band + _hours(match[2], match[3])
-    flat = re.fullmatch(r"(?:flat(?: rate)?(?: of)? |all hours[: ]+)(.+)|(.+?) (?:flat|all hours|at all times)", text, re.I)
+    flat = re.fullmatch(r"(?:(?:a )?flat(?: rate)?(?: of)? |all hours[: ]+)(.+)|(.+?) (?:flat|(?:for )?all hours|at all times)", text, re.I)
     if flat:
         require(":h" not in band, "flat rate with tariff window")
         text = flat[1] or flat[2]
@@ -482,8 +585,11 @@ def rates(book, text):
                "interval": "window", "hours": "window", "flow": "direction", "meter direction": "direction",
                **RATES, **dict.fromkeys(PROJECT, "project")}
     prefix, body = table_parts(text)
-    entries = tuple(clause(name, token) for name, token in labels(prefix))
-    terms(book, entries, has_table=True)
+    entries = tuple(labels(prefix))
+    terms(book, entries, has_table=bool(body))
+    if not body:
+        return
+    entries = tuple(_term_entries(entries))
     currency = one(entries, {"currency"})
     window = one(entries, {"time window", "tou window"})
     for row in table(text, aliases):
@@ -555,10 +661,37 @@ def _prose_rates(book, name, token, currency, window):
         cursor = end
 
 
+def _term_entries(entries):
+    for name, token in entries:
+        account = re.fullmatch(r"(?:we )?settle account ([\w.-]+) for (\d{4}) at (?:the )?(E_Grid|EOutInv) settlement boundary", token.value, re.I)
+        if not name and account:
+            for field, value in zip(("account", "period", "settlement boundary"), account.groups()):
+                yield field, cited(token.part(value), token)
+            continue
+        if not name and re.fullmatch(r"(?:these )?flat rates apply (?:at )?every hour(?:, including weekends)?", token.value, re.I):
+            yield "flat coverage", token
+            continue
+        if not name and re.match(rf"(?:from |during )?{WINDOW},?\s+", token.value, re.I):
+            name, token = clause(name, token)
+        split = not name or name in TERM_FIELDS
+        if re.match(r"(?:the )?service and losses\b", token.value, re.I):
+            split = False
+        parts = TERM_BREAK.split(token.value) if split else [token.value]
+        for index, part in enumerate(parts):
+            value = cited(token.part(part), token) if len(parts) > 1 else token
+            field, value = clause(name if not index else "", value)
+            if field in ACCOUNT and (scope := re.fullmatch(r"([\w.-]+)(?:,? (?:for|in|during) |, )"
+                                                          r"(?:the )?(?:calendar year |year )?(\d{4})", value.value, re.I)):
+                yield field, cited(value.part(scope[1]), value)
+                yield "period", cited(value.part(scope[2]), value)
+            else:
+                yield field, value
+
+
 def terms(book, entries, *, has_table=False):
-    entries = tuple(clause(name, token) for name, token in entries)
+    entries = tuple(_term_entries(entries))
     validate_scope(entries, book.project)
-    reject_unknown(book, entries, TERM_FIELDS, TITLES)
+    reject_unknown(book, entries, TERM_FIELDS | {"flat coverage"}, TITLES)
     currency = one(entries, {"currency"})
     window = one(entries, {"tou window", "time window"})
     if not has_table and not any(name in RATES for name, token in entries):

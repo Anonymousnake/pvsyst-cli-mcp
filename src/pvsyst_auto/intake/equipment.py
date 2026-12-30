@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, replace
 from datetime import date
+from decimal import Decimal
 import re
 
 from ..domain import FIELD_SPECS, require
@@ -220,6 +221,24 @@ CERTIFICATE = re.compile(
     r"product|supply|test|compliance|ratings?|limits?|safety|performance|operating|input|dc|stc) )+"
     r"(?:certificate|certification|declaration of ratings|certified limits|data sheet|datasheet)"
     r"(?: (?:for (?:(?:module|inverter) )?(?:model )?|(?:[–—-] )?model )([\w.+/()-]+))?", re.I)
+UNCERTAINTY = re.compile(
+    r"(?:(?:signed|issued|certified|final|draft|unsigned|revoked|expired|independent) )*"
+    r"(?:(?:tie|decision|comparison|measurement|study) )?(?:uncertainty|tolerance) "
+    r"(?:certificate|statement|record|note|notice|report|declaration)"
+    r"(?:(?:(?: (?:for )?project\s*[:=]?\s+)|(?:\s*[–—|·•,/-]\s*(?:project\s*[:=]?\s+)?))([\w.-]+)"
+    r"|\s*\[([\w.-]+)\]|\s*\(([\w.-]+)\))?", re.I)
+UNCERTAINTY_BASIS = {'basis', 'rationale', 'basis of uncertainty', 'basis for uncertainty', 'uncertainty basis',
+                     'uncertainty rationale', 'tolerance basis', 'tolerance rationale', 'decision basis'}
+TOLERANCES = {f'{kind} {qualifier}{label}': kind + '_tolerance'
+              for kind in ('relative', 'absolute') for qualifier in ('', 'tie ', 'decision ')
+              for label in ('tolerance', 'uncertainty', 'threshold', 'band')}
+BARE_TOLERANCES = {prefix + label for prefix in ('', 'tie ', 'decision ') for label in ('uncertainty', 'tolerance')}
+PERCENT_TOLERANCES = {name + suffix for name in BARE_TOLERANCES for suffix in (' pct', ' percent', ' percentage')}
+TOLERANCES.update(dict.fromkeys(BARE_TOLERANCES))
+TOLERANCES.update(dict.fromkeys(PERCENT_TOLERANCES, 'relative_tolerance'))
+UNSPECIFIED = re.compile(r'(?:n/?a|none|null|unknown|unspecified|tbd|not (?:provided|available|applicable|signed|specified)|'
+                         r'to be (?:confirmed|determined|signed)|missing|pending|no(?: uncertainty)? basis|unavailable|'
+                         r'unsigned|yes|no|true|false|signed|draft|anonymous)', re.I)
 CERT_MODELS = {'model': '', 'model number': '', 'model id': '', 'product model': '', 'component model': '',
                'module': 'module', 'module model': 'module', 'pv module': 'module', 'pv module model': 'module',
                'panel model': 'module', 'inverter': 'inverter', 'inverter model': 'inverter', 'pv inverter model': 'inverter'}
@@ -227,14 +246,19 @@ CERT_CONDITIONS = {'condition', 'conditions', 'test conditions', 'test condition
                    'test point', 'rating condition', 'operating point', 'operating conditions'}
 CERT_PROJECT = {'project', 'project id', 'project scope', 'scope', 'project reference', 'project code'}
 CERT_REVISION = {'revision', 'rev', 'document revision'}
-CERT_DATES = {'date', 'issued on', 'issue date', 'date issued', 'signed on', 'signature date', 'test date'}
-CERT_PROOF = CERT_PROJECT | CERT_REVISION | CERT_DATES | {
+ISSUE_DATES = {'date', 'issued', 'issued on', 'issue date', 'date issued'}
+SIGNATURE_DATES = {'signed on', 'signature date'}
+CERT_DATES = ISSUE_DATES | SIGNATURE_DATES | {'test date'}
+ATTESTATIONS = {'signed by', 'custodian', 'certified by', 'verified by'}
+CERT_PROOF = CERT_PROJECT | CERT_REVISION | CERT_DATES | ATTESTATIONS | {
     'document id', 'certificate number', 'certificate id', 'certificate reference', 'manufacturer', 'issuer',
-    'issued by', 'signed by', 'signature', 'prepared by', 'status', 'certificate status', 'signatory', 'issuer role'}
+    'issued by', 'signature', 'prepared by', 'status', 'certificate status', 'signatory', 'issuer role'}
 WINDOWS = {
     **dict.fromkeys(('mppt voltage range', 'mppt voltage window', 'mppt operating voltage range', 'mppt window',
+                     'mppt operating window', 'mppt operating voltage window', 'tracking voltage window',
                      'mppt range', 'tracking voltage range'), ('mppt_min_voltage', 'mppt_max_voltage')),
     **dict.fromkeys(('cell temperatures', 'cell temperature range', 'cell temperature limits', 'design cell temperatures',
+                     'design cell temperature range', 'design cell temperature limits', 'cell temperature window',
                      'cell temperature envelope', 'operating cell temperature range'), ('cell_min_temperature', 'cell_max_temperature')),
 }
 LIMIT_NAMES = {
@@ -295,11 +319,19 @@ def _certificate_ratings():
 
 
 CERT_RATINGS = _certificate_ratings()
-CERTIFICATE_FIELDS = set(CERT_RATINGS) | set(WINDOWS) | set(CERT_MODELS) | CERT_PROOF | CERT_CONDITIONS
+CERTIFICATE_FIELDS = (set(CERT_RATINGS) | set(WINDOWS) | set(CERT_MODELS) | CERT_PROOF | CERT_CONDITIONS
+                      | UNCERTAINTY_BASIS | set(TOLERANCES))
+PROPERTY_NAMES = set(CERT_RATINGS) | set(WINDOWS) | set(TOLERANCES) | UNCERTAINTY_BASIS
+PROPERTY = re.compile(r'(?:the |a |an )?(' + '|'.join(re.escape(name).replace(r'\ ', r'[ -]')
+                      for name in sorted(PROPERTY_NAMES, key=lambda name: (-len(name), name)))
+                      + r')(?:\s*[:=]\s*|\s+)(?:(?:is set at|is limited to|is|are|of|at|equals|ranges? from|from) )?(.+)', re.I)
+MODEL = re.compile(r'(?:for )?(?:the )?((?:pv )?(?:module|inverter|panel)(?: model)?|model)\s+'
+                   r'([\w.+/()-]+)(?: at (STC))?(?:(?:,\s*|\s+(?:has|provides|supports|with|is rated for)\s+)(.+))?', re.I)
+RATING_BREAK = re.compile(r',\s*(?:and )?|\s+(?:and|with)\s+', re.I)
 
 
 def certificate_title(token):
-    return bool(CERTIFICATE.fullmatch(token.value))
+    return bool(CERTIFICATE.fullmatch(token.value) or UNCERTAINTY.fullmatch(token.value))
 
 
 def _rating_value(field, raw, units=()):
@@ -339,24 +371,170 @@ def _certificate_proof(book, entries):
             require(not re.search(r'\b(?:owner|utility|surveyor|installer|grid operator)\b', token.key),
                     'identify the technical issuer at ' + token.locator)
     for token in proof:
-        require(token.value and not re.search(r'\b(?:draft|unsigned|invalid|expired|revoked|withdrawn|pending|unverified|not certified)\b',
+        require(token.value and not re.search(r'\b(?:draft|unsigned|invalid|expired|revoked|withdrawn|pending|unverified|not certified|not signed)\b',
                                               token.key), 'unconfirmed certificate at ' + token.locator)
     return proof
 
 
+def _independent_signature(heading, entries):
+    signers = ATTESTATIONS | {'signature', 'signatory'}
+    issuers = {'issuer', 'issued by'}
+    names = {name for name, token in entries}
+    signed = 'signed' in heading.key.split() or any(name in {'status', 'certificate status'} and token.key == 'signed'
+                                                    for name, token in entries)
+    require(names & signers or signed and names & issuers, 'missing signed independent certificate issuer')
+    require('manufacturer' not in names, 'identify an independent issuer')
+    for name, token in entries:
+        if name in signers | issuers | {'issuer role'}:
+            require(not re.search(r'\b(?:owner|utility|installer|manufacturer|vendor|supplier|not independent)\b', token.key),
+                    'identify an independent issuer at ' + token.locator)
+        if name in signers | issuers | UNCERTAINTY_BASIS:
+            require(any(char.isalpha() for char in token.value) and not UNSPECIFIED.fullmatch(token.key),
+                    'missing certificate ' + name + ' at ' + token.locator)
+
+
+def _uncertainty_proof(book, entries, proof):
+    headings = [token for name, token in entries if not name and certificate_title(token)]
+    require(len(headings) == 1, 'identify one independent uncertainty certificate')
+    heading = headings[0]
+    project = next((value for value in UNCERTAINTY.fullmatch(heading.value).groups() if value), None)
+    require(not project or project == book.project, 'project_scope_mismatch at ' + heading.locator)
+    require(project or any(name in CERT_PROJECT for name, token in entries), 'missing certificate project')
+    dates = {token.value for name, token in entries if name in ISSUE_DATES}
+    signatures = {token.value for name, token in entries if name in SIGNATURE_DATES}
+    require(len(dates) <= 1 and len(signatures) <= 1, 'conflicting certificate dates')
+    require(dates or signatures or any(name in ATTESTATIONS for name, token in entries), 'missing certificate issue date')
+    _independent_signature(heading, entries)
+    basis = [token for name, token in entries if name in UNCERTAINTY_BASIS]
+    require(basis, 'missing uncertainty basis')
+    return (*proof, *basis)
+
+
+def _tolerance_value(name, token):
+    text = re.sub(r'^(?:±|\+/-)\s*', '', token.value)
+    match = NUMBER.fullmatch(text)
+    require(match, 'invalid tolerance at ' + token.locator)
+    unit = match[2]
+    percentages = {'%', 'percent', 'pct', 'percentage'}
+    relative = {**dict.fromkeys(percentages, -2), 'fraction': 0, 'p.u.': 0, '': 0}
+    absolute = {'Wh': -3, 'kWh': 0, 'MWh': 3, 'objective': 0, 'objective units': 0, '': 0}
+    field = TOLERANCES[name]
+    if name in PERCENT_TOLERANCES:
+        require(not unit or unit in percentages, 'incompatible_units for percentage at ' + token.locator)
+        unit = '%'
+    if not field:
+        require(unit, 'identify relative or absolute tolerance at ' + token.locator)
+        field = 'relative_tolerance' if unit in relative else 'absolute_tolerance'
+    powers = relative if field == 'relative_tolerance' else absolute
+    require(unit in powers, 'incompatible_units for ' + field + ' at ' + token.locator)
+    exponent = powers[unit]
+    value = scaled(match[1], f'1e{exponent}')
+    require(value > 0 and (field != 'relative_tolerance' or value <= 1), 'invalid positive ' + field + ' at ' + token.locator)
+    require(Decimal(str(value)).scaleb(-exponent) == Decimal(match[1]), 'inexact tolerance at ' + token.locator)
+    return field, value
+
+
+def _uncertainty_certificate(book, entries, proof):
+    evidence = _uncertainty_proof(book, entries, proof)
+    values = {}
+    for name, token in entries:
+        if name in CERT_PROOF | UNCERTAINTY_BASIS or not name and certificate_title(token):
+            continue
+        require(name in TOLERANCES, 'unknown_material_clause: clarify ' + (name or token.value) + ' at ' + token.locator)
+        field, value = _tolerance_value(name, token)
+        require(field not in values or values[field][0] == value, 'conflicting ' + field + ' at ' + token.locator)
+        if field in values:
+            token = cited(token, values[field][1])
+        values[field] = value, token
+    require(values, 'missing independent tolerance')
+    for field, (value, token) in values.items():
+        book.add(cited(token, *evidence), field, value, 'approved', 'project', book.project, 'project')
+
+
+def _property(part, scope):
+    count = re.fullmatch(r'(\d+) ((?:independent )?(?:MPPTs|trackers)|(?:DC )?(?:inputs|terminals)(?: per MPPT)?)', part, re.I)
+    if count:
+        name, value = key(count[2]), count[1]
+    elif current := re.fullmatch(r'([\d.]+\s*(?:mA|A|kA)) (operating|short[ -]circuit)(?: current)?', part, re.I):
+        name, value = key(current[2]) + ' current', current[1]
+    elif match := PROPERTY.fullmatch(part):
+        name, value = key(match[1]), match[2]
+    else:
+        return '', part
+    if suffix := re.fullmatch(r'(.+) per (terminal|MPPT|tracker)', value, re.I):
+        require(not scope, 'ambiguous current or terminal scope')
+        scope, value = key(suffix[2]), suffix[1]
+    if scope:
+        name += ' per ' + scope
+    return name, value
+
+
+def _prose_ratings(token, text):
+    if basis := PROPERTY.fullmatch(text):
+        if key(basis[1]) in UNCERTAINTY_BASIS:
+            yield key(basis[1]), cited(token.part(basis[2]), token)
+            return
+    if point := re.fullmatch(r'(?:at |under )(STC|standard test conditions)[, :]\s*(.+)', text, re.I):
+        yield 'condition', cited(token.part(point[1]), token)
+        text = point[2]
+    if model := MODEL.fullmatch(text):
+        name = key(model[1]).removeprefix('pv ')
+        yield 'module model' if name.startswith('panel') else name, cited(token.part(model[2]), token)
+        if model[3]:
+            yield 'condition', cited(token.part(model[3]), token)
+        if not model[4]:
+            return
+        text = model[4]
+    if point := re.fullmatch(r'(?:at |under )(STC|standard test conditions)[, :]\s*(.+)', text, re.I):
+        yield 'condition', cited(token.part(point[1]), token)
+        text = point[2]
+    scope = ''
+    if group := re.fullmatch(r'per (MPPT|tracker|terminal)[,:]\s*(.+)', text, re.I):
+        scope = key(group[1])
+        text = group[2]
+    for part in RATING_BREAK.split(text):
+        if group := re.fullmatch(r'(?:each|per) (MPPT|tracker|terminal)(?:,|:| is rated for| supports| has| allows)? (.+)', part, re.I):
+            scope = key(group[1])
+            part = group[2]
+        if point := re.fullmatch(r'(.+) at STC', part, re.I):
+            yield 'condition', cited(token.part('STC'), token)
+            part = point[1]
+        name, value = _property(part, scope)
+        yield name, cited(token.part(value), token)
+
+
 def _certificate_clauses(entries):
     for name, token in entries:
-        if not name and not certificate_title(token):
+        if not name and re.fullmatch(r'(?:the )?uncertainty basis is .+|(?:we )?compared duplicate (?:revenue )?meter traces after aligning (?:the )?interval clocks|treat (?:the )?boundary itself as a tie', token.value, re.I):
+            yield 'uncertainty basis', token
+            continue
+        tolerance = re.fullmatch(r'(?:for this scope )?(?:we )?certify an absolute tolerance of (.+?) on (?:the )?difference in annual grid energy', token.value, re.I)
+        if not name and tolerance:
+            yield 'absolute tolerance', cited(token.part(tolerance[1]), token)
+            continue
+        if name.endswith(' project') and UNCERTAINTY.fullmatch(name + ': ' + token.value):
+            yield '', cited(token.part(name + ': ' + token.value), token)
+            continue
+        if not name and (match := re.fullmatch(r'(custodian|certified by|verified by) (.+)', token.value, re.I)):
+            name, token = key(match[1]), cited(token.part(match[2]), token)
+        if name in ATTESTATIONS | {'issued by'} and (match := re.fullmatch(r'(.+) on (\d\S*)', token.value, re.I)):
+            yield name, cited(token.part(match[1]), token)
+            yield 'issue date' if name == 'issued by' else 'signed on', cited(token.part(match[2]), token)
+        elif not name and (match := re.fullmatch(r'issued (?:on )?(\d{4}-\d\d-\d\d) by (.+)', token.value, re.I)):
+            yield 'issue date', cited(token.part(match[1]), token)
+            yield 'issued by', cited(token.part(match[2]), token)
+        elif not name and not certificate_title(token):
             if token.key in ('stc', 'standard test conditions', 'operating', 'operating point') or re.match(
                     r'^(?:stc|operating(?: point)?)\s+[(\d@]', token.value, re.I):
                 yield 'condition', token
-                continue
-            for label_name in sorted(set(CERT_MODELS) | set(CERT_RATINGS) | set(WINDOWS), key=len, reverse=True):
-                match = re.fullmatch(re.escape(label_name).replace(r'\ ', r'[ -]') + r'\s+(?:is |of )?(.+)', token.value, re.I)
-                if match:
-                    name, token = label_name, cited(token.part(match[1]), token)
-                    break
-        yield name, token
+            else:
+                yield from _prose_ratings(token, token.value)
+        elif name in CERT_MODELS and re.search(r'\s(?:has|provides|supports|with|is rated for)\s', token.value, re.I):
+            yield from _prose_ratings(token, name + ' ' + token.value)
+        elif name in PROPERTY_NAMES and name not in UNCERTAINTY_BASIS and RATING_BREAK.search(token.value):
+            yield from _prose_ratings(token, name + ' ' + token.value)
+        else:
+            yield name, token
 
 
 def _point_condition(token):
@@ -451,6 +629,9 @@ def _record_ratings(book, name, token, axes, proof, seen):
 def certificate(book, entries):
     entries = tuple(_certificate_clauses(entries))
     proof = _certificate_proof(book, entries)
+    if any(not name and UNCERTAINTY.fullmatch(token.value) for name, token in entries):
+        _uncertainty_certificate(book, entries, proof)
+        return
     heading = default_condition = None
     axes = Axes()
     rated = False

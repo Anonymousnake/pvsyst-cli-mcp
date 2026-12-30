@@ -10,10 +10,13 @@ from pathlib import Path
 from random import Random
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from pvsyst_auto import domain
 from pvsyst_auto.bootstrap import OfflineProvider, build_operations
+from pvsyst_auto.intake import authority, equipment, offers, sheets, station, survey
 from pvsyst_auto.intake.packet import Document, Station, inspect_documents
+from pvsyst_auto.intake.tokens import Token
 from pvsyst_auto.intake.weather import extract_weather, extract_weather_legend
 from pvsyst_auto.surface.cli import main
 
@@ -154,6 +157,30 @@ Export rate: 64 EUR/MWh"""
             with self.subTest(sections=sections):
                 self.assertTrue(self.inspect(self.record(*sections)).batch.diagnostics)
 
+    def test_composite_clock_and_channel_prose_reach_only_the_station_reader(self):
+        clock = f"Fixed UTC+05:30 without daylight saving, hourly intervals starting {self.start.year}-01-01"
+        wind = "The logger maps WindVel in m/s"
+        hazard = "An undocumented safety interlock trips the logger"
+        for title in ("Station metadata", "Site record"):
+            with self.subTest(title=title):
+                metadata = self.station.replace("Station metadata", title)
+                source = self.record(metadata, clock + "; " + wind + ".", hazard + ".", self.survey)
+                with patch.object(station, "metadata", wraps=station.metadata) as read_station, \
+                        patch.object(survey, "survey", wraps=survey.survey) as read_survey:
+                    packet = self.inspect(source)
+                self.assertEqual(packet.document("station"), packet.document("survey"))
+                read_station.assert_called_once()
+                read_survey.assert_called_once()
+                station_entries = read_station.call_args.args[1]
+                survey_entries = read_survey.call_args.args[1]
+                for fragment in ("UTC+05:30", "WindVel", hazard):
+                    self.assertIn(fragment, str(station_entries))
+                    self.assertNotIn(fragment, str(survey_entries))
+                line = len(metadata.splitlines()) + 4
+                self.assertTrue(any("unknown_material_clause" in issue and source.name in issue and f"line:{line}:" in issue
+                                    for issue in packet.batch.diagnostics), packet.batch.diagnostics)
+                self.assert_stable(packet)
+
     def test_standard_channels_check_every_station_row_in_a_local_year(self):
         data = self.readings().data
         station = self.station_id.encode()
@@ -202,6 +229,35 @@ Export rate: 64 EUR/MWh"""
                 self.assertTrue(packet.batch.diagnostics)
                 with self.assertRaises(ValueError):
                     packet.weather()
+
+    def test_station_readers_receive_only_a_unique_original_weather_series(self):
+        location = self.record(self.station, self.survey)
+        series = self.readings(2)
+        metadata, site = station.metadata, station.site
+        captures = []
+
+        def read_metadata(book, entries, *, weather_data=None):
+            captures.append((book.source.source_id, weather_data))
+            return metadata(book, entries)
+
+        def read_site(item, scope, *, entries=None, weather_data=None):
+            captures.append((item.name, weather_data))
+            return site(item, scope, entries=entries)
+
+        with patch.object(station, "metadata", read_metadata):
+            packet = self.inspect(series, location)
+        self.assertEqual(captures[0], (location.name, series.data))
+        self.assertIn("missing_coverage", str(packet.batch.diagnostics))
+        with patch.object(station, "site", read_site):
+            self.assertEqual(packet.site(), self.location)
+        self.assertEqual(captures[-1], (location.name, series.data))
+        for extra in ((), (series, replace(series, name=self.identifier())),
+                      (series, replace(location, name=self.identifier()))):
+            with self.subTest(count=len(extra)), patch.object(station, "metadata", read_metadata):
+                captures.clear()
+                self.inspect(location, *extra)
+                self.assertTrue(captures)
+                self.assertTrue(all(data is None for name, data in captures))
 
     def test_station_survey_and_equipment_keep_original_bytes_locators_and_calendar(self):
         series = self.readings()
@@ -383,3 +439,219 @@ Export rate: 64 EUR/MWh"""
         self.assertEqual([(fact.normalized, fact.model_column) for fact in costs], [(18600, "candidate=" + self.option)])
         self.assertNotIn("approved_capacity", {fact.field for fact in packet.batch.facts})
         self.assert_stable(packet)
+
+    def test_correspondence_routes_with_or_without_a_manifest_revision(self):
+        memo = (f"Signed allocation memo\nProject: {self.scope}\nIssuer: Estuary Owner\nSigned by: Mira Bell\n"
+                "Year end bookkeeping follows. Weather file supplied separately.\n"
+                "Comparison is permitted even if observed clipping is zero for asset renewal.")
+        section = (f"Roof section survey\nProject: {self.scope}\nPlane: {self.plane}\nRoof section: Arcade\n"
+                   "Study only authority: Approved for sensitivity analysis\nSigned by: Ari Grey")
+        mandate = (f"Owner decision for project {self.scope}\nSigned by: Cleo Poe\nSite access is scheduled.\n"
+                   "Compare options reed and elm. Use reed as the reference.\nMaximize annual energy. At most 2 starts.")
+        for revision in ("unversioned", "L3"):
+            with self.subTest(revision=revision):
+                documents = tuple(replace(self.source(text), revision=revision) for text in (memo, section, mandate))
+                packet = self.inspect(*documents)
+                self.assertEqual(packet.batch.diagnostics, ())
+                roles = {item.name: (item.kind, item.revision) for item in packet.documents}
+                self.assertEqual([roles[item.name] for item in documents],
+                                 [("authority", revision), ("survey", revision), ("authority", revision)])
+                fields = {fact.field for fact in packet.batch.facts}
+                self.assertTrue({"authorization", "zero_loss_comparison_basis", "study_only_authority"} <= fields)
+                self.assertFalse({"site", "weather_file"} & fields)
+                roof, = [fact for fact in packet.batch.facts if fact.field == "roof_section"]
+                self.assertEqual((roof.applicability, roof.normalized), (self.plane, "Arcade"))
+                with self.assertRaisesRegex(ValueError, "station"):
+                    packet.document("station")
+                self.assert_stable(packet)
+
+    def test_site_declaration_does_not_change_the_primary_document_kind(self):
+        for kind, body, field in (("authority", self.mandate, "authorization"),
+                                  ("grid_permit", self.permit, "export_limit"),
+                                  ("survey", self.survey, "geometry")):
+            for revision in ("unversioned", "J2"):
+                with self.subTest(kind=kind, revision=revision):
+                    source = self.source(f"Project: {self.scope}\nSite: Basin Walk\n{body}")
+                    packet = self.inspect(replace(source, revision=revision))
+                    self.assertEqual(packet.batch.diagnostics, ())
+                    self.assertEqual((packet.documents[0].kind, packet.documents[0].revision), (kind, revision))
+                    self.assertEqual(packet.document(kind), packet.document("site"))
+                    self.assertIn(field, {fact.field for fact in packet.batch.facts})
+                    site, = [fact for fact in packet.batch.facts if fact.field == "site"]
+                    self.assertEqual((site.normalized, site.source_id), ("Basin Walk", source.name))
+                    self.assert_stable(packet)
+
+    def test_standalone_correspondence_forms_route_without_granting_authority(self):
+        headings = {"certificate": ("Independent tolerance note", "Uncertainty declaration"),
+                    "authority": ("Revision notice", "Owner allocation report", "Allocation memorandum"),
+                    "survey": ("Rooftop section record", "Roof section survey statement"),
+                    "grid_permit": ("Utility export memo", "Distribution utility letter", "Commissioning notice")}
+        for kind, titles in headings.items():
+            for title in titles:
+                with self.subTest(title=title):
+                    packet = self.inspect(self.source(f"{title}\nProject: {self.scope}"))
+                    self.assertEqual(packet.documents[0].kind, kind)
+                    self.assertFalse(packet.batch.facts)
+                    self.assertTrue(packet.batch.diagnostics)
+
+    def test_banner_project_mentions_bind_without_overriding_explicit_scope(self):
+        for suffix in (f"Mill Wharf ({self.scope})", f"[{self.scope}]", self.scope):
+            with self.subTest(suffix=suffix):
+                heading = "Owner mandate — " + suffix
+                text = f"{heading}\nSigned by: Tay Finn\nCompare options ruby and jet."
+                mention = Token(self.scope, f"line:1:char:{heading.index(self.scope) + 1}")
+                with patch.object(sheets, "project_mentions", return_value=(mention, mention), create=True) as mentions:
+                    packet = self.inspect(self.source(text))
+                    mentions.assert_called_with(text)
+                    self.assertEqual(packet.batch.diagnostics, ())
+                    instruction, = [fact for fact in packet.batch.facts if fact.field == "authorization"]
+                    self.assertIn(mention.locator, instruction.locator)
+                    self.assert_stable(packet)
+        foreign = self.identifier()
+        heading = f"Owner mandate — Mill Wharf ({foreign})"
+        other = Token(foreign, f"line:1:char:{heading.index(foreign) + 1}")
+        for declaration in ("", f"Project: {self.scope}\n"):
+            text = f"{heading}\n{declaration}Signed by: Tay Finn\nCompare options ruby and jet."
+            with self.subTest(declaration=declaration), patch.object(sheets, "project_mentions", return_value=(other,), create=True):
+                source = self.source(text)
+                packet = self.inspect(source)
+                self.assertFalse(packet.batch.facts)
+                issue, = packet.batch.diagnostics
+                for expected in (source.name, "project_scope_mismatch", other.locator):
+                    self.assertIn(expected, issue)
+
+    def test_primary_reader_receives_uncut_prose_and_owns_material_diagnostics(self):
+        clause = "A thermal interlock shall trip before restart"
+        for kind, module, reader, title in (("authority", authority, "owner", "Owner mandate"),
+                                             ("grid_permit", authority, "permit", "Utility permit"),
+                                             ("survey", survey, "survey", "Field survey"),
+                                             ("settlement", offers, "terms", "Settlement terms")):
+            with self.subTest(kind=kind):
+                source = self.record(title, "Signed by: Lynn Kim", clause + ".")
+                with patch.object(module, reader, wraps=getattr(module, reader)) as read:
+                    packet = self.inspect(source)
+                self.assertEqual(packet.documents[0].kind, kind)
+                read.assert_called_once()
+                self.assertIn(clause, [token.value for name, token in read.call_args.args[1]])
+                issue = str(packet.batch.diagnostics)
+                self.assertIn("unknown_material_clause", issue)
+                self.assertIn("line:5", issue)
+                self.assertIn(source.name, issue)
+
+    def test_uncertainty_instrument_never_becomes_an_owner_order(self):
+        for title in ("Uncertainty Certificate", "Signed Tie Tolerance Certificate", "Independent Uncertainty Statement"):
+            for revision in ("unversioned", "T6"):
+                with self.subTest(title=title, revision=revision):
+                    source = self.source(f"{title}\nProject: {self.scope}\nIssuer: Garnet Labs\nSigned by: Pascal Kerr\n"
+                                         "Issue date: 2037-02-12\nUncertainty basis: field instrument repeatability\n"
+                                         "Relative tolerance: 0.45 %\nAbsolute tolerance: 61 kWh")
+                    with patch.object(equipment, "certificate", wraps=equipment.certificate) as certificate:
+                        packet = self.inspect(replace(source, revision=revision))
+                    self.assertEqual(packet.document("certificate").revision, revision)
+                    certificate.assert_called_once()
+                    entries = certificate.call_args.args[1]
+                    self.assertEqual(entries[0][1].value, title)
+                    self.assertIn(("relative tolerance", "0.45 %"), [(name, token.value) for name, token in entries])
+                    self.assertFalse({"authorization", "equipment", "candidate"} & {fact.field for fact in packet.batch.facts})
+                    self.assert_stable(packet)
+
+    def test_composite_unowned_conditions_and_ambiguous_evidence_remain_cited(self):
+        source = self.record("Interlock: release requires manual reset", "Signed by: A. Linden",
+                             self.mandate, self.permit, self.survey, "No construction without review.")
+        packet = self.inspect(source)
+        issues = packet.batch.diagnostics
+        self.assertTrue(any("unknown_material_clause" in issue and "line:3" in issue for issue in issues))
+        self.assertTrue(any("ambiguous_material_clause" in issue and "line:4" in issue for issue in issues))
+        self.assertTrue(all(source.name in issue for issue in issues))
+        instruction, = [fact for fact in packet.batch.facts if fact.field == "authorization"]
+        self.assertNotIn("No construction", instruction.raw)
+        self.assertNotIn("Linden", instruction.locator)
+        self.assert_stable(packet)
+
+    def test_explicit_revision_mismatch_never_falls_back_to_unbound_extraction(self):
+        for kind in ("authority", "text", "csv"):
+            with self.subTest(kind=kind):
+                source = replace(self.record(self.mandate), kind=kind, revision="Z9")
+                packet = self.inspect(source)
+                self.assertFalse(packet.batch.facts)
+                issue, = packet.batch.diagnostics
+                for expected in ("revision differs", source.name, "line:2"):
+                    self.assertIn(expected, issue)
+                self.assert_stable(packet)
+
+    def test_signed_cross_reference_needs_matching_local_identity_not_a_nearby_signature(self):
+        provenance = "Site: Loom Court\nIssuer: East Pier Owner\nDocument ID: WR-71\nRevision: M5"
+        principal = self.source(f"Project owner mandate\nProject: {self.scope}\n{provenance}\n"
+                                "Signed by: Fin Lake\nCompare options ash and oak.")
+        memo = (f"Revision memo\n{provenance}\nSigned by: Ina West\n"
+                "Independent comparison basis: Compare regardless of observed clipping for maintenance")
+        supplement = self.source(memo)
+        packet = self.inspect(supplement, principal)
+        self.assertEqual(packet.batch.diagnostics, ())
+        basis, = [fact for fact in packet.batch.facts if fact.field == "zero_loss_comparison_basis"]
+        self.assertEqual(basis.source_id, supplement.name)
+        self.assertIn(principal.name, basis.locator)
+        self.assertIn("Ina West", basis.locator)
+        self.assertNotIn("Fin Lake", basis.locator)
+        self.assertEqual(packet, self.inspect(principal, supplement))
+        self.assert_stable(packet)
+        for before, after in (("M5", "M6"), ("Loom Court", "Loom Quarry"), ("WR-71", "WR-72"),
+                              ("East Pier Owner", "Silo Owner"), ("Signed by: Ina West", "")):
+            with self.subTest(before=before):
+                blocked = self.inspect(principal, self.source(memo.replace(before, after)))
+                self.assertTrue(blocked.batch.diagnostics)
+                self.assertNotIn("zero_loss_comparison_basis", {fact.field for fact in blocked.batch.facts})
+
+    def test_foreign_claims_cannot_bind_signatures_locations_or_approvals(self):
+        unsigned = self.record(self.mandate.replace("Signed by: B. Rivera\n", ""))
+        station_record = self.record(self.station.replace("Site: Stone Orchard\n", ""))
+        foreign = self.source(f"Owner mandate for project {self.identifier()}\nSigned by: Gray Moss\n"
+                              "Site: Larch Yard\nCompare options clover and flax.")
+        wrong_permit = replace(self.source(f"Project: {self.identifier()}\n{self.permit}"), revision="X5")
+        foreign_record = replace(self.source(f"Project: {self.identifier()}\nApproved capacity: 48 kW", "permit"),
+                                 revision="W7")
+        local = self.record(self.survey)
+        packet = self.inspect(foreign, wrong_permit, foreign_record, unsigned, station_record, local)
+        self.assertEqual({fact.source_id for fact in packet.batch.facts}, {local.name})
+        failures = [issue for issue in packet.batch.diagnostics if "project_scope_mismatch" in issue]
+        self.assertEqual(len(failures), 3)
+        for document in (foreign, wrong_permit, foreign_record):
+            self.assertTrue(any(document.name in issue and "line:1" in issue for issue in failures))
+        self.assertIn("unsigned", str(packet.batch.diagnostics))
+        with self.assertRaisesRegex(ValueError, "missing"):
+            packet.site()
+        self.assert_stable(packet)
+
+    def test_zero_start_review_keeps_meter_and_document_conflicts_alongside_commercial_gap(self):
+        review = self.record("Owner mandate", "Signed by: Lea Price", "Site: Loom Court",
+                             "Document-only review. Compare options pine and blue.",
+                             "Use pine as the reference. Maximize incremental NPV. At most 0 starts.")
+        period = "Revenue meter: Junction-Z\nEffective from 2041-01-01 through 2041-06-30."
+        permit = self.record("Utility letter", "Issuer: Bay Utility", "Signed by: Reva Hart", "Site: Loom Bank",
+                             period, "The utility approves an export limit of 39 kW.")
+        controls = self.record("Commissioning letter", "Issuer: Docks Installer", "Signed by: Jon Orr", period,
+                               "Controller Fern was saved at 54 kW. Controller Rush was saved at 54000 W.")
+        prices = self.source("Option,Capital cost [GBP],Status\npine,0,Firm\nblue,,", "csv")
+        documents = [review, controls, prices, permit]
+        packet = self.inspect(*documents)
+        self.assertEqual([fact.normalized for fact in packet.batch.facts if fact.field == "start_limit"], [0])
+        self.assertTrue(any("commercial:" in issue and prices.name in issue for issue in packet.batch.diagnostics))
+        self.assertEqual({conflict.code for conflict in packet.conflicts}, {"grid_authority", "missing_identity"})
+        conflict, = [conflict for conflict in packet.conflicts if conflict.code == "grid_authority"]
+        claims = [fact for fact in packet.batch.facts if fact.fact_id in conflict.candidate_ids]
+        self.assertEqual(sorted(fact.normalized for fact in claims), [39, 54, 54])
+        self.assertEqual({fact.source_id for fact in claims}, {permit.name, controls.name})
+        self.assertIn("Junction-Z", conflict.remedy)
+        documents.reverse()
+        for iteration in range(5):
+            repeated = self.inspect(*documents)
+            self.assertEqual(repeated.batch, packet.batch)
+            self.assertEqual(repeated.conflicts, packet.conflicts)
+            self.assertEqual(repeated.evidence_id, packet.evidence_id)
+            self.random.shuffle(documents)
+        self.assert_stable(packet)
+        for old, new in ((b"Junction-Z", b"Junction-W"), (b"2041", b"2042"), (b"39 kW", b"54 kW")):
+            changed = replace(permit, data=permit.data.replace(old, new))
+            cleared = self.inspect(review, controls, prices, changed)
+            self.assertEqual([conflict.code for conflict in cleared.conflicts], ["missing_identity"])
+            self.assertEqual(cleared.batch.diagnostics, packet.batch.diagnostics)

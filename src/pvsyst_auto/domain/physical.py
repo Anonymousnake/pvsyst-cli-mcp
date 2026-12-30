@@ -1,10 +1,11 @@
 """Physical intent, authorization boundaries and solved plans, without a solver."""
 
 from dataclasses import dataclass, field
+import json
 from typing import Literal
 
 from .evidence import ISOLATED, EvidenceLedger
-from .values import Digest, HoldSet, Value, Version, distinct, fingerprint, require
+from .values import Digest, HoldSet, Value, Version, distinct, fingerprint, finite_number, require
 
 
 Variable = Literal["E_Grid", "EOutInv", "EArray", "IL_Imax", "IL_Pmax", "EGrdLim", "WindVel", "GlobInc", "T_Amb"]
@@ -340,10 +341,20 @@ class ModelPlan(Value):
     def feasible(self) -> bool:
         return not any(item.status == "hard_infeasible" for item in self.findings)
 
+    def _plane_inputs(self, plane):
+        orientation = (plane.plane_id, plane.tilt_deg, plane.azimuth_deg, plane.module_capacity)
+        survey = self.spec.ledger.cite(plane.geometry_fact_id, "geometry").normalized
+        if not survey.startswith("{"):
+            return orientation
+        layout = json.loads(survey)
+        require(layout.get("type") == "Field", "unknown survey layout")
+        dimensions = ("width_m", "depth_m", "elevation_m", "pitch_m", "module_width_m", "module_length_m",
+                      "columns", "rows")
+        return orientation + tuple((key, finite_number(layout.get(key))) for key in dimensions)
+
     def physical_inputs(self) -> tuple:
         intent = self.spec.intent
-        geometry = tuple((plane.plane_id, plane.tilt_deg, plane.azimuth_deg, plane.module_capacity)
-                         for plane in self.spec.planes)
+        geometry = tuple(self._plane_inputs(plane) for plane in self.spec.planes)
         equipment = tuple((item.kind, item.model, item.sha256) for item in self.spec.equipment)
         return (("geometry", (self.spec.family, geometry)), ("equipment", (equipment, self.inverters)),
                 ("capacity", intent.module_count), ("export_limit", intent.export_limit_kw),

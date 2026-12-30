@@ -11,9 +11,10 @@ from .settlement import year_one_minor
 
 
 _SHARED = ("valuation_date", "discount_rate", "study_years")
-_OFFER = ("capital_cost", "incremental_cost", "annual_opex", "incremental_opex", "currency", "issue_date",
-          "effective_date", "valid_until", "quote_id", "offer_status", "degradation", "tariff_escalation",
-          "opex_escalation")
+_REQUIRED_QUOTE = ("offer_status", "issue_date", "valid_until")
+_QUOTE_VALIDITY = (*_REQUIRED_QUOTE, "effective_date")
+_OFFER = ("capital_cost", "incremental_cost", "annual_opex", "incremental_opex", "currency", "quote_id",
+          *_QUOTE_VALIDITY, "degradation", "tariff_escalation", "opex_escalation")
 
 
 def _date(value, field):
@@ -50,6 +51,8 @@ class Offer:
     annual_opex: Fraction
     revenue_factor: Fraction
     opex_factor: Fraction
+    capital_is_whole: bool = True
+    opex_is_whole: bool = True
 
     def present_value(self, revenue, discount, years):
         value = -self.capital
@@ -61,27 +64,26 @@ class Offer:
         return value
 
 
-def _whole_amount(terms, whole, incremental, scale, baseline):
+def _whole_amount(terms, whole, incremental, scale, baseline, *, baseline_is_whole=True):
     amount = Fraction(str(terms[whole])) * scale if whole in terms else None
     if incremental in terms:
         delta = Fraction(str(terms[incremental])) * scale
         if baseline is None:
             require(delta == 0, f"reference {incremental} must be zero")
+            if amount is None:
+                amount = delta
         else:
             implied = baseline + delta
             require(amount is None or amount == implied, f"reconcile {whole} and {incremental}")
             amount = implied
-    require(amount is not None and amount >= 0, f"supply nonnegative {whole} or a supported delta")
+    whole_basis = whole in terms or baseline_is_whole
+    require(amount is not None and (not whole_basis or amount >= 0), f"supply nonnegative {whole} or a supported delta")
     return amount
 
 
-def _offer(shared, specific, valuation, schedule, reference):
-    for field in shared.keys() & specific.keys():
-        require(shared[field] == specific[field], f"disputed {field}")
-    terms = shared | specific
-    for field in ("currency", "degradation", "offer_status", "issue_date", "valid_until"):
+def _validate_quote(terms, valuation):
+    for field in _REQUIRED_QUOTE:
         require(field in terms, f"supply {field}")
-    require(terms["currency"] == schedule.currency, "match offer and tariff currency")
     require(terms["offer_status"] == "firm", f"supply firm offer instead of {terms['offer_status']}")
     issued = _date(terms["issue_date"], "issue_date")
     expires = _date(terms["valid_until"], "valid_until")
@@ -89,12 +91,32 @@ def _offer(shared, specific, valuation, schedule, reference):
     if "effective_date" in terms:
         effective = _date(terms["effective_date"], "effective_date")
         require(effective <= valuation, "offer not effective at valuation_date")
+
+
+def _offer(shared, specific, valuation, schedule, reference):
+    for field in shared.keys() & specific.keys():
+        require(shared[field] == specific[field], f"disputed {field}")
+    terms = shared | specific
     scale = 10 ** schedule.minor_digits
-    capital = _whole_amount(terms, "capital_cost", "incremental_cost", scale, reference.capital if reference else None)
-    annual = _whole_amount(terms, "annual_opex", "incremental_opex", scale, reference.annual_opex if reference else None)
+    whole_capital = reference is not None and reference.capital_is_whole
+    whole_opex = reference is not None and reference.opex_is_whole
+    capital = _whole_amount(terms, "capital_cost", "incremental_cost", scale,
+                            reference.capital if reference else None, baseline_is_whole=whole_capital)
+    annual = _whole_amount(terms, "annual_opex", "incremental_opex", scale,
+                           reference.annual_opex if reference else None, baseline_is_whole=whole_opex)
+    retained = reference is None and capital == 0
+    if retained and annual == 0:
+        terms.setdefault("currency", schedule.currency)
+    require("currency" in terms, "supply currency")
+    require(terms["currency"] == schedule.currency, "match offer and tariff currency")
+    require("degradation" in terms, "supply degradation")
+    if not retained or any(field in terms for field in _QUOTE_VALIDITY):
+        _validate_quote(terms, valuation)
     retention = 1 - Fraction(str(terms["degradation"]))
     revenue_factor = retention * (1 + Fraction(str(terms.get("tariff_escalation", 0))))
-    return Offer(capital, annual, revenue_factor, 1 + Fraction(str(terms.get("opex_escalation", 0))))
+    return Offer(capital, annual, revenue_factor, 1 + Fraction(str(terms.get("opex_escalation", 0))),
+                 capital_is_whole=whole_capital or "capital_cost" in terms,
+                 opex_is_whole=whole_opex or "annual_opex" in terms)
 
 
 def _incremental(plan, feasible, revenue, schedule, reference):

@@ -4,6 +4,7 @@ from collections import defaultdict
 import csv
 from dataclasses import dataclass, replace
 from hashlib import sha256
+from inspect import signature
 from io import StringIO
 import json
 import re
@@ -23,6 +24,14 @@ RECORD_TITLES = {"project record", "site record", "project information"}
 REGISTERS = {"installed", "proposal", "circuits"}
 TYPED_HEADER = ["string", "plane", "module", "count", "inverter", "mppt"]
 COMPONENTS = {"pvModule": "PAN", "pvGInverter": "OND"}
+DOCUMENT_FORM = r"(?:note|notice|report|record|declaration|statement|memo|memorandum|letter)"
+CORRESPONDENCE = {
+    "certificate": rf"(?:independent )?(?:tie |decision |comparison )?(?:uncertainty|tolerance) (?:certificate|{DOCUMENT_FORM})",
+    "authority": rf"(?:owner )?(?:zero loss |independent )?(?:allocation|revision)(?: and revision)? {DOCUMENT_FORM}",
+    "survey": rf"(?:roof |rooftop )?section (?:survey|(?:survey )?{DOCUMENT_FORM})",
+    "grid_permit": rf"(?:(?:distribution )?utility|grid operator|(?:controller )?commissioning) (?:approval |export )?{DOCUMENT_FORM}",
+}
+PROJECT_REFERENCE = re.compile(r"\b(for\s+)?project\s+(?:code\s+)?[\[(]?([\w-]+(?:\.[\w-]+)*)\b", re.I)
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,23 +70,60 @@ def _decode(item):
     return text
 
 
+def _normalized(name, token):
+    if not name and (token.key in RECORD_TITLES or _title(token)):
+        return name, token
+    name, token = authority.clause(name, token)
+    name, token = offers.clause(name, token)
+    return survey.clause(name, token)
+
+
 def _clauses(text):
-    for name, token in labels(text):
-        if not name and (token.key in RECORD_TITLES | offers.OFFER_TITLES or _title(token)):
-            yield name, token
-            continue
-        name, token = authority.clause(name, token)
-        name, token = offers.clause(name, token)
-        yield survey.clause(name, token)
+    entries = tuple(labels(text))
+    headings = {_title(token) for name, token in entries if not name} - {None}
+    station_record = _station_record({name for name, token in entries}, headings)
+    projects = set()
+    for name, token in entries:
+        if name in REVISION or not station_record and name in station.SITE | station.YEAR | station.WEATHER_FILE | {"wind", "dhi"}:
+            name, token = _metadata_phrase(name, token)
+        yield name, token
+        if name in PROJECT:
+            projects.add(token)
+        elif not name or name in authority.INSTRUCTION | {"subject", "re"}:
+            for match in PROJECT_REFERENCE.finditer(token.value):
+                if match[1] or match.start() and not name and _title(token):
+                    project = cited(token.part(match[2]), token)
+                    projects.add(project)
+                    yield "project", project
+    project_mentions = getattr(sheets, "project_mentions", None)
+    if project_mentions is not None:
+        for project in project_mentions(text):
+            if project not in projects:
+                projects.add(project)
+                yield "project", project
+
+
+def _metadata_phrase(name, token):
+    basis = re.fullmatch(r"(line:\d+:char:\d+) \| \1=(.+)", token.locator)
+    if not basis or key(basis[2]) == name or not basis[2].endswith(token.value):
+        return name, token
+    phrase = token.part(basis[2])
+    if name in REVISION and not _title(phrase):
+        return name, token
+    if name in station.SITE and (name != "site" or re.match(r"(?:the )?site is\b", phrase.key)):
+        return name, token
+    if name in station.YEAR and re.fullmatch(r"\d{4}", token.value):
+        return name, token
+    return "", phrase
 
 
 def _title(token):
+    if equipment.certificate_title(token):
+        return "certificate"
     if kind := authority.title_kind(token):
         return kind
     if token.key in offers.OFFER_TITLES:
         return "offers"
-    if equipment.certificate_title(token):
-        return "certificate"
     if offers.settlement_title(token):
         return "settlement"
     if survey.equipment_title(token):
@@ -86,10 +132,14 @@ def _title(token):
         return "survey"
     if token.key in station.TITLES:
         return "station"
+    title = re.sub(r"^(?:(?:signed|issued|draft|unsigned|revoked|final) )+", "", token.key)
+    for kind, pattern in CORRESPONDENCE.items():
+        if re.fullmatch(pattern + r"(?: (?:for )?project [\w. -]+)?", title):
+            return kind
     return None
 
 
-def _owners(name, token, quoted):
+def _owners(name, token, quoted, station_record):
     if name in PROJECT | REVISION:
         return set()
     if name in station.SITE:
@@ -102,12 +152,18 @@ def _owners(name, token, quoted):
               "equipment": survey.EQUIPMENT, "station": station.FIELDS,
               "certificate": equipment.CERTIFICATE_FIELDS}
     owners = {kind for kind, names in fields.items() if name in names}
+    if not station_record:
+        owners.discard("station")
     if quoted and name in offers.OFFER_NAMES:
         owners.add("offers")
     return owners
 
 
-def _target(name, kinds, present, current, section):
+def _target(name, kinds, present, current, section, prose):
+    if prose and section in {"authority", "grid_permit", "settlement", "certificate", "survey", "station"}:
+        return section
+    if prose and section == "record" and current == "station":
+        return "station"
     if kinds == {"site"}:
         return "station" if "station" in present else "site"
     if section == "record" and name in authority.DETAILS and present & {"authority", "grid_permit"}:
@@ -128,15 +184,61 @@ def _target(name, kinds, present, current, section):
     return None
 
 
+def _station_record(names, headings):
+    if "station" in headings or names & station.LATITUDE and names & station.LONGITUDE:
+        return True
+    if names & station.IDENTITY and names & (station.LATITUDE | station.LONGITUDE | station.OFFSET | station.CADENCE):
+        return True
+    return not headings and bool(names & (station.LATITUDE | station.LONGITUDE | station.IDENTITY | station.OFFSET))
+
+
+def _primary(entries, headings, station_record):
+    if len(headings) != 1 or any(not name and token.key in RECORD_TITLES for name, token in entries):
+        return None
+    primary, = headings
+    names = {name for name, token in entries}
+    if station_record and primary != "station":
+        return None
+    if primary in {"survey", "station"} and names & survey.MODELS.keys():
+        return None
+    if primary != "survey" and names & survey.PLANES and names & (survey.SECTIONS | survey.MEASUREMENTS):
+        return None
+    return primary
+
+
+def _separate_site(primary, entries):
+    if primary == "station" or not any(name in station.SITE for name, token in entries):
+        return {primary: entries}, []
+    return {primary: tuple(entry for entry in entries if entry[0] not in station.SITE),
+            "site": tuple(entry for entry in entries if entry[0] in PROJECT | REVISION | station.SITE)}, []
+
+
 def _partition(entries):
-    quoted = any(not name and token.key in offers.OFFER_TITLES for name, token in entries)
-    choices = [_owners(name, token, quoted) for name, token in entries]
-    present = {next(iter(kinds)) for (name, token), kinds in zip(entries, choices)
-               if len(kinds) == 1 and name not in PROVENANCE}
+    headings = {_title(token) for name, token in entries if not name} - {None}
+    station_record = _station_record({name for name, token in entries}, headings)
+    if headings and not station_record:
+        entries = tuple((name, token) for name, token in entries if name not in station.SITE
+                        or not re.search(r"\| line:\d+:char:\d+=(?!site\b).+", token.locator, re.I)
+                        or token.locator.endswith("=" + name))
+    primary = _primary(entries, headings, station_record)
+    if not primary:
+        parsed = tuple(_normalized(*entry) for entry in entries)
+        choices = [_owners(name, token, "offers" in headings, station_record) for name, token in parsed]
+        present = {next(iter(kinds)) for (name, token), kinds in zip(parsed, choices)
+                   if len(kinds) == 1 and name not in PROVENANCE}
+        roles = present - {"site"}
+        if not headings and len(roles) == 1 and not any(not name and token.key in RECORD_TITLES for name, token in entries):
+            primary, = roles
+        else:
+            return _composite(entries, parsed, choices, present)
+    return _separate_site(primary, entries)
+
+
+def _composite(entries, parsed, choices, present):
     sections = {}
     issues = []
     current = section = None
-    for index, ((name, token), kinds) in enumerate(zip(entries, choices)):
+    for index, ((name, token), kinds) in enumerate(zip(parsed, choices)):
         if name in PROJECT | REVISION:
             continue
         if not name and token.key in RECORD_TITLES:
@@ -145,7 +247,8 @@ def _partition(entries):
         if name in PROVENANCE and not kinds:
             sections[index] = section or current
             continue
-        kind = _target(name, kinds, present, current, section)
+        prose = not entries[index][0] and not _title(entries[index][1])
+        kind = _target(name, kinds, present, current, section, prose)
         if not kind:
             if name in PROVENANCE and name not in authority.SIGNATURE:
                 sections[index] = section or current
@@ -155,7 +258,7 @@ def _partition(entries):
             reason = "ambiguous_material_clause" if kinds else "unknown_material_clause"
             issues.append((token, reason + ": clarify " + (name or token.value)))
             continue
-        if not name:
+        if not name and kinds:
             section = kind
         sections[index] = kind
         if name not in station.SITE | PROVENANCE:
@@ -186,11 +289,16 @@ def _sheet_kind(entries):
     if all(name in station.SITE for name, token in entries):
         return None
     headings = {_title(token) for name, token in entries if not name} - {None}
-    if not headings - {"offers"} and ("offers" in headings or any(offers.OFFER_NAMES.get(name) in offers.COSTS
-                                                                for name, token in entries)):
+    if not headings - {"offers"} and ("offers" in headings or any(
+            offers.OFFER_NAMES.get(_normalized(*entry)[0]) in offers.COSTS for entry in entries)):
         return "offers"
     facets, _ = _partition(entries)
-    return "composite" if len(facets) > 1 else next(iter(facets), None)
+    return _facet_kind(facets)
+
+
+def _facet_kind(facets):
+    roles = set(facets) - {"site"} or set(facets)
+    return "composite" if len(roles) > 1 else next(iter(roles), None)
 
 
 def _table_kind(text, header, legends):
@@ -219,33 +327,95 @@ def _weather_table(text, legends):
 
 def _loose_kind(item, text, legends):
     if _weather_table(text, legends):
-        return replace(item, kind="weather")
+        return "weather", ()
     prefix, body = table_parts(text)
     cells = next((row for row in records(body) if any(cell.value for cell in row)), ())
     kind = _table_kind(text, cells, legends) if cells else None
     if kind:
-        entries = tuple(labels(prefix))
-    elif not cells or cells[0].key in {"field", "parameter", "label"}:
+        entries = tuple(_clauses(prefix))
+    elif not cells or cells[0].key in {"field", "parameter", "label"} or prefix.strip():
         entries = tuple(_clauses(text))
-        kind = _sheet_kind(entries)
-    if not kind:
-        return item
-    revision = one(entries, REVISION)
-    return replace(item, kind=kind, revision=revision.value if revision else item.revision)
+        anchored = any(name in PROJECT or not name and _title(token) for name, token in entries)
+        if item.revision == "unversioned" or anchored:
+            kind = _sheet_kind(entries)
+    else:
+        entries = ()
+    return kind or item.kind, entries
 
 
 def _classify(item, legends):
-    if item.revision != "unversioned" or item.kind not in {"text", "csv", "PAN", "OND"}:
-        return item
+    if item.kind == "station" and station.typed(item):
+        return item.kind, ()
+    if item.kind in SHEETS:
+        return item.kind, tuple(_clauses(_decode(item)))
+    if item.kind in REGISTERS | {"offers", "tariff", "weather_legend", "permit", "commercial", "offer", "roof", "homeruns"}:
+        prefix, _ = table_parts(_decode(item))
+        return item.kind, tuple(_clauses(prefix))
+    if item.kind not in {"text", "csv"} and not (item.kind in COMPONENTS.values() and item.revision == "unversioned"):
+        return item.kind, ()
     text = _decode(item)
     first = next((line.strip() for line in StringIO(text) if line.strip()), "")
     root = re.fullmatch(r"PVObject_\s*=\s*(pvModule|pvGInverter)", first)
     if root:
-        return replace(item, kind=COMPONENTS[root[1]])
+        return COMPONENTS[root[1]], ()
     if key(first) in {"weather legend", "channel legend", "weather instructions"}:
-        return replace(item, kind="weather_legend")
+        return "weather_legend", tuple(_clauses(text))
     original = replace(item, kind="text") if item.kind in {"PAN", "OND"} else item
     return _loose_kind(original, text, legends)
+
+
+@dataclass(frozen=True, slots=True)
+class _Identity:
+    document: Document
+    entries: tuple
+    project: Token | None
+    sites: tuple
+    issuers: tuple
+    signers: tuple
+    identifiers: tuple
+
+    def reference(self):
+        if self.document.kind not in {"authority", "grid_permit", "certificate"} or not self.signers:
+            return None
+        if self.document.revision == "unversioned":
+            return None
+        fields = [frozenset(token.value for token in tokens) for tokens in (self.sites, self.issuers, self.identifiers)]
+        if all(len(values) == 1 for values in fields):
+            meter = sorted((name, token.value) for name, token in self.entries if name in authority.METER_SCOPE)
+            return self.document.kind, self.document.revision, tuple(meter), *fields
+        return None
+
+
+def _identify(item, legends, scope):
+    kind, entries = _classify(item, legends)
+    provenance = tuple(entry for entry in entries if entry[0] in PROJECT | REVISION)
+    validate_scope(provenance, scope)
+    revision = one(provenance, REVISION)
+    if revision:
+        domain.require(item.revision in {"unversioned", revision.value},
+                       "revision differs from document at " + revision.locator)
+    document = replace(item, kind=kind, revision=revision.value if revision else item.revision)
+    issuers = tuple(token for name, token in entries if name in authority.ISSUER - {"issuer role"})
+    return _Identity(document, entries, one(provenance, PROJECT),
+                     tuple(token for name, token in entries if name in station.SITE),
+                     issuers or tuple(token for name, token in entries if name == "issued by"),
+                     tuple(token for name, token in entries if name in authority.SIGNATURE),
+                     tuple(token for name, token in entries if name == "document id"))
+
+
+def _corroborate(identities):
+    references = defaultdict(list)
+    for identity in identities:
+        if identity and identity.project and (reference := identity.reference()):
+            references[reference].append(identity)
+    for identity in identities:
+        if not identity or identity.project or not (matches := references.get(identity.reference())):
+            yield identity
+            continue
+        citations = [Token(source.project.value, source.document.name + ":" + source.project.locator)
+                     for source in matches]
+        project = cited(citations[0], *citations[1:], *identity.identifiers, *identity.sites, *identity.issuers)
+        yield replace(identity, project=project, entries=(("project", project), *identity.entries))
 
 
 def _legend_headers(documents):
@@ -265,6 +435,10 @@ def _legend_headers(documents):
 
 
 def _purpose(facts):
+    if any(fact.field == "candidate" for fact in facts) and any(
+            fact.field == "authorization" and re.search(r"\b(?:as[ -]built|reconstruct\w*)\b", fact.normalized, re.I)
+            for fact in facts):
+        return "revision"
     actions = {"as_built": r"as[ -]?built|reconstruct\w*|model (?:the )?(?:existing|installed) (?:plant|array|system)",
                "design": r"design\w*|new build|proposed (?:plant|array|system)",
                "revision": r"revis\w*|retrofit\w*|repower\w*|amend\w*"}
@@ -357,14 +531,15 @@ def _geometry_issues(registers, facts, overrides):
         yield from _compare_geometry(axis, registers, planes, overrides)
 
 
-def _facets(item, scope):
-    entries = tuple(_clauses(_decode(item)))
+def _facets(item, scope, entries=None):
+    if entries is None:
+        entries = tuple(_clauses(_decode(item)))
     validate_scope(entries, scope)
     revision = one(entries, REVISION)
     domain.require(not revision or revision.value == item.revision, "revision differs from document")
     facets, issues = _partition(entries)
     domain.require(facets, "no_recognized_fields: provide labelled evidence")
-    actual = "composite" if len(facets) > 1 else next(iter(facets))
+    actual = _facet_kind(facets)
     domain.require(actual == item.kind, "sheet kind differs from document: " + actual)
     return facets, issues
 
@@ -372,7 +547,8 @@ def _facets(item, scope):
 def _matches(item, kind):
     if item.kind == kind:
         return True
-    if item.kind == "composite" and kind in SHEETS | {"offers"}:
+    if (item.kind == "composite" and kind in SHEETS | {"offers"}
+            or kind == "site" and item.kind in SHEETS - {"station"}):
         facets, _ = _partition(tuple(_clauses(_decode(item))))
         return kind in facets
     return False
@@ -381,6 +557,15 @@ def _matches(item, kind):
 def _station_entries(item, scope):
     facets, _ = _facets(item, scope)
     return facets["station"]
+
+
+def _station_options(reader, documents):
+    series = [item.data for item in documents if item.kind == "weather"]
+    if len(series) != 1 or "weather_data" not in signature(reader).parameters:
+        return {}
+    if sum(_matches(item, "station") for item in documents) != 1:
+        return {}
+    return {"weather_data": series[0]}
 
 
 def _observations(item, location, scope, legends):
@@ -404,8 +589,7 @@ class Inspection:
 
     @property
     def conflicts(self):
-        grid = [item for item in self.batch.facts if item.field in ("export_limit", "controller_limit", "approved_capacity")]
-        conflicts = list(authority.grid_conflicts(self.batch.facts)) if len(grid) > 1 else []
+        conflicts = list(authority.grid_conflicts(self.batch.facts))
         for field in ("authorization", "start_limit", "objective", "reference_candidate", "site"):
             claims = [fact for fact in self.batch.facts if fact.field == field and fact.applicability == self.scope]
             if len({fact.normalized for fact in claims}) > 1:
@@ -425,7 +609,8 @@ class Inspection:
         location = self.document("station")
         if station.typed(location):
             return station.site(location, self.scope)
-        return station.site(location, self.scope, entries=_station_entries(location, self.scope))
+        return station.site(location, self.scope, entries=_station_entries(location, self.scope),
+                            **_station_options(station.site, self.documents))
 
     def weather(self):
         legends = tuple(item for item in self.documents if item.kind == "weather_legend")
@@ -460,17 +645,17 @@ class Inspection:
         return files
 
 
-def _facet(kind, item, book, entries):
+def _facet(kind, item, book, entries, *, documents=()):
     before = len(book.facts), len(book.diagnostics)
     try:
         if kind == "authority":
-            authority.owner(book, entries, _decode(item))
+            authority.owner(book, _reader_entries(kind, entries, authority.clause), _decode(item))
         elif kind == "grid_permit":
             authority.permit(book, entries)
         elif kind == "settlement":
             offers.terms(book, entries)
         elif kind == "station":
-            station.metadata(book, entries)
+            station.metadata(book, entries, **_station_options(station.metadata, documents))
         elif kind == "site":
             site = one(entries, station.SITE, required=True)
             book.add(cited(site, one(entries, PROJECT)), "site", site.value, "declared", "project", book.project, "project")
@@ -479,11 +664,16 @@ def _facet(kind, item, book, entries):
         elif kind == "certificate":
             equipment.certificate(book, entries)
         else:
-            survey.survey(book, entries)
+            survey.survey(book, _reader_entries(kind, entries, survey.clause))
         if before == (len(book.facts), len(book.diagnostics)):
             book.issue(entries[0][1], "no_recognized_fields: " + kind)
     except ValueError as error:
         book.issue(entries[0][1], f"{kind}: {error}")
+
+
+def _reader_entries(kind, entries, clause):
+    return tuple(("subject", token) if not name and _title(token) == kind and clause(name, token)[0]
+                 else (name, token) for name, token in entries)
 
 
 def _legacy(item, book):
@@ -498,7 +688,8 @@ def _legacy(item, book):
     book.diagnostics.extend(batch.diagnostics)
 
 
-def _read(item, book, permits, pending):
+def _read(identity, book, permits, pending):
+    item = identity.document
     if item.kind in {"PAN", "OND", "weather", "offers"} | REGISTERS:
         return
     if item.kind == "station" and station.typed(item):
@@ -508,7 +699,7 @@ def _read(item, book, permits, pending):
         station.legend(item, book.project)
         return
     if item.kind in SHEETS:
-        facets, issues = _facets(item, book.project)
+        facets, issues = _facets(item, book.project, identity.entries)
         if entries := facets.pop("grid_permit", None):
             grid = Evidence(book.source, book.project)
             _facet("grid_permit", item, grid, entries)
@@ -574,6 +765,8 @@ def _offer_section(item, entries):
 def _read_offers(documents, books, pending, support, reference):
     sections = {item.name: entries for kind, item, book, entries in pending if kind == "offers"}
     for item, book in zip(documents, books):
+        if item.kind == "offers" and book.diagnostics:
+            continue
         if item.kind != "offers" and item.name not in sections:
             continue
         try:
@@ -596,7 +789,7 @@ def _bindings(documents, books, permits, pending):
         book.diagnostics.extend(grid.diagnostics)
     for facet in pending:
         if facet[0] != "offers":
-            _facet(*facet)
+            _facet(*facet, documents=documents)
     groups = _registers(documents, books)
     support = tuple(fact for book in books for fact in book.facts)
     references = {fact.normalized for fact in support if fact.field == "reference_candidate"}
@@ -610,7 +803,11 @@ def _bindings(documents, books, permits, pending):
     except ValueError as error:
         diagnostics.append("survey override: " + str(error))
     facts = tuple(fact for book in books for fact in book.facts)
-    overrides = set(authority.replacements(facts))
+    try:
+        overrides = set(authority.replacements(facts))
+    except ValueError as error:
+        diagnostics.append("survey override: " + str(error))
+        overrides = set()
     diagnostics.extend(authority.disputes(facts, overrides))
     for kind, registers in groups.items():
         diagnostics.extend(_geometry_issues(registers, facts, overrides))
@@ -646,6 +843,8 @@ def _weather_checks(scope, documents, books, pending):
     try:
         _observations(readings[0], locations[0], scope, legends)
     except ValueError as error:
+        if any(str(error) == "; ".join(book.diagnostics) for book in books if book.source.source_id == locations[0].name):
+            return [f"weather: resolve station diagnostics at {locations[0].name} before binding {readings[0].name}"]
         return [f"weather: {error} at {readings[0].name}"]
     return []
 
@@ -655,23 +854,28 @@ def inspect_documents(scope: str, documents: tuple[Document, ...]) -> Inspection
                    "provide immutable original documents")
     domain.require(len({item.name.casefold() for item in documents}) == len(documents), "duplicate document")
     domain.require(all(type(item.data) is bytes and item.data for item in documents), "missing original document")
-    legends = _legend_headers(documents)
-    originals, books = [], []
-    permits, pending = [], []
-    for item in sorted(documents, key=lambda item: item.name):
+    ordered = sorted(documents, key=lambda item: item.name)
+    legends = _legend_headers(ordered)
+    originals, books, identities = [], [], []
+    for item in ordered:
         try:
-            item = _classify(item, legends)
+            identity = _identify(item, legends, scope)
         except ValueError as error:
+            identity = None
             book = Evidence(item.source(scope), scope)
             book.issue(Token("", "document"), str(error))
         else:
+            item = identity.document
             book = Evidence(item.source(scope), scope)
         originals.append(item)
         books.append(book)
-        if book.diagnostics:
+        identities.append(identity)
+    permits, pending = [], []
+    for identity, book in zip(_corroborate(identities), books):
+        if not identity:
             continue
         try:
-            _read(item, book, permits, pending)
+            _read(identity, book, permits, pending)
         except ValueError as error:
             book.issue(Token("", "document"), str(error))
     diagnostics = _bindings(originals, books, permits, pending)

@@ -17,7 +17,12 @@ OWNER = {"owner instruction", "owner instructions", "owner mandate", "owner lett
          "owner decision", "owner study decision", "owner direction", "owner consent", "owner study instruction",
          "owner design mandate", "owner comparison instructions", "owner authorization letter", "owner work order",
          "owner instructions and constraints", "owner approval letter", "owner study brief", "project owner mandate",
-         "owner comparison decision", "owner study order", "owner study authorisation", "owner study directive"}
+         "owner comparison decision", "owner study order", "owner study authorisation", "owner study directive",
+         "owner revision mandate", "owner as built mandate", "owner design instruction", "owner revision instruction"}
+MEMOS = {prefix + subject + suffix for prefix in ("", "owner ")
+         for subject in ("allocation", "revision", "independent comparison", "allocation revision", "zero loss")
+         for suffix in (" memo", " memorandum", " authorization")}
+OWNER.update(MEMOS)
 UTILITY = {"utility permit", "grid permit", "connection permit", "interconnection approval", "grid approval",
            "utility approval", "interconnection permit", "grid connection approval", "grid connection permit",
            "utility connection permit", "grid permit correction", "utility permit correction", "connection approval",
@@ -26,7 +31,9 @@ UTILITY = {"utility permit", "grid permit", "connection permit", "interconnectio
            "network operator approval", "utility authorization", "grid authorization", "utility approval correction",
            "corrected utility permit", "corrected grid permit", "utility interconnection approval", "grid operator decision",
            "utility permission", "utility connection decision", "utility interconnection decision", "utility export permit",
-           "distribution operator approval", "grid operator approval", "grid connection decision"}
+           "distribution operator approval", "grid operator approval", "grid connection decision",
+           "utility letter", "utility approval letter", "utility permit letter", "utility interconnection permit",
+           "utility export authorization", "utility connection letter", "superseding utility permit"}
 COMMISSIONING = {"commissioning", "controller commissioning", "export controller commissioning", "commissioning report",
                  "commissioning record", "commissioning certificate", "commissioning statement", "as built settings",
                  "as built controller settings", "installed controller settings", "plant controller commissioning",
@@ -41,7 +48,7 @@ SIGN_DATES = {"signed on", "signed date", "signature date", "date signed", "date
 DOCUMENT_DATES = {"instrument date", "permit date", "mandate date"}
 IDENTITIES = {"id", "instrument id", "permit id", "mandate id", "decision id", "permit number", "approval id",
               "permit reference", "instrument number", "decision reference"}
-DETAILS = SIGNATURE | ISSUER | STATUS | ISSUE_DATES | SIGN_DATES | DOCUMENT_DATES | IDENTITIES | {"supersedes"}
+DETAILS = SIGNATURE | ISSUER | STATUS | ISSUE_DATES | SIGN_DATES | DOCUMENT_DATES | IDENTITIES | {"supersedes", "instrument details"}
 PRIMARY = {"instruction", "instructions", "mandate", "authorization", "authorisation", "owner instruction",
            "owner mandate", "operative instruction", "authorized scope", "authorised scope", "owner decision",
            "decision", "directive", "study mandate", "owner authorization", "study instruction", "scope of work"}
@@ -79,7 +86,8 @@ OBJECTIVES = {"e grid": "E_Grid", "grid energy": "E_Grid", "annual grid energy":
               "incremental net present value": "incremental_npv", "net present value (npv)": "incremental_npv",
               "annual signed grid energy": "E_Grid", "annual net grid energy": "E_Grid", "annual grid export": "E_Grid",
               "annual signed energy": "E_Grid", "first year settlement": "year1_revenue", "year 1 settlement": "year1_revenue",
-              "first year net revenue": "year1_revenue", "discounted incremental value": "incremental_npv"}
+              "first year net revenue": "year1_revenue", "discounted incremental value": "incremental_npv",
+              "energy only": "E_Grid", "year one revenue": "year1_revenue", "year one net revenue": "year1_revenue"}
 FINANCE = {"valuation date": "valuation_date", "discount rate": "discount_rate", "study years": "study_years",
            "study horizon": "study_years", "degradation": "degradation", "annual degradation": "degradation",
            "analysis period": "study_years", "study period": "study_years", "discount": "discount_rate",
@@ -123,8 +131,8 @@ PERIOD = {"effective period", "validity period", "validity", "effective dates"}
 DIRECTION = {"direction", "flow direction", "power direction", "meter direction"}
 METER_SCOPE = POINT | FROM | UNTIL | PERIOD | DIRECTION
 OWNER_FIELDS = (DETAILS | INSTRUCTION | OPTIONS | STARTS | REFERENCE | STUDY_ONLY | ZERO | set(FINANCE)
-                | {"objective", "relative tolerance", "absolute tolerance", "tolerance"}) - {"supersedes"}
-GRID_FIELDS = DETAILS | APPROVAL | INJECTION | OTHER_GRID | METER_SCOPE
+                | {"objective", "relative tolerance", "absolute tolerance", "tolerance", "study terms", "owner context"}) - {"supersedes"}
+GRID_FIELDS = DETAILS | APPROVAL | INJECTION | OTHER_GRID | METER_SCOPE | {"grid statement", "grid context", "permit reference tail"}
 UNSAFE = re.compile(r"\b(?:unsigned|unissued|draft|pending|revoked|denied|refused|rejected|invalid|expired|withdrawn|"
                     r"unapproved|unauthori[sz]ed|provisional|proposed only|proposal only|non binding|for review only|"
                     r"copied (?:approval|signature)|for information only|request only|not for issue|awaiting signature|"
@@ -134,6 +142,21 @@ MISSING_SIGNER = {"yes", "no", "none", "n/a", "na", "unknown", "tbd", "tbc", "fa
                   "to be issued", "not supplied", "not present", "unconfirmed", "absent", "unsigned", "proposal"}
 LIMIT = r"(?:maximum(?: of)?|at most|no more than|up to|max\.?)"
 RUNS = r"(?:native\s+)?(?:starts?|simulations?|runs?|launch(?:es)?)"
+WORDS = "zero one two three four five six seven eight nine ten".split()
+COUNT = r"(?:\d+|" + "|".join(WORDS) + ")"
+CODE = r"[\w]+(?:[.-][\w]+)*"
+ISO = r"\d{4}-\d{2}-\d{2}"
+REPLACED_CLAIM = r"(?:export limit|export cap|injection limit|approved (?:ac )?capacity)"
+PERMIT_REFERENCE = re.compile(
+    rf"(?:(?:the )?(?:(?:earlier|prior|previous) )?(?:utility |grid )?(?:permit|approval|decision|letter) )?(?P<id>{CODE})"
+    rf"(?:,?\s+(?P<paren>\()?(?:revision|rev\.?)\s+(?P<revision>{CODE})(?(paren)\)))?"
+    rf"(?:,?\s+dated\s+(?P<date>{ISO}))?(?:,?\s+(?:for )?(?P<claim>{REPLACED_CLAIM})(?: only)?)?", re.I)
+PROJECT_CODE = rf"\bproject(?: (?:id|code|number|reference))?\s*(?:[:=#]\s*|\s+)(?:is )?({CODE})\b"
+ENTITY_CODE = re.compile(rf"\b(?:project|permit|approval|option|candidate|alternative|section|plane|revision|rev\.?)"
+                         rf"\s+(?=[\w.-]*\d)(?=[\w.-]*[a-z]){CODE}\b", re.I)
+HAZARD = re.compile(r"\b(?:interlocks?|hazard\w*|unsafe|trip(?:s|ped|ping)?|derat\w*|suspens\w*|suspend\w*|"
+                    r"emergency|danger\w*|shut[ -]?down|fire|safety|overcurrent|overvoltage)\b|"
+                    r"(?<!\w)(?<!\w[-.])-?(?:\d+(?:\.\d+)?|\.\d+)\s*(?:m?A|k?V|Hz|°C)\b|[<>≤≥]", re.I)
 MEASURE = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*(?:W|kW|MW)"
 METER = r"(?:\s+at (?:the )?(?:revenue )?meter)?"
 METER_ID = r"at (?:the )?(?:(?:revenue )?meter|poi|pcc)(?: id)?\s+([\w.-]+)"
@@ -147,7 +170,7 @@ def titles(roles):
 
 
 def _title(token):
-    return key(re.sub(r"[():,#–—]", " ", token.value).replace("’s", "").replace("'s", ""))
+    return key(re.sub(r"[()\[\]:,#–—·•|/]", " ", token.value).replace("’s", "").replace("'s", ""))
 
 
 def _heading(title, roles):
@@ -164,7 +187,7 @@ def title_kind(token):
     for kind, roles in (("authority", OWNER), ("grid_permit", UTILITY | COMMISSIONING)):
         if _heading(title, roles):
             return kind
-        if UNSAFE.search(title) and any(re.search(rf"\b{role}\b", title) for role in roles):
+        if UNSAFE.search(title) and not _use_hold(title) and any(re.search(rf"\b{role}\b", title) for role in roles):
             return kind
     return None
 
@@ -173,8 +196,163 @@ def _natural(name, token, value):
     return name, cited(token.part(value), token)
 
 
+def _project_codes(text, heading):
+    for match in re.finditer(PROJECT_CODE, text, re.I):
+        if match[1].casefold() not in {"owner", "lifetime", "site", "scope", "design", "manager", "and", "is", "at", "shall", "must", "with"}:
+            yield match[1]
+    if heading:
+        boundary = r"(?=\s*(?:$|[,;|·•—–]|[\[(]?(?:rev|revision|signed|issued|dated)\b))"
+        for match in re.finditer(rf"[\[(]({CODE})[\])]|\s+[—–·•]\s*({CODE}){boundary}", text, re.I):
+            code = match[1] or match[2]
+            if key(code) not in {"signed", "issued", "approved", "draft", "final", "owner", "utility"} and not re.fullmatch(ISO, code):
+                yield code
+
+
+def _metadata(token, heading=False):
+    text = token.value
+    for code in dict.fromkeys(_project_codes(text, heading)):
+        yield _natural("project", token, code)
+    if match := re.search(rf"\b(?:revision|rev\.?)\s*[:#=]?\s+({CODE})\b", text, re.I):
+        if match[1].casefold() not in {"memo", "memorandum", "authorization", "instruction", "instructions", "study", "of", "for"}:
+            yield _natural("revision", token, match[1])
+    if match := re.search(rf"\b(?:permit|approval|decision) (?:id |number |no\.? |#)?({CODE})\b", text, re.I):
+        if re.search(r"\d", match[1]) or match[1].isupper():
+            yield _natural("permit id", token, match[1])
+    for match in re.finditer(rf"\b(issued?|signed|dated|issue date)(?: on)?\s*[:=]?\s*({ISO})\b", text, re.I):
+        yield _natural("signed on" if key(match[1]) == "signed" else "issue date", token, match[2])
+    party = rf"\b(issuer|(?:signed|issued)(?: (?:on )?{ISO})? by)\s*[:=]?\s+(.+?)"
+    boundary = rf"(?=\s+(?:on {ISO}|for project|(?:and )?(?:signed|issued|dated)\b)|[,;|·•—–]|$)"
+    for match in re.finditer(party + boundary, text, re.I):
+        label = "issuer" if key(match[1]) == "issuer" else match[1].split()[0].lower() + " by"
+        yield _natural(label, token, match[2])
+    if match := re.search(rf"\bsite(?: id)?\s*[:=]?\s+({CODE})\b", text, re.I):
+        yield _natural("site", token, match[1])
+
+
+def _identity(entries):
+    for name, token in entries:
+        if not name and title_kind(token):
+            yield name, token
+            yield from _metadata(token, True)
+            if purpose := re.search(r"\bowner (as[ -]built|revision|design) (?:mandate|instruction)\b", token.value, re.I):
+                yield _natural("purpose", token, purpose[1])
+        elif name == "instrument details":
+            yield from _metadata(token)
+        elif name in SIGNATURE and (match := re.fullmatch(rf"(.+?) (?:on |dated )({ISO})", token.value, re.I)):
+            yield _natural(name, token, match[1])
+            yield _natural("issue date" if name == "issued by" else "signed on", token, match[2])
+        else:
+            yield name, token
+            if name in INSTRUCTION | {"owner context", "study terms", "grid statement"}:
+                for code in _project_codes(token.value, False):
+                    yield _natural("project", token, code)
+
+
+POINT_NAME = r"(?:(?:revenue )?meter|poi|pcc|point of (?:inter)?connection)"
+POINT_TEXT = rf"\b{POINT_NAME}(?: id)?(?: is)?\s+((?!(?:is|at|shall|must|may|for|and|has|export|injection|limit|effective|active)\b){CODE})\b"
+CONTROL_TEXT = re.compile(
+    rf"(?:both |the |each of (?:the )?)?(?:(?:commissioned|installed|plant|export) )*(?:controllers?|limiters?) "
+    rf"(?P<names>{CODE}(?:(?:,\s*(?:and )?| and | & )(?:controller )?{CODE})*) "
+    r"(?:(?:are|is|were|was|have been|has been|both|each|all|now|export|limits?|setpoints?|settings?) )*"
+    rf"(?P<verb>commissioned|installed|configured|set|saved|verified|programmed|recorded) "
+    rf"(?:to limit (?:active )?(?:export|injection) )?(?:at|to|for) (?P<value>{MEASURE})(?: each)?", re.I)
+GRID_LINK = (r"(?:(?:is|are|was|shall be|must be|shall|must|may|approved|permitted|limited|capped|set|fixed|"
+             r"not|exceed|exceeds|at|to|of|up to|maximum|cap|limit|rating|output|power|for|a|an)\s+)*")
+
+
+def _power_reading(text):
+    if re.search(r"\b(?:requested|proposed|target|pending|import|reactive|denied|not(?! exceed\b)|would)\b", text, re.I):
+        return None
+    if match := re.fullmatch(rf"(?:the )?(?:inverter )?apparent (?:power|capacity) {GRID_LINK}([\d.]+\s*[kM]?VA)", text, re.I):
+        return "apparent power", match[1]
+    terminal = re.fullmatch(rf"(?:the )?(?:inverter )?terminals? (?:ac |active )?{GRID_LINK}({MEASURE})", text, re.I)
+    terminal = terminal or re.fullmatch(rf"(?:the )?(?:inverter |active )?(?:output |power )?{GRID_LINK}({MEASURE}) at (?:the )?(?:inverter )?terminals?", text, re.I)
+    if terminal:
+        return "inverter terminal output", terminal[1]
+    capacity = r"(?:installed |plant )?(?:ac )?(?:plant |nameplate )?capacity"
+    prefix = r"(?:(?:the )?(?:utility|grid operator|network operator|we) )?(?:hereby )?"
+    approval = rf"{prefix}(?:approves?|permits?|approved|permitted) (?:an? |the )?"
+    match = re.fullmatch(rf"(?:the )?{approval}({MEASURE})(?: of)? {capacity}", text, re.I)
+    match = match or re.fullmatch(rf"(?:the )?(?:{approval})?{capacity} {GRID_LINK}({MEASURE})(?: ac)?", text, re.I)
+    if match and re.search(r"\b(?:approv\w*|permit\w*)\b", text, re.I):
+        return "approved capacity", match[1]
+    flow = r"(?:net |active |power |electricity )*(?:injection|export)(?: of active power)?"
+    if re.fullmatch(rf"(?:no|zero)[ -]{flow}(?: (?:is )?(?:required|allowed|permitted|mandatory|enforced))?", text, re.I):
+        return "export limit", "0 kW"
+    match = re.fullmatch(rf"(?:the )?(?:{approval})?(?:maximum |permitted |approved )?{flow} {GRID_LINK}({MEASURE}|zero)", text, re.I)
+    match = match or re.fullmatch(rf"{approval}(?:up to |a maximum of )?({MEASURE})(?: of)? {flow}", text, re.I)
+    if match and re.search(r"\b(?:limit\w*|cap\w*|maximum|exceed|permits?|permitted|approv\w*)\b", text, re.I):
+        return "export limit", "0 kW" if key(match[1]) == "zero" else match[1]
+    return None
+
+
+def _grid_readings(token):
+    text = re.sub(rf"^for {PROJECT_CODE},?\s+|,?\s+for {PROJECT_CODE}$", "", token.value, flags=re.I)
+    permit = re.fullmatch(rf"under permit ({CODE})(?: revision ({CODE}))?,? (.+)", text, re.I)
+    if permit:
+        yield _natural("permit id", token, permit[1])
+        if permit[2]:
+            yield _natural("revision", token, permit[2])
+        text = re.sub(r" at (?:the )?inverter terminals$", "", permit[3], flags=re.I)
+        text = re.sub(r"\bcapacity remains ", "capacity is ", text, flags=re.I)
+    if start := re.search(rf",? effective from ({ISO})$", text, re.I):
+        yield _natural("effective from", token, start[1])
+        text = text[:start.start()]
+    text = re.sub(r"(\d\s*[kM]?W) of active (?:power|export)\b", r"\1", text, flags=re.I)
+    period = re.search(rf"\b(?:effective|valid)(?: period)? (?:is )?({DATES})\b", text, re.I)
+    if period:
+        yield _natural("effective period", token, period[1])
+        text = (text[:period.start()] + text[period.end():]).strip(", ")
+    if not text:
+        return
+    point = re.search(POINT_TEXT, text, re.I)
+    if point:
+        prefix = re.sub(r"\b(?:at|on|for|through) (?:the )?$", "", text[:point.start()], flags=re.I)
+        text = (prefix.rstrip(", ") + " " + text[point.end():].lstrip(", ")).strip()
+        if text.lower() in {"", "the"}:
+            yield _natural("meter id", token, point[1])
+            return
+    text = re.sub(r"\s+at (?:the )?(?:revenue )?meter\b", "", text, flags=re.I)
+    suffix = " at meter " + point[1] if point else ""
+    if control := CONTROL_TEXT.fullmatch(text):
+        names = re.split(r",\s*(?:and )?| and | & ", control["names"], flags=re.I)
+        if len(set(names)) != len(names) or any(key(name) in {"import", "proposed", "reactive", "target"} for name in names):
+            yield "ambiguous controllers", token
+            return
+        saved = re.search(r"\b(?:commissioned|installed|saved)\b", text, re.I)
+        label = "saved controller limit" if saved else "controller setting"
+        for name in names:
+            part = cited(token.part(control["value"] + suffix), token, token.part("controller " + name))
+            yield label, part
+    elif reading := _power_reading(text):
+        name, value = reading
+        yield _natural(name, token, value + suffix if name in INJECTION else value)
+    else:
+        yield "unrecognized grid statement", token
+
+
+def _grid_statement(token):
+    parts = re.split(r"(?:,\s*(?:and )?|\s+(?:and|but|while)\s+)(?=(?:the )?(?:active (?:power )?(?:injection|export)|"
+                     r"apparent power|inverter terminal|(?:approved )?ac capacity|export (?:is |cap|limit)))", token.value, flags=re.I)
+    if len(parts) == 1 or not re.search(r"\d\s*[kM]?(?:W|VA)\b", parts[0], re.I):
+        yield from _grid_readings(token)
+        return
+    for part in parts:
+        yield from _grid_readings(cited(token.part(part), token))
+
+
 def _grid_clause(token):
     text = token.value
+    if re.fullmatch(r"(?:this |the )?limit applies to aggregate injection(?:, even when (?:the )?plant operates more than one converter)?|"
+                    r"(?:please )?file this signed copy in place of (?:the )?earlier letter|"
+                    r"it is not the injection setting", text, re.I):
+        return "grid context", token
+    if match := re.fullmatch(r"(?:the )?inverter nameplate reads ([\d.]+\s*[kM]?VA)", text, re.I):
+        return _natural("apparent power", token, match[1])
+    if re.search(r"\b(?:controller[s]?|limiters?|capacity|injection|export|terminals?|apparent power|revenue meter|poi|pcc|effective|valid)\b", text, re.I):
+        readings = tuple(_grid_statement(token))
+        if any(name in GRID_FIELDS for name, value in readings):
+            return "grid statement", token
     zero = (r"(?:no[ -](?:active )?(?:export|injection)(?: (?:is )?(?:allowed|permitted))?"
             r"|zero[ -](?:export|injection)(?: (?:is )?(?:required|mandatory|enforced))?)")
     location = re.sub(r" at (?:the )?(?:revenue )?meter\b", "", text, count=1, flags=re.I)
@@ -232,7 +410,30 @@ def _controller_label(name):
     return None
 
 
+def _detail_clause(token):
+    if re.fullmatch(rf"{CODE},?\s+for {REPLACED_CLAIM}(?: only)?", token.value, re.I):
+        return "permit reference tail", token
+    if not re.match(rf"^(?:(?:signed|issued)(?: on)? {ISO}|(?:this )?(?:permit|approval) (?:id |number )?{CODE}\b|"
+                    rf"(?:for )?{PROJECT_CODE}[,.]?$|(?:this (?:letter|mandate|instrument) )?(?:was |is )?(?:signed|issued) by )",
+                    token.value, re.I):
+        return None
+    if tuple(_metadata(token)):
+        return "instrument details", token
+    return None
+
+
 def clause(name, token):
+    if not name and title_kind(token):
+        return name, token
+    if name in INSTRUCTION | {""}:
+        if _nonoperative(token.value):
+            return "operative restriction", token
+        safety_text = re.sub(rf"^under permit {CODE}(?=\s+we approve\b)", "", token.value, flags=re.I)
+        safety_text = ENTITY_CODE.sub("", safety_text)
+        if HAZARD.search(safety_text) or _unrecognized_control(token.value):
+            return "unrecognized safety clause", token
+    if not name and (detail := _detail_clause(token)):
+        return detail
     if name in {"issued", "signed"} and re.match(r"\d{4}-", token.value):
         return name + " on", token
     if name in {"objective", "goal", "ranking objective", "comparison objective", "optimization objective",
@@ -249,8 +450,12 @@ def clause(name, token):
     if re.fullmatch(r"(?:for )?(?:option|candidate|alternative) [\w. ]+", name) and re.search(
             r"\b(?:replace|substitute|override|retain|increase|decrease|reduce|set|change|adjust|raise|lower|move|rotate)s?\b", token.value, re.I):
         return "operative instruction", cited(token.part(name + ": " + token.value), token)
-    if name or title_kind(token) or token.key in {"no deductions", "no further deductions"}:
+    if name or token.key in {"no deductions", "no further deductions"}:
         return name, token
+    if match := re.fullmatch(r"(?:this (?:(?:letter|decision|permit|approval|instrument) )?)?(?:supersedes|replaces|corrects) (.+)", token.value, re.I):
+        return _natural("supersedes", token, match[1])
+    if re.search(rf"\b(?:{ONLY}|compare|evaluate|reconstruct|revise)\b|{REVIEW}", token.value, re.I):
+        return _owner_clause(token)
     if re.search(r"\b(?:locked|immutable|unchanged|prohibited|forbidden|not allowed|must not change)\b", token.value, re.I):
         return "operative restriction", token
     if result := _grid_clause(token):
@@ -260,9 +465,56 @@ def clause(name, token):
 
 ONLY = r"(?:study|analysis|simulation|sensitivity|modelling|modeling)[ -]only"
 LOSS = r"(?:(?:observed |measured |baseline |inverter )*(?:loss(?:es)?|clipping|curtailment|IL_Imax|IL_Pmax))"
+LOSS_PAIR = rf"{LOSS}(?:\s*(?:/|or|and)\s*{LOSS})?"
 INDEPENDENT = (rf"(?:regardless of (?:whether )?(?:any )?{LOSS}(?: (?:is|are) (?:observed|present))?|"
-               rf"independent(?:ly)? of {LOSS}|even (?:if|when|with) (?:(?:zero|no) {LOSS}(?: (?:is|are) observed)?|"
-               rf"{LOSS} (?:is|are) (?:zero|absent|not observed)))")
+               rf"independent(?:ly)? of {LOSS_PAIR}|(?:even (?:if|when|with)|despite) (?:(?:zero|no) {LOSS_PAIR}(?: (?:is|are) observed)?|"
+               rf"(?:the )?{LOSS_PAIR} (?:is|are|was|were|at|remains?|equals?|reads?|=) (?:zero|0(?:\.0+)?|absent|not observed)))")
+RECOVERY = re.compile(r"\b(?:recover(?:ed|y|ing|s)?|recaptur\w*|avoid(?:ed|ing)?|mitigat\w*|reduc\w*)\b.{0,35}"
+                      rf"\b{LOSS}\b|\b{LOSS}\b.{{0,30}}\b(?:recover\w*|recaptur\w*)\b", re.I)
+RESTRICTED_USES = r"recommend\w*|construct\w*|build\w*|quot(?:e|ing|ation)\w*|procurement|selection"
+DENIAL = r"no|not|never|without|withheld|withhold\w*|prohibit\w*|forbid\w*|barred|excluded|restricted|on hold"
+CONTEXT = re.compile(r"\b(?:deliver\w*|historical\w*|warrant(?:y|ies)|vendor proposal|prior year|last year|year[ -]end|cash flows?|"
+                     r"layouts?|rows?|tables?|two[ -]up|across|aisles?|pitch|tilt|azimuth|sections?|planes?|"
+                     r"conductors?|cables?|routes?|wiring|rewir\w*|strings?|groups?|trackers?|inverters?|modules?|"
+                     r"equipment|as[ -]?built|retrofit|schedules?|baseline|retained|invariants?)\b", re.I)
+REQUEST = re.compile(r"^(?:(?:we|i|(?:the )?(?:owner|client|applicant)) )?(?:hereby )?"
+                     r"(?:requests?|seeks?|proposes?|appl(?:y|ies) for|await(?:s|ing)?)\b|"
+                     r"^(?:this (?:letter |document |instrument )?is (?:only )?(?:a )?|a )?(?:proposal|request) (?:to|for)\b|"
+                     r"\b(?:approval|consent|authori[sz]ation) (?:is )?(?:requested|sought)\b", re.I)
+AWAITING = re.compile(r"\b(?:subject to|awaiting|pending|requires?) (?:the )?(?:owner |utility )?"
+                      r"(?:approval|consent|authori[sz]ation)\b", re.I)
+DENIED_ACTION = re.compile(r"\b(?:do not|cannot|never|not) (?:hereby )?(?:authori[sz]e|permit|approve|compare|evaluate)\b", re.I)
+STUDY_ACTION = re.compile(r"\b(?:simulat\w*|compar\w*|evaluat\w*|study|analysis|starts?|launch\w*|runs?)\b", re.I)
+
+
+def _nonoperative(text):
+    if REQUEST.search(text):
+        return True
+    if AWAITING.search(text) or DENIED_ACTION.search(text):
+        return not _use_restriction(text)
+    return False
+
+
+def _use_hold(text):
+    return re.search(rf"\b(?:{RESTRICTED_USES})\b", text, re.I) and re.search(rf"\b(?:{DENIAL})\b", text, re.I)
+
+
+def _use_restriction(text):
+    action = re.split(r"\b(?:pending|until|before|after|subject to|for (?:this|the) study)\b", text, maxsplit=1, flags=re.I)[0]
+    return _use_hold(action) and not STUDY_ACTION.search(action)
+
+
+def _unrecognized_control(text):
+    if re.search(r"\b(?:until further|may (?:not )?proceed|must cease|work stoppage|cease work|embargo|moratorium)\b", text, re.I):
+        return not _independent(text)
+    if re.search(r"\b(?:shall|must|may) not exceed\b", text, re.I):
+        return not re.search(r"\b(?:export|injection|starts?|simulations?|launches|runs?)\b", text, re.I)
+    if re.search(r"\b(?:rating|maximum|minimum|limit|cap)\b.*\d", text, re.I):
+        return not re.search(r"\b(?:export|injection|controller|apparent|terminal|capacity|starts?|simulations?|launches|runs?|budget)\b", text, re.I)
+    if not re.search(r"\b(?:prohibit\w*|forbid\w*|not (?:allowed|permitted)|must not|shall not|do not|never)\b", text, re.I):
+        return False
+    known = rf"{RESTRICTED_USES}|change\w*|substitut\w*|replac\w*|rewir\w*|simulat\w*|starts?|launch\w*|runs?|export|injection|recover\w*"
+    return not re.search(rf"\b(?:{known})\b", text, re.I)
 
 
 def _whole_study(text):
@@ -271,32 +523,60 @@ def _whole_study(text):
 
 
 def _independent(text):
-    return re.fullmatch(rf"(?:(?:we|i|(?:the )?owner) )?(?:authori[sz]es? )?(?:compare|evaluate|comparison (?:is )?"
-                        rf"(?:authori[sz]ed|permitted|approved))\b[^;]*?\s+{INDEPENDENT}(?: (?:for|because of) .+)?", text, re.I)
+    if not re.search(INDEPENDENT, text, re.I):
+        return False
+    positive = r"(?:compare|evaluate|assess)\b|(?:compar\w*|evaluat\w*|study|analysis|allocation|revision)\b.*\b(?:authori[sz]ed|permitted|approved|allowed|may proceed)"
+    return re.search(rf"\b(?:{positive}|(?:authori[sz]e[sd]?|permit[s]?|approve[sd]?|allow[s]?)\b.*\b(?:compar\w*|study|analysis|revision|allocation))\b", text, re.I)
 
 
-def _owner_clause(token):
+def _study_clause(token):
     text = token.value
-    if re.fullmatch(rf"{LIMIT}\s+\d+\s+{RUNS}", text, re.I):
-        return "start limit", token
-    if match := re.fullmatch(rf"(?:(?:we |i )?(?:allow|authori[sz]e) |(?:the )?budget (?:is |allows? )?)?"
-                             rf"(?:{LIMIT} )?(\d+) {RUNS}(?: (?:maximum|in total|are (?:allowed|authori[sz]ed)))?", text, re.I):
-        return _natural("start limit", token, match[1])
-    if match := re.fullmatch(r"(?:maximi[sz]e|rank (?:options )?by|optimise for|optimize for)\s+(.+)", text, re.I):
+    if re.search(r"\b(?:uncertainty|tolerance)\b", text, re.I) and re.search(r"\b(?:certificate|certification)\b", text, re.I):
+        return "study terms", token
+    match = re.fullmatch(r"(?:maximi[sz]e|rank (?:options )?by|optimise for|optimize for)\s+(.+)", text, re.I)
+    if match and key(match[1]) in OBJECTIVES:
         return _natural("objective", token, match[1])
     if match := re.fullmatch(r"(?:use |take )?(?:(?:option|candidate) )?([\w.-]+) (?:as|is) (?:the )?"
                              r"(?:reference|baseline)(?: option| candidate| design)?", text, re.I):
         return _natural("reference candidate", token, match[1])
     if _whole_study(text):
         return "whole study restriction", token
-    if match := re.fullmatch(r"(?:planes? )?([\w.-]+(?:,\s*[\w.-]+| and [\w.-]+)*) (?:is |are )?(?:for )?(?:sensitivity|study|analysis)[ -]only", text, re.I):
+    if match := re.fullmatch(r"(?:(?:planes?|sections?) )?([\w.-]+(?:,\s*[\w.-]+| and [\w.-]+)*) (?:is |are )?(?:for )?(?:sensitivity|study|analysis)[ -]only", text, re.I):
         return _natural("study only planes", token, match[1])
-    if _independent(text) and re.match(r"comparison\b", text, re.I):
-        return "zero loss comparison basis", token
-    if match := re.fullmatch(r"(?:study|sensitivity|analysis)[ -]only (?:for )?planes? (.+)", text, re.I):
+    if match := re.fullmatch(r"(?:study|sensitivity|analysis)[ -]only (?:for )?(?:planes?|sections?) (.+)", text, re.I):
         return _natural("study only planes", token, match[1])
+    if _prose_terms(text):
+        return "study terms", token
     if match := re.fullmatch(r"(?:(?:tie |decision )?tolerance|uncertainty) (?:of |is )?(.+)", text, re.I):
         return clause(*_natural("tolerance", token, match[1]))
+    return None
+
+
+def _owner_clause(token):
+    text = token.value
+    if re.search(REVIEW, text, re.I):
+        return "operative instruction", token
+    if RECOVERY.search(text):
+        return "operative restriction", token
+    if _independent(text):
+        return "operative instruction", token
+    if re.search(INDEPENDENT, text, re.I):
+        return "owner context", token
+    if _use_hold(text):
+        return "operative restriction", token
+    if re.match(rf"^(?:and )?{CODE}\s*\(", text, re.I):
+        return "owner context", token
+    if re.search(r"\b(?:compare|evaluate|reconstruct|revise|instructs?|"
+                 r"authori[sz]es? (?:an? |the )?(?:comparison|revision|design|study|analysis|reconstruction))\b", text, re.I):
+        return "operative instruction", token
+    if re.match(r"^(?:design|simulate|assess|model|verify|review)\b", text, re.I) and not re.match(r"design options\b", text, re.I):
+        return "operative instruction", token
+    if result := _study_clause(token):
+        return result
+    if re.search(r"\b(?:authori[sz]es?|(?:comparison|study) is authori[sz]ed)\b", text, re.I):
+        return "operative instruction", token
+    if re.search(rf"\b{ONLY}\b", text, re.I) or _positive_analysis(text):
+        return "operative restriction", token
     if result := _labelled(token):
         return result
     return _instruction(token)
@@ -304,9 +584,16 @@ def _owner_clause(token):
 
 def _instruction(token):
     text = token.value
+    if re.match(r"^use [\w.-]+ as (?:the )?reference (?:option|candidate)\b|"
+                r"^for [\w.-]+ (?:add|transfer|disconnect|isolate)\b", text, re.I):
+        return "operative instruction", token
+    if re.fullmatch(r"(?:this )?letter covers (?:the )?\w+ scope only|neither allowance can be carried to the other study|"
+                    r"[\w.-]+ keeps (?:the )?(?:entire )?installed plant in service and entails no new purchase|"
+                    r"we need a firm replacement quote before committing funds", text, re.I):
+        return "operative restriction", token
     if re.match(REVIEW, text, re.I):
         return "operative instruction", token
-    if re.match(r"^(?:(?:we|i|(?:the )?owner) )?(?:hereby )?(?:authori[sz]e[sd]?|approve[sd]?|instructs?|compare|"
+    if re.match(r"^(?:(?:we|i|(?:the )?owner) )?(?:hereby )?(?:authori[sz]es?|approves?|instructs?|compare|"
                 r"evaluate|assess|study|design|reconstruct|revise|replace|substitute|change|adjust|set|simulate|model|review|verify|"
                 r"increase|decrease|reduce|raise|lower|rotate|move|vary)\b", text, re.I):
         return "operative instruction", token
@@ -315,6 +602,11 @@ def _instruction(token):
         return "operative instruction", token
     if re.match(r"^(?:keep|retain|preserve|lock(?:ed)?|freeze|do not|must not|never|no|prohibit(?:ed)?|forbid|only|leave)\b", text, re.I):
         return "operative restriction", token
+    disclosure = re.match(r"^(?:report|disclose|show|list|(?:this|it) is not)\b", text, re.I)
+    if disclosure and any(re.search(pattern, text, re.I) for pattern in TARGETS.values()):
+        return "owner context", token
+    if CONTEXT.search(text) and not re.search(r"\b(?:maximum|minimum|rating|rated|must|shall|limit)\b", text, re.I):
+        return "owner context", token
     return "", token
 
 
@@ -383,11 +675,8 @@ def _check_party(name, value, roles):
 def _affirmed(entries, roles, heading):
     affirmed, description = _heading(heading, roles) or (False, "")
     signers = {}
-    if inline := re.search(r"(?:^| )(signed by|issued by|by) (.+)$", description):
-        _check_party(inline[1], inline[2], roles)
-        if inline[1] != "by":
-            signers[inline[1]] = inline[2]
-            affirmed = True
+    if inline := re.search(r"(?:^| )by (.+)$", description):
+        _check_party("by", inline[1], roles)
     for name, token in entries:
         if name in SIGNATURE | ISSUER:
             _check_party(name, token.key, roles)
@@ -430,29 +719,32 @@ def _instrument_title(entries, roles):
 def _proof(entries, roles):
     project = one(entries, PROJECT, required=True)
     heading, proof = _instrument_title(entries, roles)
+    require(not any(re.search(r"\b(?:superseded by|obsolete revision)\b", token.key) for _, token in entries),
+            "superseded or obsolete revision: supply the current instrument")
     require(not UNSAFE.search(heading) and not any(UNSAFE.search(token.key) for name, token in entries
-                                                  if name not in INSTRUCTION - ACTION),
-            "unissued or revoked instrument")
-    require(not re.search(r"\b(?:proposal|proposed|preliminary|application|request|copy|copied|example)\b", heading),
+                                                  if name not in INSTRUCTION - ACTION and not _use_hold(token.value)),
+            "unissued or revoked instrument: check signature, unsigned draft or invalid status")
+    require(not re.search(r"\b(?:proposal|proposed(?! (?:changes|layouts|options|designs)\b)|preliminary|application|request|copy|copied|example)\b", heading),
             "proposal is not an issuing instrument")
     for name, token in entries:
-        if name in ACTION:
-            require(not re.search(r"^(?:(?:we|i|the owner) )?(?:request|seek|propose|apply for|await)\b|"
-                                  r"\b(?:subject to|awaiting|pending|requires?) (?:owner |utility )?(?:approval|consent)\b",
-                                  token.value, re.I), "a request is not an operative decision at " + token.locator)
+        if name in INSTRUCTION | {"owner context", "study terms", "grid statement", ""}:
+            require(not _nonoperative(token.value), "a request is not an operative decision at " + token.locator)
     _instrument_details(entries)
     _affirmed(entries, roles, heading)
-    evidence = DETAILS | REVISION | {"date", "document id"}
+    evidence = DETAILS | REVISION | {"date", "document id", "site", "site name"}
     return cited(proof, project, *(token for name, token in entries if name in evidence and token is not proof))
 
 
 def _instrument(book, entries, roles, fields):
-    entries = tuple(clause(name, token) for name, token in entries)
+    if roles == OWNER:
+        entries = tuple(_identity(_owner_entries(entries)))
     validate_scope(entries, book.project)
     revision = one(entries, REVISION)
-    require(not revision or revision.value == book.source.revision, "revision differs from document")
+    require(not revision or book.source.revision in {"unversioned", revision.value}, "revision differs from document")
     proof = _proof(entries, roles)
-    reject_unknown(book, entries, fields, {proof.key})
+    reject_unknown(book, entries, fields | {"site", "site name"}, {proof.key})
+    if site := one(entries, {"site", "site name"}):
+        book.add(cited(site, proof), "site", site.value, "declared", "project", book.project, "project")
     return entries, proof
 
 
@@ -464,7 +756,6 @@ def _setting(name, token):
     require(value >= 0 and (match[2] != "%" or value <= 100), "invalid grid setting")
 
 
-ISO = r"\d{4}-\d{2}-\d{2}"
 DATES = rf"(?:from )?({ISO})\s*(?:to|through|until|–|—|/|\.\.|-)\s*({ISO})"
 
 
@@ -484,7 +775,19 @@ def _grid_sections(entries):
     cuts = [0, *heads[1:], len(local)]
     for start, end in zip(cuts, cuts[1:]):
         section = local[start:end]
-        yield _grid_role(section), shared + section
+        expanded = []
+        for name, token in _identity(shared + section):
+            if name == "grid statement":
+                expanded.extend(_grid_statement(token))
+            elif name == "permit reference tail":
+                if expanded and expanded[-1][0] == "supersedes" and re.search(r"\brev$", expanded[-1][1].value, re.I):
+                    label, head = expanded.pop()
+                    expanded.append((label, cited(head.part(head.value + ". " + token.value), head, token)))
+                else:
+                    expanded.append(("unrecognized grid statement", token))
+            else:
+                expanded.append((name, token))
+        yield _grid_role(section), tuple(expanded)
 
 
 def _meter_period(entries):
@@ -586,29 +889,53 @@ def _decision_identity(entries):
     return one(entries, IDENTITIES) or one(entries, {"document id"})
 
 
+def _decision_date(entries):
+    issued = one(entries, ISSUE_DATES | DOCUMENT_DATES | {"date"}) or one(entries, SIGN_DATES)
+    return issued.value if issued else None
+
+
 def _precedence(entries, earlier):
-    dates = ISSUE_DATES | DOCUMENT_DATES | {"date"}
-    current = one(entries, dates)
-    prior = one(earlier, dates)
-    require(not (current and prior) or current.value >= prior.value, "correction predates superseded permit")
+    current, prior = _decision_date(entries), _decision_date(earlier)
+    require(not prior or current and current >= prior, "correction predates superseded permit or lacks issue date")
     issuer, previous = _issuer_identity(entries), _issuer_identity(earlier)
-    require(issuer == previous, "correction issuer differs from superseded permit; identify the same utility")
+    require(issuer and issuer == previous, "correction issuer differs from superseded permit; identify the same utility")
 
 
-def _correction(book, entries, previous, instruments):
-    match = re.fullmatch(r"(?:(?:utility |grid )?(?:permit|approval|decision)\s+)?([\w.-]+),?\s+"
-                         r"(?:revision|rev\.?)\s+([\w.-]+)(?:,?\s+(?:for )?(export limit|export cap|injection limit|"
-                         r"approved (?:ac )?capacity)(?: only)?)?", previous.value, re.I)
-    targets = instruments.get((book.project, match[1], match[2]) if match else None, [])
-    require(len(targets) == 1 and book is not targets[0][0],
-            "ambiguous superseded permit at " + book.source.source_id + ":" + previous.locator)
-    target, earlier = targets[0]
-    _precedence(entries, earlier)
+def _matches_permit(book, entries, scope, reference):
+    identity = _decision_identity(entries)
+    if book.project != scope or not identity or identity.value != reference["id"]:
+        return False
+    revision = one(entries, REVISION)
+    actual = revision.value if revision else book.source.revision
+    if reference["revision"] and reference["revision"] != actual:
+        return False
+    return not reference["date"] or reference["date"] == _decision_date(entries)
+
+
+def _correction(book, entries, previous, decisions):
+    match = PERMIT_REFERENCE.fullmatch(previous.value)
+    error = "ambiguous superseded permit at " + book.source.source_id + ":" + previous.locator
+    require(match, error)
+    if match["date"]:
+        prior = date.fromisoformat(match["date"]).isoformat()
+        current = _decision_date(entries)
+        require(current and current >= prior, "correction predates cited issue or lacks issue date at " + previous.locator)
+    targets = [(other, section) for other, section in decisions
+               if _matches_permit(other, section, book.project, match)]
     replacements = _approval_facts(book, entries)
-    if match[3]:
-        field = "approved_capacity" if key(match[3]) in APPROVAL else "export_limit"
+    if match["claim"]:
+        field = "approved_capacity" if key(match["claim"]) in APPROVAL else "export_limit"
         replacements = tuple(fact for fact in replacements if fact.field == field)
     require(replacements and not book.diagnostics, "incomplete grid correction")
+    if not targets:
+        signed = any(name in SIGNATURE - {"issued by", "signatory", "signed for"} or not name and token.key.startswith("signed ")
+                     for name, token in entries)
+        dated = one(entries, ISSUE_DATES | DOCUMENT_DATES | {"date"})
+        require(len(decisions) == 1 and (signed or dated), error)
+        return
+    require(len(targets) == 1 and book is not targets[0][0], error)
+    target, earlier = targets[0]
+    _precedence(entries, earlier)
     for replacement in replacements:
         matching = [fact for fact in _approval_facts(target, earlier) if fact.context == replacement.context]
         require(matching, "no matching superseded approval for " + replacement.field + " at " + previous.locator)
@@ -619,17 +946,12 @@ def _correction(book, entries, previous, instruments):
 def corrections(permits):
     decisions = [(book, section) for book, entries in permits for roles, section in _grid_sections(entries)
                  if roles == UTILITY]
-    instruments = {}
-    for book, entries in decisions:
-        identity = _decision_identity(entries)
-        if identity:
-            instruments.setdefault((book.project, identity.value, book.source.revision), []).append((book, entries))
     replaced = {}
     for book, entries in decisions:
         previous = one(entries, {"supersedes"})
         if not previous:
             continue
-        for target, replacement in _correction(book, entries, previous, instruments):
+        for target, replacement in _correction(book, entries, previous, decisions):
             require(target not in replaced, "competing grid corrections")
             replaced[target] = replacement
     for target in replaced:
@@ -642,7 +964,76 @@ def corrections(permits):
         book.facts[:] = [fact for fact in book.facts if fact.fact_id not in replaced]
 
 
+PERCENT = r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*(?:%|percent\b|fraction\b|p\.u\.)"
+VALUE_LINK = r"\s*(?:(?:is|of|at|to|equals?|as of)\s+|[:=]\s*)?"
+RATES = {
+    "discount rate": r"(?:real |annual )?discount(?:ing)?(?: rate)?",
+    "degradation": r"(?:annual )?(?:energy |output |module )?degradation(?: rate)?",
+    "tariff escalation": r"(?:annual )?tariff (?:escalation|growth|escalator)",
+    "opex escalation": r"(?:annual )?(?:opex|operating costs?) (?:escalation|growth|escalator)",
+}
+TARGETS = {
+    "incremental npv": r"(?:incremental )?(?:npv|net present value)|discounted incremental value",
+    "year 1 revenue": r"(?:first[ -]year|year[ -]?(?:1|one)) (?:net )?(?:revenue|settlement)",
+    "e grid": r"(?:annual )?e[ _-]grid|energy[ -]only|(?:annual |signed |net |exported )+(?:grid )?energy|grid energy",
+}
+RANKING = (r"\b(?:maximi[sz]e|(?:rank|select)(?: (?:the )?(?:options|alternatives|candidates))? by|optimi[sz]e for|"
+           r"(?:objective|criterion)(?: is| of)?|(?:evaluate|compare)\b[^;.!?]*?\b(?:on|by))"
+           r"(?:\s*[:=]\s*|\s+)(?:the )?(?:highest )?")
+HORIZON = re.compile(r"\b(\d+)[ -]years? (?:horizon|study|analysis|valuation|npv|cash[ -]?flows?|period|lifetime)\b|"
+                     r"\b(?:horizon|study period|analysis period|lifetime|over) (?:of |is )?(?:a )?(\d+)[ -]years?\b"
+                     r"(?! (?:of )?(?:histor\w*|warranty|age|delivery|service|operation)\b)", re.I)
+UNCERTAINTY = r"(?:tie |decision )?(?:uncertainty|tolerance|threshold|band)"
+ABSOLUTE = r"(?:[A-Z]{3}\s+[\d,.]+|[\d,.]+\s*(?:[kM]?Wh|[A-Z]{3}))\b"
+
+
+def _ranking_terms(text):
+    negated = r"\b(?:not|no|without) (?:an? )?$"
+    for name, pattern in TARGETS.items():
+        for match in re.finditer(rf"{RANKING}(?:{pattern})\b(?! degradation)", text, re.I):
+            if not re.search(negated, text[:match.start()], re.I):
+                yield "objective", name
+    for match in re.finditer(r"\benergy[ -]only (?:comparison|study)\b", text, re.I):
+        if not re.search(negated, text[:match.start()], re.I):
+            yield "objective", "e grid"
+
+
+def _horizons(text):
+    for match in HORIZON.finditer(text):
+        if match[0].lower().startswith("over "):
+            clause = re.split(r"[,;.]|\b(?:evaluate|compare|calculate|discount|value|model)\b", text[:match.start()], flags=re.I)[-1]
+            clause = re.sub(r"\b\d+[ -]year warranty\b", "", clause, flags=re.I)
+            if re.search(r"\b(?:histor\w*|warranty|age|delivery|delivered|service)\b", clause, re.I):
+                continue
+        yield "study years", match[1] or match[2]
+
+
+def _prose_terms(text):
+    terms = list(_ranking_terms(text))
+    for name, rate in RATES.items():
+        pattern = rf"\b{rate}\b{VALUE_LINK}({PERCENT})|({PERCENT})\s+(?:annual )?{rate}\b"
+        for match in re.finditer(pattern, text, re.I):
+            terms.append((name, match[1] or match[2]))
+    for match in re.finditer(rf"\b(?:valuation(?: date)?|value(?:d)? (?:as of|on)|base date){VALUE_LINK}({ISO})", text, re.I):
+        terms.append(("valuation date", match[1]))
+    terms.extend(_horizons(text))
+    if re.search(UNCERTAINTY, text, re.I):
+        for name, numeric in (("relative", PERCENT), ("absolute", ABSOLUTE)):
+            pattern = rf"\b(?:{name}(?: {UNCERTAINTY})?|{UNCERTAINTY}(?: (?:is )?{name})?){VALUE_LINK}(?:±|\+/-)?\s*({numeric})|({numeric})\s+(?:{name}|{UNCERTAINTY})\b"
+            for match in re.finditer(pattern, text, re.I):
+                terms.append((name + " tolerance", match[1] or match[2]))
+    starts = re.findall(rf"\b({COUNT})\s+{RUNS}\b", text, re.I)
+    total = re.search(rf"\b({COUNT})\s+(?:{RUNS}\s+)?(?:in total|total|overall|combined)\b", text, re.I)
+    if starts and total:
+        starts = [total[1]]
+    terms.extend(("start limit", str(WORDS.index(value.lower())) if value.lower() in WORDS else value) for value in starts)
+    return tuple(dict.fromkeys(terms))
+
+
 def _count(token, suffix):
+    if match := re.fullmatch(rf"(?:{LIMIT}\s+)?({COUNT})\s+{suffix}(?: in total| maximum)?", token.value, re.I):
+        if match[1].casefold() in WORDS:
+            return WORDS.index(match[1].casefold())
     match = re.fullmatch(rf"(?:{LIMIT}\s+)?(\d+)(?:\s+{suffix})?(?: in total| maximum)?", token.value, re.I)
     require(match, "expected integer " + suffix)
     return int(match[1])
@@ -664,11 +1055,14 @@ def _term(book, name, token, objective):
     if name in STARTS:
         if name == "budget":
             require(re.search(rf"\b{RUNS}$", token.value, re.I), "specify starts in budget")
+        if "native" in name and token.key in WORDS:
+            return "start_limit", WORDS.index(token.key)
         return "start_limit", _count(token, RUNS)
     if name in REFERENCE:
         return "reference_candidate", identifier(re.sub(r"^(?:option|candidate|alternative) ", "", token.value, flags=re.I))
     if name in ZERO:
         reason = re.sub(INDEPENDENT, "", token.value, flags=re.I)
+        require(not RECOVERY.search(reason), "a recovered-loss claim is not independent zero-loss authority")
         require(token.key not in MISSING_SIGNER and not re.search(
             r"\b(?:no|not|none|without permission|never|prohibited|forbidden|false|n/a|tbd|only if|conditional|provided that|"
             r"subject to|unless|if|requires? (?:observed|positive)|(?:reduce|avoid|mitigate|recover) (?:inverter )?(?:clipping|losses))\b",
@@ -698,8 +1092,9 @@ def _term(book, name, token, objective):
 
 
 def _subjects_list(token):
-    values = re.split(r"\s*[,;|]\s*(?:and\s+)?|\s+(?:and|versus|vs\.?|against|with)\s+", token.value, flags=re.I)
-    subjects = [identifier(re.sub(r"^(?:planes?|options?|candidates?|alternatives?|designs?)\s+", "", item, flags=re.I))
+    text = re.sub(r"\s*\([^()]*\)", "", token.value)
+    values = re.split(r"\s*[,;|]\s*(?:and\s+)?|\s+(?:and|versus|vs\.?|against|with|relative to)\s+", text, flags=re.I)
+    subjects = [identifier(re.sub(r"^(?:planes?|sections?|options?|candidates?|alternatives?|designs?)\s+", "", item, flags=re.I))
                 for item in values]
     require(not any(key(item) in MISSING_SIGNER | {"all", "true"} for item in subjects), "name explicit subjects")
     require(len(set(subjects)) == len(subjects), "duplicate named subjects")
@@ -729,7 +1124,7 @@ def _instruction_text(name, token, fragment):
     value = token.value
     if fragment.startswith(value + "."):
         value += "."
-    return value if name in PRIMARY | {"operative restriction"} else label + value
+    return value if name in PRIMARY | {"operative restriction", "owner context"} else label + value
 
 
 def _operative(entries, text):
@@ -737,13 +1132,13 @@ def _operative(entries, text):
     previous = None
     result = ""
     for name, token in entries:
-        if name not in INSTRUCTION:
+        if name not in INSTRUCTION | {"owner context"}:
             continue
         location = re.match(r"line:(\d+)(?::char:(\d+))?", token.locator)
         line = int(location[1]) if location else None
         fragment = lines[line - 1][int(location[2] or 1) - 1:] if line and line <= len(lines) else ""
         if result:
-            result += "; " if line and line == previous and name == "operative restriction" else "\n"
+            result += "; " if line and line == previous and name == "operative restriction" and not result.endswith(".") else "\n"
         result += _instruction_text(name, token, fragment)
         previous = line
     return result
@@ -754,66 +1149,141 @@ def _launch_restriction(book, entries, evidence):
         limits = [token for name, token in entries if name in STARTS]
         if not limits:
             book.add(evidence, "start_limit", 0, "approved", "project", book.project, "project")
-        elif any(not re.fullmatch(rf"(?:{LIMIT} )?0(?: {RUNS})?", token.value, re.I) for token in limits):
+        elif any(not re.fullmatch(rf"(?:{LIMIT} )?(?:0|zero)(?: {RUNS})?", token.value, re.I) for token in limits):
             book.issue(evidence, "document-only review conflicts with a nonzero start budget")
     elif re.search(NO_STARTS, evidence.value, re.I):
         book.issue(evidence, "prohibited owner action")
 
 
 def _authorize(book, entries, proof, text):
-    clauses = [token for name, token in entries if name in INSTRUCTION]
-    if any(name in ACTION for name, token in entries):
+    clauses = [token for name, token in entries if name in INSTRUCTION | {"owner context"}]
+    if _heading(_title(proof), MEMOS):
+        if not any(name in ZERO for name, token in entries):
+            book.issue(proof, "missing affirmative independent zero-loss basis")
+        return
+    if any(name in ACTION and _affirmative(token) for name, token in entries):
         operative = _operative(entries, text)
         evidence = cited(clauses[0].part(operative), proof, *clauses[1:])
         _launch_restriction(book, entries, evidence)
-        if re.search(r"\b(?:unless|subject to|conditional on|provided that|pending approval)\b", operative, re.I):
+        conditional = r"\b(?:unless|subject to|conditional on|provided that|pending approval)\b"
+        if any(re.search(conditional, token.value, re.I) and not _use_restriction(token.value) for token in clauses):
             book.issue(evidence, "clarify conditional owner instruction before acting")
-        if re.search(rf"\b{ONLY}\b", operative, re.I) and not any(name in STUDY_ONLY for name, token in entries):
+        if _study_permission(operative) and not any(name in STUDY_ONLY for name, token in entries):
             _restricted_scope(book, evidence)
         book.add(evidence, "authorization", operative, "approved", "project", book.project, "project")
     elif not any(name in ZERO | STUDY_ONLY for name, token in entries):
         book.issue(proof, "missing operative owner instruction")
 
 
+def _affirmative(token):
+    return not re.match(r"^(?:signed|issued|dated|approved on|not|no|do not|never|prohibit|forbid)\b", token.value, re.I)
+
+
+def _positive_analysis(text):
+    positive = re.search(r"\b(?:permit\w*|authori[sz]\w*|allow\w*|may)\b", text, re.I)
+    activity = re.search(r"\b(?:sensitivity|simulation|analysis|simulate|analyse|analyze)\b", text, re.I)
+    return positive and activity
+
+
+def _study_permission(text):
+    return re.search(rf"\b{ONLY}\b", text, re.I) or _positive_analysis(text) and _use_hold(text)
+
+
 def _restricted_scope(book, evidence):
-    match = re.search(rf"\bplanes? ([\w.-]+(?:(?:,\s*| and )[\w.-]+)*) (?:is |are )?(?:for )?{ONLY}\b", evidence.value, re.I)
-    whole = re.search(r"\b(?:whole|entire) (?:study|comparison)\b", evidence.value, re.I)
+    relevant = [part for part in re.split(r"[;\n]|\.(?=\s)", evidence.value)
+                if re.search(r"\b(?:sensitivity|analysis|simulation|study[ -]only|model[l]?ing[ -]only)\b", part, re.I)]
+    text = " ".join(relevant)
+    match = re.search(rf"\b(?:planes?|sections?) ({CODE}(?:(?:,\s*(?:and )?| and )(?:section |plane )?{CODE})*)", text, re.I)
+    whole = re.search(r"\b(?:whole|entire) (?:study|comparison)\b", text, re.I)
     if match and not whole:
         _subjects(book, "study only planes", cited(evidence.part(match[1]), evidence))
-    elif not whole and re.search(r"\bplanes?\b", evidence.value, re.I):
+    elif not whole and re.search(r"\b(?:planes?|sections?)\b", text, re.I):
         book.issue(evidence, "identify study-only planes or specify the entire study")
     else:
         book.add(evidence, "study_only_authority", evidence.value, "study_only", "plane", book.project, "project")
 
 
 def _comparison(token):
-    text = re.sub(rf",?\s+{INDEPENDENT}(?: (?:for|because of) .+)?$", "", token.value, flags=re.I)
-    text = re.sub(rf"\s+(?:for )?{ONLY}$", "", text, flags=re.I)
-    option = r"(?:(?:candidate|option|alternative|design) )?[\w.-]+"
-    match = re.fullmatch(r"(?:(?:we|i|(?:the )?owner) )?(?:hereby )?(?:(?:authori[sz]es?|approves?) (?:the )?comparison of |compare |evaluate |assess )"
-                         r"(?:the )?(?:named |proposed )?(?:(?:candidates?|options?|alternatives?|designs?) )?"
-                         rf"({option}(?:(?:,\s*(?:and )?| (?:and|versus|vs\.?|against|with) ){option})+)", text, re.I)
+    text = re.sub(r"\s*\([^()]*\)", "", token.value)
+    comparison = re.search(rf" (?:against|relative to) (?:the )?(?:retained baseline |reference candidate )?({CODE})$", text, re.I)
+    if comparison and re.search(rf"(?<![\w.-]){re.escape(comparison[1])}(?![\w.-])", text[:comparison.start()]):
+        text = text[:comparison.start()]
+    text = re.sub(r"\b(?:the )?retained baseline (?=\w)", "", text, flags=re.I)
+    option = rf"(?:(?:candidate|option|alternative|design) )?{CODE}"
+    match = re.search(r"\b(?:comparison of|compare|evaluate|assess)\s+(?:the )?(?:named |proposed )?"
+                      r"(?:(?:candidates?|options?|alternatives?|designs?)\s*:?\s+)?"
+                      rf"({option}(?:(?:,\s*(?:and )?| (?:and|versus|vs\.?|against|relative to|with) ){option})+)"
+                      r"(?=$|[.,;]|\s+(?:for|by|on|in|with|using|to|at|as|over|regardless|even|independent\w*|under|only)\b)", text, re.I)
     if match:
         return cited(token.part(match[1]), token)
     return None
 
 
+def _owner_entries(entries):
+    result = []
+    for name, token in entries:
+        name, token = clause(name, token)
+        if result and name == "owner context" and re.match(rf"^(?:and )?{CODE}\s*\(", token.value, re.I):
+            previous, part = result[-1]
+            if previous in PRIMARY | OPTIONS and part.value.endswith(","):
+                result[-1] = previous, cited(part.part(part.value + " " + token.value), part, token)
+                continue
+        if name == "objective":
+            target = re.sub(r"^(?:maximi[sz]e|highest|rank by) ", "", token.key)
+            target = re.sub(r"\s*\((?:energy only|e grid)\)$", "", target)
+            if target in OBJECTIVES:
+                token = cited(token.part(OBJECTIVES[target]), token)
+        result.append((name, token))
+    return result
+
+
+def _basis_terms(entries):
+    instructions = [token for name, token in entries if name in INSTRUCTION | ZERO | {"owner context"}]
+    for token in instructions:
+        if RECOVERY.search(token.value) and not re.search(r"\b(?:no|not|never|without|prohibited|forbidden)\b", token.value, re.I):
+            yield "invalid recovery claim", token
+            return
+    for name, token in entries:
+        if name in ZERO or name in INSTRUCTION and _independent(token.value):
+            yield "zero loss comparison basis", token
+        elif name == "owner context" and re.search(INDEPENDENT, token.value, re.I):
+            actions = [part for label, part in entries if label in ACTION and _affirmative(part)]
+            if len(actions) == 1:
+                combined = actions[0].part(actions[0].value + ". " + token.value)
+                if _independent(combined.value):
+                    yield "zero loss comparison basis", cited(combined, actions[0], token)
+
+
 def _owner_terms(entries):
     for name, token in entries:
+        if name in ZERO:
+            continue
         yield name, token
-        if name in PRIMARY and _independent(token.value):
-            yield "zero loss comparison basis", token
+        if name in OPTIONS and "(" in token.value:
+            yield "owner context", token
+        if name not in INSTRUCTION | {"study terms", "owner context"}:
+            continue
+        for term, value in _prose_terms(token.value):
+            yield _natural(term, token, OBJECTIVES[value] if term == "objective" else value)
+        if reference := re.search(rf"\b(?:use |using (?:the )?(?:installed )?)?({CODE}) (?:as|is) (?:the |our )?(?:retained baseline|reference (?:candidate|option))\b", token.value, re.I):
+            yield _natural("reference candidate", token, reference[1])
+        elif reference := re.search(rf"\b(?:against|relative to|retained baseline|reference (?:candidate|option) is) (?:the )?(?:retained baseline |reference candidate |option |candidate )?({CODE})", token.value, re.I):
+            yield _natural("reference candidate", token, reference[1])
+    yield from _basis_terms(entries)
 
 
 def _candidate_sets(book, entries):
     named = set()
     comparisons = []
+    baseline = None
     for name, token in entries:
         try:
             if name in OPTIONS:
                 named.update(_subjects_list(token))
             elif name in PRIMARY and (comparison := _comparison(token)):
                 comparisons.append((comparison, set(_subjects_list(comparison))))
+            if name in OPTIONS | PRIMARY and (match := re.search(r"\bbase\b", token.value, re.I)):
+                baseline = _natural("reference candidate", token, match[0])
         except ValueError as error:
             book.issue(token, str(error))
     if any(name in {"alternatives", "alternative", "authorized alternatives", "approved alternatives"} for name, token in entries):
@@ -827,17 +1297,23 @@ def _candidate_sets(book, entries):
         elif not named:
             named = subjects
             yield "candidates", token
+    if baseline and baseline[1].value in named and not any(name in REFERENCE for name, token in entries):
+        yield baseline
 
 
 def owner(book, entries, text):
     entries, proof = _instrument(book, entries, OWNER, OWNER_FIELDS)
+    entries = tuple(_owner_terms(entries))
     _authorize(book, entries, proof, text)
     target = one(entries, {"objective"})
     objective = OBJECTIVES.get(re.sub(r"^(?:maximi[sz]e|highest|rank by) ", "", target.key)) if target else None
-    for name, token in (*_owner_terms(entries), *_candidate_sets(book, entries)):
+    candidates = () if _heading(_title(proof), MEMOS) else _candidate_sets(book, entries)
+    for name, token in (*entries, *candidates):
         evidence = cited(token, proof)
         try:
-            if name in OPTIONS | STUDY_ONLY:
+            if name == "invalid recovery claim":
+                book.issue(token, "recovered-loss claims are not an independent comparison basis")
+            elif name in OPTIONS | STUDY_ONLY:
                 _subjects(book, name, evidence)
             elif term := _term(book, name, evidence, objective):
                 book.add(evidence, *term, "approved", "project", book.project, "project")
@@ -860,6 +1336,8 @@ def _equipment_veto(instruction, candidate):
 
 def replacements(facts):
     facts = tuple(facts)
+    if not any(fact.field in {"candidate", "geometry"} for fact in facts):
+        return
     mandates = [fact.normalized for fact in facts if fact.field == "authorization"]
     for axis, field in offer_replacements(facts):
         if field == "equipment" and any(_equipment_veto(text, axis.removeprefix("candidate=")) for text in mandates):

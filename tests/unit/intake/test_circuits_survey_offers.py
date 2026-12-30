@@ -3,8 +3,9 @@ import json
 import unittest
 
 from pvsyst_auto import domain
-from pvsyst_auto.intake import circuits, commercial, offers, sheets, survey
+from pvsyst_auto.intake import circuits, commercial, equipment, offers, sheets, survey
 from pvsyst_auto.intake.tokens import Evidence, Token
+from pvsyst_auto.modeling.project import evidence_holds
 
 
 def evidence(text, name="schedule", revision="R3"):
@@ -88,6 +89,58 @@ class RegisterTests(unittest.TestCase):
                 book, groups = self.parse((self.header + self.first + self.second).replace(old, new), "design")
                 self.assertFalse(groups)
                 self.assertIn("line:4", book.diagnostics[0])
+
+    def test_conductor_alternatives_keep_both_faces_shared_tracker_and_fixed_endpoints(self):
+        header = ("DC string ID;Roof face;Module;Count;Inverter;Tracker;DC terminal ID;State;Cable ID;"
+                  "One-way route length [m];Conductor cross-section [mm²];Metal\n")
+        strings = ("Ibis;Orchard;Ion;11;Drive;MPPT-1;J4;active;RunA;18.5;4;Copper",
+                   "Gull;Orchard;Ion;11;Drive;MPPT-1;J5;active;RunB;20;4;Cu",
+                   "Swan;Canal;Ion;13;Drive;MPPT-2;J1;active;RunC;24;4;Cu")
+        installed = "The existing DC string register for project LakeWorks follows.\n" + header + "\n".join(strings)
+        original, ((axis, topology, members),) = self.parse(installed, "revision")
+        self.assertFalse(original.diagnostics)
+        self.assertEqual(axis, "project")
+        self.assertEqual({run.plane_id for run in topology.strings}, {"Orchard", "Canal"})
+        self.assertEqual({item.endpoint for item in members}, {("Ibis", "Drive", "1", "J4"),
+                         ("Gull", "Drive", "1", "J5"), ("Swan", "Drive", "2", "J1")})
+        self.assertEqual(len(selected(original, "installed_wiring")), 4)
+        rows = [option + ";" + row.replace(";4;", f";{area};")
+                for row in reversed(strings) for option, area in (("Slim", 4), ("Wide", 10))]
+        text = "Proposed DC string and conductor schedule on fixed routes\nOption;" + header.replace("mm²", "mm2")
+        proposal, groups = self.parse(text + "\n".join(rows), "revision")
+        self.assertFalse(proposal.diagnostics)
+        self.assertFalse(selected(proposal, "installed_wiring"))
+        self.assertEqual([axis for axis, plan, runs in groups], ["candidate=Slim", "candidate=Wide"])
+        for axis, plan, runs in groups:
+            self.assertEqual(plan.strings, topology.strings)
+            self.assertEqual({run.state for run in runs}, {"declared"})
+            for run, fixed in zip(runs, members, strict=True):
+                self.assertEqual(run.endpoint, fixed.endpoint)
+                area = 4 if axis == "candidate=Slim" else 10
+                self.assertEqual(run.conductor, circuits.Conductor("Cu", fixed.conductor.length_m, area, fixed.conductor.cable_id))
+        proposal.batch()
+
+    def test_heading_scope_cannot_reclassify_an_installed_register(self):
+        text = ("Proposed conductor schedule for option Foil\n"
+                "String,Face,Module,Count,Inverter,MPPT,Terminal,State,Cable ID,Length [m],Area [mm²],Metal\n"
+                "Strip1,North,Glass,17,West,2,PortB,active,W2,16,12,Aluminium")
+        book, ((axis, plan, (run,)),) = self.parse(text, "revision")
+        self.assertEqual((axis, run.conductor), ("candidate=Foil", circuits.Conductor("Al", 16, 12, "W2")))
+        self.assertIn("option Foil", selected(book, "total_quantity")[0].locator)
+        legacy = text.replace("Proposed conductor schedule for option Foil", "as_built_DC_string_schedule")
+        self.assertEqual(self.parse(legacy, "revision")[1][0][2][0].state, "energized")
+        unsafe, groups = self.parse(text.replace("for option Foil", "for option Foil. Do not bypass interlock"), "revision")
+        self.assertFalse(groups)
+        self.assertIn("unknown_material_clause", unsafe.diagnostics[0])
+        for change in (text.replace("Proposed", "As-built"), text.replace("active", "energized"),
+                       text.replace("String,", "Option,String,").replace("Strip1,", "Other,Strip1,")):
+            rejected, groups = self.parse(change, "revision")
+            self.assertTrue(rejected.diagnostics)
+            self.assertFalse(groups or rejected.facts)
+        with self.assertRaisesRegex(ValueError, "project_scope_mismatch"):
+            self.parse(text.replace("for option Foil", "for project Elsewhere"), "revision")
+        with self.assertRaisesRegex(ValueError, "signed purpose"):
+            self.parse(text, "as_built")
 
 
 class SurveyTests(unittest.TestCase):
@@ -308,14 +361,15 @@ RX-85,Cedar,Ridge,34600,-50,595,+5,Binding,1.25"""
         with self.assertRaisesRegex(ValueError, "period"):
             offers.amount(Token("1200 NZD", "line:1"), True)
 
-    def test_indicative_blanks_are_not_malformed_or_firm_for_either_objective(self):
+    def test_indicative_blanks_are_unpriced_not_malformed_or_firm(self):
         text = ("Option,Quote status,Whole plant CAPEX [GBP],Annual OPEX [GBP]\n"
                 "Ridge,Indicative,,\nCedar,Indicative,,")
         for objective in ("E_Grid", "incremental_npv"):
             signed = decision(objective)
             book = evidence(text)
             offers.offers(book, text, "Ridge", facts=signed)
-            self.assertFalse(book.diagnostics)
+            self.assertEqual(len(book.diagnostics), 0 if objective == "E_Grid" else 4)
+            self.assertTrue(all(issue.startswith("commercial: missing_value") for issue in book.diagnostics))
             self.assertEqual([fact.normalized for fact in book.facts], ["indicative", "indicative"])
             problems = list(offers.disputes(signed + book.facts))
             self.assertEqual(len(problems), 0 if objective == "E_Grid" else 2)
@@ -327,23 +381,111 @@ RX-85,Cedar,Ridge,34600,-50,595,+5,Binding,1.25"""
         self.assertEqual(len(book.diagnostics), 2)
         self.assertTrue(all("line:3" in message for message in book.diagnostics))
 
-    def test_delta_only_pricing_requires_a_matching_quoted_and_signed_basis(self):
+    def test_delta_only_pricing_uses_the_unique_signed_basis_even_when_not_repeated(self):
         signed = decision("incremental_npv")
         text = ("Option,Reference,Quote status,Whole plant CAPEX [GBP],Annual OPEX [GBP],"
                 "Delta CAPEX [GBP],Incremental annual OPEX [GBP]\nCedar,Ridge,Firm,,,-70,+3")
-        for quote in (text, text.replace("Ridge", "Ridge2"), text.replace("Ridge", ""),
-                      text.replace("Reference,", "").replace("Ridge,", "")):
+        for quote in (text, text.replace("Ridge", ""), text.replace("Reference,", "").replace("Ridge,", "")):
             book = evidence(quote)
-            offers.offers(book, quote, "Ridge", facts=signed)
+            offers.offers(book, quote, None, facts=signed)
             amounts = [fact for fact in book.facts if fact.field in offers.COSTS]
-            if quote == text:
-                self.assertFalse(book.diagnostics)
-                self.assertEqual([fact.normalized for fact in amounts], [-70, 3])
-                self.assertTrue(all("Ridge" in fact.locator and signed[1].fact_id in fact.locator for fact in amounts))
-                self.assertFalse(list(offers.disputes(signed + book.facts)))
+            self.assertFalse(book.diagnostics)
+            self.assertEqual([fact.normalized for fact in amounts], [-70, 3])
+            self.assertTrue(all(signed[1].fact_id in fact.locator for fact in amounts))
+            self.assertFalse(list(offers.disputes(signed + book.facts)))
+        conflict = evidence("reference", "amendment")
+        for project, candidate in (("LakeWorks", "Hollow"), ("Elsewhere", "Ridge")):
+            conflict.add(Token(candidate, "line:5"), "reference_candidate", candidate, "approved", "project", project, "project")
+        for quote, facts in ((text, []), (text, signed[:1]), (text, signed + conflict.facts),
+                             (text, conflict.facts[1:]), (text.replace("Ridge", "Ridge2"), signed)):
+            book = evidence(quote)
+            offers.offers(book, quote, "Ridge", facts=facts)
+            self.assertFalse([fact for fact in book.facts if fact.field in offers.COSTS])
+            self.assertIn("reference", " ".join(book.diagnostics))
+
+    def test_missing_replacement_terms_identify_each_cell_not_the_retained_reference(self):
+        header = "Option,Delta CAPEX [CHF],Delta OPEX [CHF/year],Quote ID,Issue date,Valid until,Status\n"
+        for objective in ("incremental_npv", None):
+            signed = decision(objective or "incremental_npv")
+            if not objective:
+                signed = signed[1:]
+            for baseline in ("Ridge,0,0,,,,", "Ridge,0,0,,,,Retained", "Ridge,,,,,,Existing"):
+                for rows, line in (((baseline, "Cedar,,,,,,"), 3), (("Cedar,,,,,,", baseline), 2)):
+                    text = header + "\n".join(rows)
+                    book = evidence(text)
+                    offers.offers(book, text, "Ridge", facts=signed)
+                    self.assertEqual(len(book.diagnostics), 6)
+                    for index, issue in enumerate(book.diagnostics, 2):
+                        self.assertTrue(issue.startswith("commercial: missing_value"))
+                        self.assertIn(f"candidate=Cedar at line:{line}:column:{index}", issue)
+                        self.assertNotIn("candidate=Ridge", issue)
+                    self.assertFalse(selected(book, "offer_status"))
+                    self.assertEqual([fact.normalized for fact in selected(book, "incremental_cost")],
+                                     [] if "Existing" in baseline else [0])
+                    self.assertFalse(list(offers.disputes(signed + book.facts)))
+
+    def test_zero_price_is_not_a_retention_claim_for_a_purchase_or_a_new_option(self):
+        text = ("Option,Capital cost [JPY],Delta cost [JPY],Delta OPEX [JPY/year],Status\n"
+                "Ridge,260000,0,0,\nCedar,,0,0,\nAsh,,370,2,retained")
+        book = evidence(text)
+        offers.offers(book, text, "Ridge", facts=decision("incremental_npv"))
+        self.assertEqual(len(book.diagnostics), 3)
+        for index, name in enumerate(("Ridge", "Cedar", "Ash"), 2):
+            self.assertIn(f"candidate={name} at line:{index}:column:5", book.diagnostics[index - 2])
+        self.assertFalse(selected(book, "offer_status"))
+
+    def test_zero_whole_plant_capex_retains_reference_with_ongoing_operating_cost(self):
+        header = "Option,Reference,Capital cost [EUR],Annual OPEX [EUR/year],Quote ID,Status,Issue date,Valid until\n"
+        for base, cost, status in (("Ridge", "0", ""), ("", "985", ""), ("Ridge", "985", "retained")):
+            text = header + f"Ridge,{base},0.00,{cost},,{status},,\nCedar,,,,,,,"
+            book = evidence(text)
+            offers.offers(book, text, "Ridge", facts=decision("incremental_npv"))
+            self.assertEqual([fact.normalized for fact in selected(book, "capital_cost")], [0])
+            self.assertEqual([fact.normalized for fact in selected(book, "annual_opex")], [float(cost)])
+            self.assertFalse(selected(book, "offer_status"))
+            self.assertEqual(len(book.diagnostics), 6)
+            for index, issue in enumerate(book.diagnostics, 3):
+                self.assertTrue(issue.startswith("commercial: missing_value"))
+                self.assertIn(f"candidate=Cedar at line:3:column:{index}", issue)
+        for row in ("Ridge,Other,0,15,,,,", "Ridge,Ridge,150,15,,,,", "Ridge,Ridge,0,15,,Firm,,"):
+            book = evidence(header + row)
+            offers.offers(book, header + row, "Ridge", facts=decision("incremental_npv"))
+            self.assertIn("missing_value issue_date for candidate=Ridge", " ".join(book.diagnostics))
+
+    def test_blank_physical_schedule_only_restricts_quoting_even_without_other_offer_facts(self):
+        text = ("Option,Delta CAPEX [SEK],Delta OPEX [SEK/year],Quote ID,Issue date,Valid until,Quote status\n"
+                "Cedar,,,,,,")
+        book = evidence(text)
+        owner = evidence("physical only", "mandate")
+        owner.add(Token("E_Grid", "line:1"), "objective", "E_Grid", "approved", "project", owner.project, "project")
+        offers.offers(book, text, None, facts=owner.facts)
+        batch = domain.ExtractionBatch((owner.source, book.source), tuple(owner.facts), book.batch().diagnostics)
+        holds = evidence_holds(batch, book.project)
+        self.assertTrue(holds.prohibits("quote"))
+        self.assertFalse(any(holds.prohibits(use) for use in ("launch", "compare", "construct", "recommend")))
+        self.assertEqual(len(book.diagnostics), 1)
+        self.assertNotIn("missing_value", book.diagnostics[0])
+        self.assertTrue(all(issue.startswith("commercial:") and "candidate=Cedar" in issue for issue in book.diagnostics))
+        self.assertFalse(any(fact.scope == "commercial" for fact in book.facts))
+
+    def test_energy_only_retrofit_skips_empty_commercial_cells_not_physical_or_invalid_values(self):
+        header = ("Option,Inverter,Capital cost [EUR],Annual OPEX [EUR/year],Offer status,Issue date,Valid until,"
+                  "Quote ID,Degradation [%],OPEX escalation [%]\n")
+        for model, amount, problem in (("Windrow", "", ""), ("", "", "missing equipment"),
+                                       ("Windrow", "8 kWh", "incompatible_units"), ("Windrow", "pending", "incompatible_units")):
+            text = header + "Ridge,Spring,0,80,,,,,,\n" + f"Cedar,{model},{amount},,,,,,,"
+            book = evidence(text)
+            offers.offers(book, text, "Ridge", facts=decision("E_Grid"))
+            issues = " ".join(book.diagnostics)
+            self.assertNotIn("missing_value", issues)
+            self.assertNotIn("candidate=Ridge", issues)
+            self.assertIn("candidate=Cedar", issues)
+            if problem:
+                self.assertIn(problem, issues)
             else:
-                self.assertFalse(amounts)
-                self.assertIn("reference", " ".join(book.diagnostics))
+                self.assertEqual([fact.normalized for fact in selected(book, "equipment")], ["Spring", "Windrow"])
+                self.assertEqual(len(book.diagnostics), 1)
+                self.assertTrue(issues.startswith("commercial:"))
 
     def test_unknown_price_columns_are_visible_even_on_physical_work(self):
         text = "Option,Quote status,Cost contingency [GBP]\nRidge,Indicative,20"
@@ -446,3 +588,196 @@ Start (inclusive),End (exclusive),Export credit [CAD/MWh]
                 self.assertEqual({fact.model_column for fact in prices if fact.normalized == 0},
                                  {"tariff:export:h0-7:CAD", "tariff:export:h16-24:CAD"})
                 self.assertTrue(all("07:00 to 16:00" in fact.locator for fact in prices))
+
+    def test_tariff_correspondence_binds_direction_scope_and_only_explicit_remainder(self):
+        text = ("Settlement terms\nProject: LakeWorks\n"
+                "For account Brook-9 in calendar year 2034, settle on E_Grid and deduct nothing.\n"
+                "Exports are credited at 120 CAD/MWh from 07:00 to 19:00, otherwise 65 CAD/MWh. "
+                "Imports are charged at a flat rate of 15 CAD cents/kWh.")
+        for variant in (text, text.replace("Exports are credited at", "The time-of-use export rate is")
+                        .replace(". Imports are charged at a flat rate of", ", while the flat import rate is"),
+                        text.replace("from 07:00 to 19:00", "between 07:00 and 19:00"),
+                        text.replace("Exports are", "From 07:00 to 19:00, exports are").replace(" from 07:00 to 19:00", "")):
+            book = self.parse(variant)
+            self.assertFalse(book.diagnostics)
+            self.assertEqual({fact.model_column: fact.normalized for fact in selected(book, "tariff")},
+                             {"tariff:export:h7-19:CAD": .12, "tariff:export:h0-7:CAD": .065,
+                              "tariff:export:h19-24:CAD": .065, "tariff:import:CAD": .15})
+            self.assertFalse(list(offers.disputes(book.facts)))
+            for field, value in (("settlement_boundary", "E_Grid"), ("settlement_deduction", "included")):
+                term, = selected(book, field)
+                self.assertEqual((term.normalized, term.model_column), (value, "account=Brook-9|period=2034"))
+                self.assertIn("line:3:char:1", term.locator)
+                self.assertIn("Brook-9", term.locator)
+        for old, new, problem in (("07:00", "07:45", "invalid tariff hours"), ("120 CAD", "120 GBP", "currencies"),
+                                  (", otherwise 65 CAD/MWh", "", "incomplete export"), ("15 CAD", "-15 CAD", "negative")):
+            book = self.parse(text.replace(old, new))
+            self.assertIn(problem, " ".join([*book.diagnostics, *offers.disputes(book.facts)]))
+
+    def test_reversed_credit_and_debit_are_not_standard_tariffs(self):
+        for verb in ("Imports are credited at", "Charge exports at", "Exports cost", "Credit imports at"):
+            book = self.parse(f"Settlement terms\n{verb} 95 EUR/MWh.")
+            self.assertFalse(selected(book, "tariff"))
+            self.assertIn("line:2", " ".join(book.diagnostics))
+
+
+class CertificateTests(unittest.TestCase):
+    electrical = """Signed manufacturer electrical certificate
+Project: LakeWorks
+Issued 2033-04-05 by Harborside Modules.
+At STC, module Tern-42 has Pmax 435 W, Voc 54 V, Vmp 41 V, Imp 10.6 A and Isc 11.2 A.
+The design cell temperature range is -12 to 68 °C.
+Inverter model Larch-2 has 3 independent MPPTs with 2 terminals per MPPT.
+Each MPPT supports 26 A operating current and 39 A short-circuit current.
+Each terminal has 14 A operating current and 20 A short-circuit current.
+The MPPT voltage window is 190 to 790 V and the absolute maximum voltage is 960 V."""
+    uncertainty = """Independent Uncertainty Statement
+Project: LakeWorks
+Issuer: Tidal Metrology
+Signed by: Ana Holt
+Issue date: 2034-02-04
+Uncertainty basis: paired annual yield studies
+Relative tolerance: 0.375%
+Absolute tolerance: 450 Wh"""
+
+    def read(self, text):
+        book = evidence(text, "independent-report")
+        equipment.certificate(book, sheets.labels(text))
+        self.assertFalse({fact.field for fact in book.facts} & {"authorization", "candidate", "equipment"})
+        return book
+
+    def test_prose_electrical_ratings_preserve_model_condition_and_distinct_current_limits(self):
+        book = self.read(self.electrical)
+        self.assertFalse(book.diagnostics)
+        modules = {(fact.field, fact.condition): fact.normalized for fact in book.facts if fact.model_column == "Tern-42"}
+        self.assertEqual(modules, {("rated_power", "STC"): 435, ("open_circuit_voltage", "STC"): 54,
+                                   ("operating_voltage", "STC"): 41, ("operating_current", "STC"): 10.6,
+                                   ("short_circuit_current", "STC"): 11.2, ("cell_min_temperature", "declared"): -12,
+                                   ("cell_max_temperature", "declared"): 68})
+        inverter = {(fact.field, fact.scope): fact.normalized for fact in book.facts if fact.model_column == "Larch-2"}
+        self.assertEqual(inverter, {("mppt_count", "inverter"): 3, ("terminal_count", "mppt"): 2,
+                                    ("operating_current", "mppt"): 26, ("short_circuit_current", "mppt"): 39,
+                                    ("terminal_current", "inverter"): 14, ("terminal_short_circuit", "inverter"): 20,
+                                    ("mppt_min_voltage", "inverter"): 190, ("mppt_max_voltage", "inverter"): 790,
+                                    ("absolute_voltage", "inverter"): 960})
+        self.assertIn("Each terminal", selected(book, "terminal_current")[0].locator)
+        self.assertTrue(all("Harborside Modules" in fact.locator for fact in book.facts))
+        book.batch()
+
+    def test_electrical_prose_cannot_sign_a_change_or_override_units_and_ranges(self):
+        for old, new, field in (("At STC, ", "", "rated_power"), ("790 V", "140 V", "mppt_min_voltage"),
+                                ("68 °C", "68 °F", "cell_max_temperature"), ("Voc 54 V", "Voc 54 A", "open_circuit_voltage")):
+            with self.subTest(new=new):
+                book = self.read(self.electrical.replace(old, new))
+                self.assertTrue(book.diagnostics)
+                self.assertFalse(selected(book, field))
+                self.assertEqual(selected(book, "terminal_current")[0].normalized, 14)
+        attempt = self.read(self.electrical + "\nAuthorized changes: replace all modules\nCandidate: Backup")
+        self.assertTrue(all("unknown_material_clause" in issue for issue in attempt.diagnostics))
+        self.assertEqual(len(attempt.diagnostics), 2)
+
+    def test_signed_tolerance_variants_use_exact_project_wide_values_and_cited_basis(self):
+        self.assertTrue({"uncertainty basis", "basis", "rationale", "relative tolerance", "absolute tolerance"}
+                        <= equipment.CERTIFICATE_FIELDS)
+        for title in ("Uncertainty Certificate", "Independent Uncertainty Statement", "Tie Tolerance Certificate",
+                      "Decision Tolerance Record"):
+            self.assertTrue(equipment.certificate_title(Token(title, "line:1")))
+            for relative in ("0.375%", "0.00375 fraction", "0.00375"):
+                text = self.uncertainty.replace("Independent Uncertainty Statement", title).replace("0.375%", relative)
+                book = self.read(text)
+                self.assertFalse(book.diagnostics)
+                self.assertEqual([(fact.field, fact.normalized, fact.raw) for fact in book.facts],
+                                 [("relative_tolerance", .00375, relative), ("absolute_tolerance", .45, "450 Wh")])
+                for fact in book.batch().facts:
+                    self.assertEqual((fact.condition, fact.scope, fact.applicability, fact.model_column),
+                                     ("approved", "project", "LakeWorks", "project"))
+                    for phrase in ("Ana Holt", "2034-02-04", "paired annual yield studies", title):
+                        self.assertIn(phrase, fact.locator)
+
+    def test_standalone_signed_prose_and_single_threshold_are_sufficient(self):
+        text = ("Decision Tolerance Record for project LakeWorks\nSigned by Les Keene on 2032-11-27.\n"
+                "Rationale: calibrated reference meter\nThe relative tolerance is 0.45% and the absolute tolerance is 0.012 MWh.")
+        book = self.read(text)
+        self.assertFalse(book.diagnostics)
+        self.assertEqual([fact.normalized for fact in book.facts], [.0045, 12])
+        issued = self.uncertainty.replace("Independent", "Signed Independent").replace("Signed by: Ana Holt\n", "")
+        self.assertEqual(len(self.read(issued).facts), 2)
+        for name, value in (("relative_tolerance", .00375), ("absolute_tolerance", .45)):
+            lines = [line for line in self.uncertainty.splitlines()
+                     if "tolerance:" not in line or line.lower().startswith(name.split("_")[0])]
+            fact, = self.read("\n".join(lines)).facts
+            self.assertEqual((fact.field, fact.normalized), (name, value))
+
+    def test_independent_custodian_bare_labels_and_unit_inference(self):
+        prefix = "Uncertainty Note\nProject: LakeWorks\nCustodian: Drift Standards\nUncertainty_basis: meter repeatability\n"
+        cases = (("Uncertainty", "0.5%", "relative_tolerance", .005),
+                 ("Uncertainty_pct", "0.5", "relative_tolerance", .005),
+                 ("Uncertainty pct", "0.5", "relative_tolerance", .005),
+                 ("Uncertainty percentage", "0.5%", "relative_tolerance", .005),
+                 ("Tie uncertainty", "0.002 fraction", "relative_tolerance", .002),
+                 ("Tie tolerance", "12 percent", "relative_tolerance", .12),
+                 ("Uncertainty", "500 kWh", "absolute_tolerance", 500),
+                 ("Tolerance", "0.025 MWh", "absolute_tolerance", 25),
+                 ("Decision tolerance", "1300 Wh", "absolute_tolerance", 1.3))
+        for label, raw, field, expected in cases:
+            with self.subTest(label=label, raw=raw):
+                book = self.read(prefix + f"{label}: {raw}")
+                self.assertFalse(book.diagnostics)
+                fact, = book.batch().facts
+                self.assertEqual((fact.field, fact.normalized), (field, expected))
+                self.assertEqual((fact.condition, fact.scope, fact.applicability, fact.model_column),
+                                 ("approved", "project", "LakeWorks", "project"))
+                self.assertIn("Drift Standards", fact.locator)
+                self.assertIn("meter repeatability", fact.locator)
+        for invalid in ("Uncertainty pct: 1 kWh", "Uncertainty percentage: 0.5 fraction", "Tolerance: 0.02",
+                        "Uncertainty: -0.001%", "Uncertainty: 0 kWh", "Uncertainty: 8 kW", "Uncertainty pct: 101"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.read(prefix + invalid)
+
+    def test_certificate_banners_and_named_attestations_do_not_borrow_scope_or_signature(self):
+        self.assertTrue({"custodian", "certified by", "verified by", "tie uncertainty", "uncertainty pct",
+                         "uncertainty percentage", "tolerance", "decision tolerance"} <= equipment.CERTIFICATE_FIELDS)
+        for heading, signature in (("Uncertainty Report — Project: LakeWorks", "Certified by: Una Hall"),
+                                   ("Decision Tolerance Declaration [LakeWorks]", "Verified by: Una Hall"),
+                                   ("Independent Uncertainty Notice (LakeWorks)", "Custodian: Una Hall"),
+                                   ("Tie Tolerance Note – LakeWorks", "Signed by: Una Hall"),
+                                   ("Uncertainty Statement for project LakeWorks", "Certified by Una Hall on 2031-05-08")):
+            self.assertTrue(equipment.certificate_title(Token(heading, "line:1")))
+            text = f"{heading}\n{signature}\nBasis: meter drift\nTolerance: 0.35%"
+            fact, = self.read(text).facts
+            self.assertEqual((fact.field, fact.normalized), ("relative_tolerance", .0035))
+            self.assertIn("Una Hall", fact.locator)
+            with self.assertRaisesRegex(ValueError, "project_scope_mismatch"):
+                self.read(text.replace("LakeWorks", "Elsewhere"))
+        for role in ("Owner", "Utility", "Installer", "Manufacturer", "Vendor", "Supplier", "Not independent", "Unsigned"):
+            with self.subTest(role=role), self.assertRaises(ValueError):
+                self.read(text.replace("Una Hall", role))
+
+    def test_dates_optional_only_with_named_attestation_and_never_ignored(self):
+        undated = self.uncertainty.replace("Issue date: 2034-02-04\n", "")
+        self.assertEqual(len(self.read(undated).facts), 2)
+        issuer_only = undated.replace("Signed by: Ana Holt\n", "").replace("Independent", "Signed Independent")
+        with self.assertRaisesRegex(ValueError, "missing certificate issue date"):
+            self.read(issuer_only)
+        for suffix in ("Issue date: 2032-13-14", "Issue date: 2032-12-03\nDate issued: 2032-12-05",
+                       "Signed on: 2032-12-03\nSignature date: 2032-12-06", "Status: unsigned"):
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                self.read(undated + "\n" + suffix)
+
+    def test_invalid_independent_certificate_never_leaves_partial_approval(self):
+        mutations = (("Signed by: Ana Holt\n", ""), ("Ana Holt", "TBD"), ("Independent", "Unsigned independent"),
+                     ("Ana Holt", "not signed"), ("Ana Holt", "Anonymous"), ("Ana Holt", "Vendor"),
+                     ("Independent", "Draft independent"), ("LakeWorks", "Other"), ("Project: LakeWorks\n", ""),
+                     ("Issue date: 2034-02-04", "Issue date:"), ("2034-02-04", "2034-02-29"), ("0.375%", "-0.3%"),
+                     ("0.375%", "0%"), ("0.375%", "1.01 fraction"), ("0.375%", "0.123456789012345678901%"),
+                     ("450 Wh", "-1 kWh"), ("450 Wh", "0"), ("450 Wh", "45 kW"), ("paired annual yield studies", "none"),
+                     ("Uncertainty basis: paired annual yield studies\n", ""), ("Tidal Metrology", "Project Owner"),
+                     ("Relative tolerance: 0.375%\nAbsolute tolerance: 450 Wh", ""), ("450 Wh", "450 Wh\nCandidate: New"),
+                     ("450 Wh", "450 Wh\nRelative tolerance: 1%"), ("450 Wh", "450 Wh\nStatus: withdrawn"))
+        for old, new in mutations:
+            with self.subTest(change=(old, new)):
+                text = self.uncertainty.replace(old, new)
+                book = evidence(text)
+                with self.assertRaises(ValueError):
+                    equipment.certificate(book, sheets.labels(text))
+                self.assertEqual(book.facts, [])

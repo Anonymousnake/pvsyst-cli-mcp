@@ -13,7 +13,9 @@ from . import decision, domain
 from .delivery.integrity import verify_archive
 from .domain.evidence import unbound_controllers
 from .intake.packet import Document, inspect_documents
-from .modeling.project import approval, evidence_holds, field_geometry, placement, signed_topology, solve
+from .modeling.project import (
+    approval, evidence_holds, field_geometry, placement, signed_topology, solve, validate_conductor_register,
+)
 from .native.session import compile_native_plan, decode_component
 
 
@@ -33,9 +35,16 @@ def approved_options(inspection, *, purpose=None):
 def document_holds(inspection):
     holds = []
     facts = inspection.batch.facts
+    indexed = {item.fact_id: item for item in facts}
     for conflict in inspection.conflicts:
-        holds.append(domain.Hold(conflict.code, inspection.scope, "project", conflict.affected_actions,
-                                 conflict.candidate_ids, conflict.remedy))
+        code = "unresolved_conflict" if conflict.code in ("selectable", "equivalent") else conflict.code
+        scope = "commercial" if code == "commercial_dispute" else "project"
+        claims = [indexed[key] for key in conflict.candidate_ids if key in indexed]
+        readings = [f"{item.source_id}:{item.locator.partition(' | ')[0]} {item.field}={item.normalized} {item.unit}"
+                    for item in claims]
+        remedy = conflict.remedy + (" Evidence: " + "; ".join(readings) if readings else "")
+        holds.append(domain.Hold(code, inspection.scope, scope, conflict.affected_actions,
+                                 conflict.candidate_ids, remedy))
     controllers = tuple(unbound_controllers(facts))
     if controllers:
         holds.append(domain.Hold("grid_authority", "export_limit", "project",
@@ -172,10 +181,8 @@ def grid_energy(receipt):
 
 
 def model_geometry(inspection, model):
-    geometry = [item for item in inspection.batch.facts if item.field in ("geometry", "plane_origin")]
-    if len(model.spec.planes) > 1 or len(geometry) != 1 or geometry[0].model_column.startswith("candidate="):
-        return field_geometry(inspection.batch, model=model)
-    return field_geometry(inspection.batch)
+    domain.require(inspection.scope == model.spec.ledger.scope, "survey and model project scopes differ")
+    return field_geometry(inspection.batch, model=model)
 
 
 def _active_endpoints(topology, members):
@@ -183,7 +190,7 @@ def _active_endpoints(topology, members):
     return {item.endpoint[0]: item.endpoint[1:] for item in members if item.endpoint[0] in active}
 
 
-def _reference_register(inspection, name):
+def _reference_register(inspection, name, owner, members):
     proposed = {item.name for item in inspection.documents if item.kind == "proposal"}
     axes = {item.model_column for item in inspection.batch.facts if item.field == "local_quantity"
             and item.source_id in proposed}
@@ -193,8 +200,44 @@ def _reference_register(inspection, name):
         reference = None
     elif reference == name or f"candidate={reference}" not in axes:
         return None
-    topology, members = inspection.register(False, candidate_id=reference)
-    return topology, _active_endpoints(topology, members)
+    topology, original = inspection.register(False, candidate_id=reference)
+    validate_conductor_register(inspection.batch, owner, name, members, original)
+    return topology, _active_endpoints(topology, original)
+
+
+def _installed_reference(inspection, owner, name, members):
+    installed, original = inspection.register(True)
+    references = {item.normalized for item in inspection.batch.facts if item.field == "reference_candidate"}
+    domain.require(len(references) == 1, "identify the signed retained reference register")
+    reference, = references
+    retained, proposed = inspection.register(False, candidate_id=reference)
+    endpoints = _active_endpoints(installed, original)
+    domain.require(retained.strings == installed.strings and _active_endpoints(retained, proposed) == endpoints,
+                   "retained reference differs from the installed register")
+    domain.require({item.endpoint: item.conductor for item in original} ==
+                   {item.endpoint: item.conductor for item in proposed}, "retained conductors differ from installation")
+    validate_conductor_register(inspection.batch, owner, name, members, original)
+    return installed, endpoints
+
+
+def _proposal_context(inspection, name, authority, parent, proposed, topology, members):
+    endpoints = _active_endpoints(topology, members)
+    specific = proposed and (parent is not None or any(item.field == "local_quantity" and
+                            item.model_column == f"candidate={name}" for item in inspection.batch.facts))
+    reference = None
+    options = {}
+    if specific and not parent and any(item.kind == "installed" for item in inspection.documents):
+        reference = _installed_reference(inspection, authority, name, members)
+        options["installed_reference"] = reference[0]
+    elif specific and not parent:
+        reference = _reference_register(inspection, name, authority, members)
+    if specific and reference is None:
+        validate_conductor_register(inspection.batch, authority, name, members, ())
+    topology = signed_topology(inspection.batch, topology, endpoints, authority, name, parent,
+                               specific=specific, reference=reference)
+    if "installed_reference" in options and topology.strings == reference[0].strings:
+        domain.require(endpoints == reference[1], "unsigned terminal transfer on retained strings")
+    return dict(options, topology=topology)
 
 
 def project_context(inspection, installed, name, owner, *, parent=None):
@@ -209,14 +252,10 @@ def project_context(inspection, installed, name, owner, *, parent=None):
     else:
         topology, members = inspection.register(installed, candidate_id=name)
     if not installed and (parent or name):
-        endpoints = _active_endpoints(topology, members)
         authority = owner or (mandates[0].fact_id if len(mandates) == 1 else None)
-        specific = proposed and (parent is not None or any(item.field == "local_quantity" and
-                                item.model_column == f"candidate={name}" for item in inspection.batch.facts))
-        reference = _reference_register(inspection, name) if specific and not parent else None
-        topology = signed_topology(inspection.batch, topology, endpoints, authority, name, parent,
-                                   specific=specific, reference=reference)
-    options["topology"] = topology
+        options.update(_proposal_context(inspection, name, authority, parent, proposed, topology, members))
+    else:
+        options["topology"] = topology
     return options
 
 
@@ -321,7 +360,7 @@ def _solve(inspection, model, owner, name, budget, parent=None, loss=None, basis
     domain.require(rebuilt == model and authority == owner, "independent model or authority reconstruction mismatch")
     check_grid_authority(inspection, rebuilt, name)
     domain.require(field == model_geometry(inspection, rebuilt), "independent geometry mismatch")
-    return policy, field
+    return policy, field, options.get("installed_reference")
 
 
 def _native(execution, receipt, inspection, field, files, provider, parent_variant=None):
@@ -368,7 +407,7 @@ def _parent(receipt, files, provider, inspection):
     for name in names:
         for owner in owners:
             try:
-                policy, field = _solve(parent, model, owner, name, sum(item.charged for item in receipt.attempts))
+                policy, field, _ = _solve(parent, model, owner, name, sum(item.charged for item in receipt.attempts))
             except ValueError:
                 continue
             domain.require(policy.ledger == ledger, "independent parent restriction mismatch")
@@ -396,14 +435,15 @@ def _reconstruct(adjudication, files, inspection, provider):
     rebuilt = []
     for item in plan.candidates:
         name = item.candidate_id if names else None
-        fresh, field = _solve(inspection, item.model, plan.authority_id, name, policy.budget, plan.baseline,
-                              loss, policy.zero_loss_comparison_basis)
+        fresh, field, reference = _solve(inspection, item.model, plan.authority_id, name, policy.budget,
+                                         plan.baseline, loss, policy.zero_loss_comparison_basis)
         rebuilt.append(fresh)
         if not item.model.feasible:
             domain.require(type(item.plan) is domain.ModelPlan, "infeasible option cannot be dispatched")
             continue
         domain.require(type(item.plan) is domain.NativeExecutionPlan, "missing feasible candidate execution")
-        approved = approval(item.model, fresh, plan.authority_id, item.plan, plan.baseline)
+        approved = approval(item.model, fresh, plan.authority_id, item.plan, plan.baseline,
+                            installed_reference=reference)
         if len(identifiers) == 1 and (approved_options(inspection) or plan.baseline):
             domain.require(approved == plan, "changed signed or child approval")
         proof = _native(item.plan, receipts.get(item.candidate_id), inspection, field, files, provider, parent_variant)

@@ -283,6 +283,18 @@ Controller SV2 setting: 0.0915 MW'''
             authority.corrections([initial, unnamed])
         self.assertEqual(initial[0].facts, before)
 
+    def test_substituted_signed_letter_and_circular_references(self):
+        update = self.grid(self.correction(), 'P')
+        authority.corrections([update])
+        self.assertEqual([fact.normalized for fact in update[0].facts], [86])
+        circular = self.grid(self.correction().replace('revision N', 'revision P'), 'N')
+        with self.assertRaisesRegex(ValueError, 'circular'):
+            authority.corrections([update, circular])
+        for book, entries in (update, circular):
+            self.assertEqual([fact.normalized for fact in book.facts], [86])
+        with self.assertRaisesRegex(ValueError, 'ambiguous'):
+            authority.corrections([self.grid(self.correction(), 'N')])
+
 
 class TechnicalCertificates(unittest.TestCase):
     scope = 'Mill-410'

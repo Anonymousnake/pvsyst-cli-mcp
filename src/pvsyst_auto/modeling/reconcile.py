@@ -122,6 +122,20 @@ def _wiring_disputes(facts):
             yield group
 
 
+def _proposal_totals(facts, purpose):
+    candidates = {(fact.applicability, fact.model_column) for fact in facts if fact.field == "candidate"
+                  and fact.model_column == "candidate=" + fact.normalized}
+    installed = {fact.source_id for fact in facts if fact.field == "installed_wiring" and not fact.endpoint}
+    proposed = {(fact.source_id, fact.model_column) for fact in facts if fact.field == "local_quantity"
+                and fact.scope == "string" and fact.condition == "declared" and fact.source_id not in installed}
+    totals = [fact for fact in facts if fact.field == "total_quantity"]
+    common = {fact.applicability for fact in totals if fact.condition != "declared"
+              or (fact.applicability, fact.model_column) not in candidates}
+    return {fact.fact_id for fact in totals if (purpose != "as_built" and fact.applicability not in common)
+            or (installed and fact.condition == "declared" and (fact.applicability, fact.model_column) in candidates
+                and (fact.source_id, fact.model_column) in proposed)}
+
+
 def _groups(facts, purpose):
     disputed = set()
     emitted = set()
@@ -133,16 +147,12 @@ def _groups(facts, purpose):
             yield group
     groups = defaultdict(list)
     singletons = defaultdict(list)
-    candidates = {(fact.applicability, fact.model_column) for fact in facts if fact.field == "candidate"
-                  and fact.model_column == "candidate=" + fact.normalized}
-    common_totals = {fact.applicability for fact in facts if fact.field == "total_quantity"
-                     and (fact.condition != "declared" or (fact.applicability, fact.model_column) not in candidates)}
+    proposals = _proposal_totals(facts, purpose)
     for fact in facts:
         if fact.fact_id in disputed:
             continue
         installed_plane = fact.field in ("geometry", "roof_section", "plane_origin") and fact.condition == "installed"
-        proposed_total = purpose != "as_built" and fact.field == "total_quantity" and fact.applicability not in common_totals
-        if (fact.field in _SINGLETONS and not proposed_total) or installed_plane:
+        if (fact.field in _SINGLETONS and fact.fact_id not in proposals) or installed_plane:
             singletons[fact.field, fact.applicability].append(fact)
         else:
             groups[fact.context].append(fact)
