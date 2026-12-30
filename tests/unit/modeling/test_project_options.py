@@ -528,6 +528,18 @@ class ProjectOptionsTests(SurveyCase):
         self.amend("offer-valuation_date", normalized="2031-07-01")
         self.assertTrue(evidence_holds(self.batch(), "basin").prohibits("quote"))
 
+    def test_delta_citing_grant_instrument_id_distinct_from_grant_claim_id_succeeds(self):
+        base = self.layouts["Jet-9"]
+        self.add("survey", "geometry", domain.canonical_bytes(base).decode(), scope="plane", subject="Bay")
+        changed = replace(base, tilt_deg=20)
+        self.amend("plot-Jet-9", normalized=domain.canonical_bytes(changed).decode())
+        ledger = self.ledger(domain.DeltaOp("adjust", "Bay", "tilt_deg", 17, 20, "deg"))
+        by_inst = replace(ledger, deltas=(replace(ledger.deltas[0], authority_id="order"),))
+        self.assertEqual(self.solve(source=by_inst)[2], changed)
+        wrong = replace(ledger, deltas=(replace(ledger.deltas[0], authority_id="other-owner"),))
+        with self.assertRaisesRegex(ValueError, "wrong option authority"):
+            self.solve(source=wrong)
+
     def receipt(self, execution, *, request_id, original_request_sha256, effective_request_sha256):
         model, output = execution.model, execution.output
         variant = next(item for item in execution.dependencies if item.role == "variant")

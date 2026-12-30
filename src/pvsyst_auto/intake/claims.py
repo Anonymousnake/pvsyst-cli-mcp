@@ -181,7 +181,7 @@ def scalar(field, value, unit=None):
     supplied = spec.unit if unit is None else unit
     require(type(supplied) is str, "invalid unit")
     factor = "1" if supplied == spec.unit else _SCALES.get(spec.unit, {}).get(supplied)
-    require(factor is not None, "incompatible_units")
+    require(factor is not None, f"incompatible_units for {field}: got {supplied!r}, expected {spec.unit!r}")
     if spec.value_type == "text":
         require(type(value) is str, "expected text datum")
         if spec.unit == "date":

@@ -217,7 +217,8 @@ class _Rules:
         self.locks.update(c.locked_field for c in source.active_restrictions
                           if c.locked_field and c.candidate_id in (None, candidate))
         deltas = [d for d in source.deltas if d.candidate_id == (candidate or "field")]
-        eligible = {authority, *(g.claim_id for g in _grants(source, source.scope, source.purpose, candidate))}
+        grants = _grants(source, source.scope, source.purpose, candidate)
+        eligible = {authority, *(g.claim_id for g in grants), *(g.instrument_id for g in grants)}
         for delta in deltas:
             require(delta.authority_id in eligible, "wrong option authority")
             base = delta.base_type, delta.base_ref
