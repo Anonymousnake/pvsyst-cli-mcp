@@ -14,6 +14,20 @@ from .registry import OPERATIONS, ServiceProtocol, invoke
 from .schemas import InvalidObject, decode_object
 
 
+SERVER_INSTRUCTIONS = (
+    "Start with pv_inspect. With no files, use action=checklist. "
+    "For a known family and purpose, pv_plan_design with action=checklist also accepts partial evidence. "
+    "Check missing_inputs, holds and conflicts for the requested use. "
+    "Never invent inputs, citations, permissions or IDs. "
+    "Read available blocks and bind supported claims first. "
+    "Ask the simulator in their language, in one grouped message, for all remaining evidence and corrections. "
+    "Treat verbal estimates as exploratory only. Require signed, issued authority for formal claims. "
+    "Reinspect after changes. For design, revision or comparison, preview first, obtain explicit confirmation "
+    "of the exact plan_sha256 and budget, then call pv_execute. "
+    "Never bypass preflight or use pv_run as a shortcut."
+)
+
+
 def list_tools() -> types.ListToolsResult:
     return types.ListToolsResult(tools=[
         types.Tool(name=operation.name, description=operation.description,
@@ -36,7 +50,8 @@ def create_server(service: ServiceProtocol) -> Server:
             is_error=payload["status"] in ("invalid", "error"),
         )
 
-    return Server("pvsyst", on_list_tools=on_list_tools, on_call_tool=on_call_tool)
+    return Server("pvsyst", instructions=SERVER_INSTRUCTIONS,
+                  on_list_tools=on_list_tools, on_call_tool=on_call_tool)
 
 
 async def _request_lines(stream: BinaryIO, ready: asyncio.Future) -> AsyncIterator[str]:

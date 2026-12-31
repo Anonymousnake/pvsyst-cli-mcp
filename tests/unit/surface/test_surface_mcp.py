@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 from pvsyst_auto.domain import ConflictRecord, Hold, HoldSet, NeedsVerification, Recommended, Tie, Withheld
 from pvsyst_auto.surface import OPERATIONS, REGISTRY, invoke, schemas, serialize
-from pvsyst_auto.surface.mcp_server import create_server
+from pvsyst_auto.surface.mcp_server import SERVER_INSTRUCTIONS, create_server
 from scripts import arch_report
 
 
@@ -181,7 +181,13 @@ class ProjectionTests(unittest.TestCase):
             "conflicts": (conflict,), "holds": holds, "outcome": Recommended("option-a", "roof", 1.0, holds=holds),
             "tables": ({"title": "intervals", "columns": ("kWh",), "rows": ((12.5,),)},),
         }
+        self.assertNotIn("missing_inputs", serialize(dict(reply, missing_inputs=None), "compact"))
+        gap = dict(key="rate", category="fact", required_for=("quote",), ask_user="Supply the tariff.")
+        with self.assertRaises(ValidationError):
+            schemas.MissingInput(**dict(gap, required_for=()))
+        reply["missing_inputs"] = (gap,)
         compact = serialize(reply, "compact")
+        self.assertEqual(compact["missing_inputs"], [dict(gap, required_for=["quote"])])
         full = serialize(reply, "full")
         self.assertEqual(full.pop("tables")[0]["rows"], [[12.5]])
         self.assertEqual(compact, full)
@@ -207,8 +213,27 @@ class ProjectionTests(unittest.TestCase):
 
 class SdkTests(unittest.IsolatedAsyncioTestCase):
     async def test_real_default_listing_respects_frozen_policy(self):
-        async with Client(create_server(Mock())) as client:
+        service = Mock()
+        service.invoke.return_value = dict(status="ok", holds=HoldSet(()), conflicts=())
+        async with Client(create_server(service)) as client:
+            self.assertEqual(client.instructions, SERVER_INSTRUCTIONS)
             listing = await client.list_tools()
+            checklist = {"action": "checklist"}
+            design = dict(checklist, family="ci_roof", purpose="design")
+            partial = dict(design, evidence_id="a" * 64)
+            for name, args in (("pv_inspect", dict(checklist, sources=["survey"])),
+                               ("pv_plan_design", dict(design, budget=0)),
+                               ("pv_plan_design", dict(partial, sources=["survey"])),
+                               ("pv_plan_design", dict(partial, action="preview"))):
+                self.assertTrue((await client.call_tool(name, args)).is_error)
+            service.invoke.assert_not_called()
+            for name, args in (("pv_inspect", checklist), ("pv_plan_design", design), ("pv_plan_design", partial)):
+                self.assertFalse((await client.call_tool(name, args)).is_error)
+                service.invoke.assert_called_with(name, **args)
+            preview = dict(partial, case_id="case", authority_id="owner", budget=0)
+            del preview["action"]
+            await client.call_tool("pv_plan_design", dict(preview, action="preview"))
+            service.invoke.assert_called_with("pv_plan_design", **preview)
         wire = listing.model_dump_json(by_alias=True, exclude_none=True).encode("utf-8")
         measured = arch_report.evaluate_mcp(json.loads(wire))
         policy = arch_report.load_policy()["mcp"]

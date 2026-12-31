@@ -35,18 +35,18 @@ OPERATIONS = (
     Operation("pv_status", schemas.Status, "Check runtime, native capabilities and license status or administer the license."),
     Operation("pv_catalog", schemas.Catalog, "Search projects, variants, components or sites in the workspace."),
     Operation("pv_inspect", schemas.Inspect,
-              "Read sources or evidence_id; bind claims or review a submission. "
+              "Read, bind or review evidence. Use action=checklist without files. "
               "JSON fields: geometry (13 Field keys), plane_origin ([x,y]), roof_footprint ({unit,boundary,cutouts})."),
     Operation("pv_component", schemas.Component,
               "Qualify or prepare a component from workspace sources or a bound evidence_id."),
     Operation("pv_weather", schemas.Weather, "Acquire, bind or validate site weather from a named source."),
     Operation("pv_load", schemas.Load, "Prepare demand aligned to the bound weather series."),
     Operation("pv_plan_design", schemas.PlanDesign,
-              "Preview reconstruction, design, sizing and feasibility from sources or evidence_id. Approve via pv_execute."),
+              "Preview design or reconstruction. Use action=checklist with partial evidence. Approve via pv_execute."),
     Operation("pv_plan_revision", schemas.PlanRevision,
               "Preview an authorized child revision from sources or evidence_id. Approve via pv_execute."),
     Operation("pv_plan_comparison", schemas.PlanComparison,
-              "Freeze candidates, screening, budget and sources or evidence_id. Approve via pv_execute."),
+              "Freeze candidates, evidence and budget. Approve via pv_execute."),
     Operation("pv_run", schemas.Run,
               "Authorize one unchanged, unbudgeted variant launch after preflight. No edits or retries."),
     Operation("pv_execute", schemas.Execute, "Approve and execute the exact frozen plan_sha256 returned by preview."),
@@ -86,9 +86,10 @@ def invoke(service: ServiceProtocol, name: str, arguments: object) -> dict[str, 
         path = issue["loc"][:-1] if issue["type"] == "extra_forbidden" else issue["loc"]
         location = ".".join(map(str, path)) or "request"
         return {"status": "invalid", "message": f"{location}: {issue['msg']}"}
-    # detail only controls projection. A plain read is the service's default operation.
+    # Detail controls projection. The service already defaults to read and preview.
     excluded = {"detail"}
-    if isinstance(request, schemas.Inspect) and request.action == "read":
+    if (isinstance(request, schemas.Inspect) and request.action == "read"
+            or isinstance(request, schemas.PlanDesign) and request.action == "preview"):
         excluded.add("action")
     parameters = request.model_dump(exclude=excluded, exclude_none=True)
     try:

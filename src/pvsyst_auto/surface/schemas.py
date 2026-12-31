@@ -130,6 +130,9 @@ class Change(WireModel):
 class Request(WireModel):
     detail: Detail = "compact"
 
+    def _populated_fields(self) -> set[str]:
+        return {key for key in type(self).model_fields if getattr(self, key) is not None}
+
 
 class Status(Request):
     action: Literal["capabilities", "license", "activate", "deactivate", "sync"] | None = None
@@ -141,11 +144,16 @@ class Catalog(Request):
     query: Reference | None = None
 
 
-class EvidenceRequest(Request):
-    model_config = ConfigDict(json_schema_extra={"oneOf": [
+EVIDENCE_BINDING = {
+    "oneOf": [
         {"required": ["sources"], "properties": {"sources": {"type": "array"}}},
         {"required": ["evidence_id"], "properties": {"evidence_id": {"type": "string"}}},
-    ]})
+    ],
+}
+
+
+class EvidenceRequest(Request):
+    model_config = ConfigDict(json_schema_extra=EVIDENCE_BINDING)
 
     sources: References | None = None
     evidence_id: Digest | None = None
@@ -179,15 +187,17 @@ InspectView = Literal["blocks", "facts", "disclosure"]
 class _Definition:
     """Emit a shared $defs entry for a repeated annotated type, preserving its validation."""
 
-    def __init__(self, name: str):
+    def __init__(self, name: str, annotation=None):
         self.name = name
+        self.annotation = annotation
 
     def __get_pydantic_core_schema__(self, source, handler):
-        return {**handler(source), "ref": self.name}
+        return {**handler(source if self.annotation is None else self.annotation), "ref": self.name}
 
 
-Ref = Annotated[Reference, _Definition("Ref")]
-RefList = Annotated[References, _Definition("RefList")]
+# Keep Field metadata inside the definition even when a field is required.
+Ref = Annotated[str, _Definition("Ref", Reference)]
+RefList = Annotated[tuple[Reference, ...], _Definition("RefList", References)]
 Sha256 = Annotated[Digest, _Definition("Sha256")]
 Scalar = Annotated[Text | int | float, _Definition("Scalar")]
 # Some JSON Schema engines match $ just before a final newline.
@@ -490,13 +500,18 @@ def _inspect_schema(schema: JsonSchemaValue) -> None:
             }
             for action, version in (("bind", "bind.v1"), ("review", "review.v1"))
         ],
+        {
+            "required": ["action"],
+            "properties": {"action": {"const": "checklist"}, "detail": True},
+            "additionalProperties": False,
+        },
     ]
 
 
 class Inspect(Request, InspectRecord):
     model_config = ConfigDict(json_schema_extra=_inspect_schema)
 
-    action: Literal["read", "bind", "review"] = "read"
+    action: Literal["read", "bind", "review", "checklist"] = "read"
     sources: References | None = None
     evidence_id: Sha256 | None = None
     project: Ref | None = None
@@ -508,7 +523,10 @@ class Inspect(Request, InspectRecord):
 
     @model_validator(mode="after")
     def check_action(self) -> Inspect:
-        if self.action == "read":
+        if self.action == "checklist":
+            if self._populated_fields() - {"action", "detail"}:
+                raise ValueError("checklist accepts only action and detail")
+        elif self.action == "read":
             if (self.sources is None) == (self.evidence_id is None):
                 raise ValueError("supply exactly one of sources or evidence_id")
             if self.cursor is not None and self.evidence_id is None:
@@ -545,17 +563,73 @@ class Load(Request):
 
 
 class Plan(EvidenceRequest):
-    case_id: Reference
-    authority_id: Reference
+    sources: RefList | None = None
+    evidence_id: Sha256 | None = None
+    case_id: Ref
+    authority_id: Ref
     budget: Budget
-    choice_ids: References | None = None
+    choice_ids: RefList | None = None
+
+
+PREVIEW_REQUIRED = ("case_id", "authority_id", "budget")
+PREVIEW_ONLY = ("authority_id", "budget", "choice_ids", "weather_id", "load_id")
+
+
+def _design_schema(schema: JsonSchemaValue) -> None:
+    fields = schema["properties"]
+    for name in PREVIEW_REQUIRED:
+        fields[name] = fields[name]["anyOf"][0]
+    schema["oneOf"] = [
+        {
+            "properties": {"action": {"const": "preview"}},
+            "required": list(PREVIEW_REQUIRED),
+            **EVIDENCE_BINDING,
+        },
+        {
+            "required": ["action"],
+            "properties": {
+                "action": {"const": "checklist"}, **dict.fromkeys(PREVIEW_ONLY, False),
+                "sources": {"type": "array"}, "evidence_id": {"type": "string"},
+            },
+            "not": {"required": ["sources", "evidence_id"]},
+        },
+    ]
 
 
 class PlanDesign(Plan):
+    model_config = ConfigDict(json_schema_extra=_design_schema)
+
+    action: Literal["preview", "checklist"] = "preview"
+    case_id: Ref | None = None
+    authority_id: Ref | None = None
+    budget: Budget | None = None
     family: Literal["fixed_ground", "ci_roof"]
     purpose: Literal["as_built", "design"]
-    weather_id: Digest | None = None
-    load_id: Digest | None = None
+    weather_id: Sha256 | None = None
+    load_id: Sha256 | None = None
+
+    @model_validator(mode="after")
+    def check_binding(self) -> PlanDesign:
+        if self.action == "preview":
+            if any(getattr(self, name) is None for name in PREVIEW_REQUIRED):
+                raise ValueError("preview requires case_id, authority_id and budget")
+            super().check_binding()
+        else:
+            populated = self._populated_fields()
+            if populated.intersection(PREVIEW_ONLY):
+                raise ValueError("checklist does not accept preview fields")
+            if self.model_fields_set - populated:
+                raise ValueError("omit absent fields instead of sending null")
+            if self.sources is not None and self.evidence_id is not None:
+                raise ValueError("checklist accepts at most one of sources or evidence_id")
+        return self
+
+    @model_serializer(mode="wrap")
+    def wire_fields(self, handler: SerializerFunctionWrapHandler):
+        fields = handler(self)
+        if self.action == "checklist":
+            return {key: value for key, value in fields.items() if value is not None}
+        return fields
 
 
 class PlanRevision(Plan):
@@ -563,13 +637,13 @@ class PlanRevision(Plan):
     variant: Reference
     year: int
     changes: Annotated[tuple[Change, ...], DistinctItems, BeforeValidator(_sequence), AfterValidator(_distinct)] | None = None
-    baseline_run_id: Digest | None = None
+    baseline_run_id: Sha256 | None = None
 
 
 class PlanComparison(Plan):
-    candidate_ids: References
-    policy_id: Digest
-    baseline_run_id: Digest | None = None
+    candidate_ids: RefList
+    policy_id: Sha256
+    baseline_run_id: Sha256 | None = None
 
 
 class Run(Request):
@@ -658,7 +732,7 @@ class Verify(Request):
     def check_mode(self) -> Verify:
         required = set(REPLAY_FIELDS[self.mode])
         supplied = self.model_fields_set - VERIFY_COMMON
-        populated = {key for key in type(self).model_fields.keys() - VERIFY_COMMON if getattr(self, key) is not None}
+        populated = self._populated_fields() - VERIFY_COMMON
         if supplied != required or populated != required:
             fields = ", ".join(sorted(required)) or "no extra fields"
             raise ValueError(f"{self.mode} requires exactly {fields}")
@@ -751,6 +825,15 @@ class VerificationView(WireModel):
     native_replay: VerifyState
 
 
+class MissingInput(WireModel):
+    key: Reference
+    category: Literal["document", "fact", "authority", "conflict", "extraction_gap", "physical_fit"]
+    required_for: Annotated[tuple[Use, ...], Field(min_length=1), BeforeValidator(_sequence)]
+    ask_user: Text
+    candidate_id: Reference | None = None
+    subject: Text | None = None
+
+
 class Reply(WireModel):
     """Service-owned disposition and evidence. Only supplementary tables are abridged."""
 
@@ -766,6 +849,7 @@ class Reply(WireModel):
     authority_id: Reference | None = None
     run_ids: tuple[Digest, ...] | None = None
     remedy: Text | None = None
+    missing_inputs: tuple[MissingInput, ...] | None = None
     evidence_id: Digest | None = None
     intake_state: IntakeState | None = None
     assurance_level: AssuranceLevel | None = None
