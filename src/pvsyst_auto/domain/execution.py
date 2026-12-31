@@ -10,10 +10,33 @@ from .values import Digest, HoldSet, Value, Version, distinct, fingerprint, logi
 
 
 LossChannel = Literal["IL_Imax", "IL_Pmax"]
-_UNITS = MappingProxyType({
-    "E_Grid": "kWh", "EOutInv": "kWh", "EArray": "kWh", "IL_Imax": "kWh", "IL_Pmax": "kWh",
-    "EGrdLim": "kWh", "WindVel": "m/s", "GlobInc": "W/m2", "T_Amb": "degC",
-})
+_CHANNELS = (
+    ("E_Grid", "viE_Grid", "kWh"),
+    ("EOutInv", "viEOutInv", "kWh"),
+    ("EArray", "viEArray", "kWh"),
+    ("IL_Imax", "viIL_Imax", "kWh"),
+    ("IL_Pmax", "viIL_Pmax", "kWh"),
+    ("EGrdLim", "viEGrdLim", "kWh"),
+    ("WindVel", "viWindVel", "m/s"),
+    ("GlobInc", "viGlobInc", "W/m2"),
+    ("T_Amb", "viT_Amb", "degC"),
+    ("GlobShd", "viGlobShd", "W/m2"),
+    ("ShdElec", "viShdElec", "kWh"),
+    ("GlobSlg", "viGlobSlg", "W/m2"),
+    ("SlgLoss", "viSlgLoss", "W/m2"),
+    ("GlobBak", "viGlobBak", "W/m2"),
+    ("PhiAng", "viPhiAng", "deg"),
+    ("PlTilt", "viPlTilt", "deg"),
+    ("EACOhmL", "viEAcOhmL", "kWh"),
+    ("EMVTrfL", "viEMVTrfL", "kWh"),
+    ("EHVTrfL", "viEHVTrfL", "kWh"),
+    ("EMVOhmL", "viEMVOhmL", "kWh"),
+    ("EHVOhmL", "viEHVOhmL", "kWh"),
+    ("GlobHrz", "viGlobHrz", "W/m2"),
+)
+VARIABLE_TO_SFI = MappingProxyType({key: sfi for key, sfi, _ in _CHANNELS})
+SFI_TO_VARIABLE = MappingProxyType({sfi: key for key, sfi, _ in _CHANNELS})
+VARIABLE_UNITS = MappingProxyType({key: unit for key, _, unit in _CHANNELS})
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,7 +64,7 @@ class OutputContract(Value):
 
     @property
     def sfi_variables(self) -> tuple[str, ...]:
-        return tuple("vi" + key for key in self.required_variables)
+        return tuple(VARIABLE_TO_SFI[key] for key in self.required_variables)
 
     def validate(self, readback: "IntervalReadback") -> None:
         require(type(readback) is IntervalReadback, "mandatory_readback")
@@ -51,7 +74,7 @@ class OutputContract(Value):
         observed = {series.variable: series for series in readback.series}
         require(observed.keys() == set(self.required_variables), "required_channel_missing")
         for series in readback.series:
-            require(series.unit == _UNITS[series.variable], "incompatible_units")
+            require(series.unit == VARIABLE_UNITS[series.variable], "incompatible_units")
             require(len(series.samples) == self.interval_count, "missing_coverage")
             require(all(stamp == self.start_utc + index * self.cadence_seconds
                         for index, stamp in enumerate(series.timestamps_utc)), "unaligned timestamps")
@@ -69,9 +92,15 @@ class IntervalSeries(Value):
     samples: tuple[float, ...]
 
     def _check(self):
-        require(self.unit == _UNITS[self.variable], "incompatible_units")
+        require(self.unit == VARIABLE_UNITS[self.variable], "incompatible_units")
         require(self.samples and len(self.timestamps_utc) == len(self.samples), "missing_coverage")
-        if self.variable in ("WindVel", "IL_Imax", "IL_Pmax", "EArray", "EGrdLim"):
+        if self.variable == "PhiAng":
+            require(min(self.samples) >= -90 and max(self.samples) <= 90, "inconsistent_results")
+        elif self.variable == "PlTilt":
+            require(min(self.samples) >= 0 and max(self.samples) <= 90, "inconsistent_results")
+        elif self.variable == "T_Amb":
+            require(min(self.samples) >= -273.15, "inconsistent_results")
+        elif self.variable not in ("E_Grid", "EOutInv"):
             require(min(self.samples) >= 0, "inconsistent_results")
 
 

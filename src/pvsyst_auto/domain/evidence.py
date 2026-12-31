@@ -106,6 +106,7 @@ def _component_fields():
         FieldSpec("cell_max_temperature", "number", "degC", -273.15, None, (), ("module",), ratings, 0),
         FieldSpec("rated_power", "number", "W", 0, None, ("Pmax", "Pmpp"), ("module",),
                   ("STC",), 0.01),
+        FieldSpec("bifaciality_factor", "number", "fraction", 0, 1, (), ("module",), ("STC", "declared"), 0),
         FieldSpec("module_width", "number", "m", 0, None, ("width",), ("module",),
                   declared, 0),
         FieldSpec("operating_voltage", "number", "V", 0, None, ("Vmp", "Vmpp"), ("module",),

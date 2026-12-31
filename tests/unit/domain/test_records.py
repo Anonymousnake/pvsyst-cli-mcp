@@ -255,6 +255,36 @@ class DomainRecords(unittest.TestCase):
         with self.assertRaises(ValueError):
             replace(price.periods[0], months=(13,))
 
+    def test_detailed_inputs_preserve_base_encoding_and_bind_scene_to_model(self):
+        plane = domain.GeometrySpec("deck", tilt_deg=15)
+        base = domain.DirectDesignSpec("farm", "ci_roof", geometry=(plane,))
+        legacy = domain.fingerprint("base", base, self.spec.intent, self.model.physical_inputs())
+        self.assertEqual(legacy[:16], "77558266398034c3")
+        mount = domain.PlaneMount("deck", "landscape", 0.02, 0, "flush")
+        tree = domain.Tree("oak", (2, 3, 0), 3, 2, 1, 1, 2, 0.3)
+        horizon = domain.HorizonProfile("ridge", ((-180, 2), (-90, 8), (90, 12), (180, 2)))
+        losses = domain.PhysicalLossSpec(soiling=(0.05,) * 12, ac_wiring=domain.CableSpec(50, "copper", 50))
+        features = domain.DesignFeatures((mount,), (tree,), horizon, None, (), losses)
+        design = domain.DetailedDesignSpec("farm", "ci_roof", geometry=(plane,), features=features)
+        self.assertEqual(domain.decode_value(type(design), json.loads(domain.canonical_bytes(design))), design)
+        array = domain.ArrayBinding("A", 1, "deck", "M", "I", ("east",), ("inv",), (1,))
+        table = domain.TablePlacement("A", 1, (0, 0, 0), 2, 6, 12.1, 2)
+        effects = domain.ResolvedEffects(losses, (domain.ResolvedCable("inv", ("A",), losses.ac_wiring),))
+        plant = domain.ResolvedPlant((mount,), (tree,), horizon, (array,), (table,), (), effects)
+        intent = domain.DetailedIntent("farm", "site", "e" * 64, 12, "total", True, plant=plant)
+        model = replace(self.model, spec=replace(self.spec, intent=intent))
+        self.assertEqual(domain.decode_record(domain.encode_record(model)), model)
+        taller = replace(plant, obstacles=(replace(tree, top_height_m=4),))
+        changed = replace(model.spec, intent=replace(intent, plant=taller))
+        self.assertNotEqual(model.model_id, replace(model, spec=changed).model_id)
+        with self.assertRaisesRegex(ValueError, "array string coverage"):
+            bad = replace(plant, arrays=(replace(array, string_ids=("unknown",)),))
+            replace(self.spec, intent=replace(intent, plant=bad))
+
+    def test_mesh_must_retain_area_at_native_precision(self):
+        with self.assertRaisesRegex(ValueError, "degenerate triangle"):
+            domain.Mesh("edge", ((0, 0, 0), (1, 0, 0), (2, 0, 0.0000001)), ((0, 1, 2),))
+
     def test_completed_requires_a_single_verified_run(self):
         plan = replace(self.plan, candidates=self.plan.candidates[:1],
                        policy=domain.ConstraintPolicy(self.ledger, ("base",), self.clear))
