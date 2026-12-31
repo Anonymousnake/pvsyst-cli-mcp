@@ -40,6 +40,17 @@ class ExportContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cadence"):
             emit_sfi(replace(calm, cadence_seconds=4000))
 
+    def test_extended_ac_channel_uses_native_case_and_power_conversion(self):
+        contract = replace(self.contract, cadence_seconds=1800,
+                           required_variables=self.contract.required_variables + ("EACOhmL",))
+        data = (b"date;E_Grid;WindVel;EArray;IL_Imax;IL_Pmax;EACOhmL\n"
+                b";kWh;m/s;kWh;kWh;kWh;kW\n"
+                b"01/01/25 01:00;1;2.5;2;0;0;4\n"
+                b"01/01/25 01:30;1;4;2;0;0;2\n")
+        result = self.parse(data, contract=contract, sfi=emit_sfi(contract))
+        self.assertIn(b"viEAcOhmL", emit_sfi(contract))
+        self.assertEqual(next(item for item in result.series if item.variable == "EACOhmL").samples, (2, 1))
+
     def test_local_standard_time_and_observed_zero(self):
         result = self.parse(self.csv)
         self.assertEqual(result.series[0].timestamps_utc, (1735689600, 1735693200))

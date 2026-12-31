@@ -399,6 +399,13 @@ class ComparisonTests(DecisionCase):
 
 
 class QuickEstimateTests(DecisionCase):
+    def test_irr_and_lcoe_use_unrounded_cashflows_and_energy(self):
+        pricing = domain.PricingSpec(export_rate=0.5, capex=2, annual_opex=0,
+                                     study_years=1, discount_rate=0, degradation=0)
+        result = calculate_economics(self.bindings[0].receipt, pricing, dc_kwp=1)
+        self.assertAlmostEqual(result["irr_pct"], 100.0)
+        self.assertEqual(result["lcoe"], 0.25)
+
     def test_export_only_absolute_npv_and_explicit_default(self):
         price = domain.PricingSpec(export_rate=0.5, cost_per_w=0.1, study_years=2, discount_rate=0, degradation=0)
         result = calculate_economics(self.bindings[0].receipt, price, dc_kwp=1)

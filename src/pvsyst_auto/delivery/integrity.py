@@ -185,9 +185,9 @@ def _timestamp(token, offset, calendar):
 
 
 def _interval_scale(series, unit, cadence):
-    if unit == "kW" and series.unit == "kWh":
+    if unit == "kW" and series.unit == "kWh" and domain.VARIABLE_UNITS.get(series.variable) == "kWh":
         return cadence / 3600
-    aliases = {"\u00b0C": "degC", "W/m\u00b2": "W/m2"}
+    aliases = {"\u00b0C": "degC", "W/m\u00b2": "W/m2", "\u00b0": "deg"}
     require(aliases.get(unit, unit) == series.unit, "inconsistent native units")
     return 1
 
