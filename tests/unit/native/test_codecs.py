@@ -170,25 +170,21 @@ class CatalogTests(unittest.TestCase):
             ini = base / "PVsyst/8.1/Admin/PVsyst.ini"
             for folder in (work / ".pvsyst", env, user / "Meteo", profile, builtin, ini.parent):
                 folder.mkdir(parents=True)
-            ini.write_text(f"[Directory]\nDataPath={user}\n", encoding="utf-16-le")
-            (user / "Meteo/weather.csv").touch()
-            (work / "random.csv").touch()
-            (work / ".pvsyst/private.sit").touch()
-            (builtin / "Plant.VCA").touch()
+            ini.write_text(f"[System]\nDataPath={user}\n", encoding="utf-16-le")
+            for item in (user / "Meteo/weather.csv", work / "a.csv", work / ".pvsyst/a.sit", builtin / "P.VCA"):
+                item.touch()
             with patch.dict("os.environ", dict(LOCALAPPDATA=tmp, USERPROFILE=tmp, PVSYST_DATA_PATH=str(env),
                                                PVSYST_CLI=str(base / "app/PVsystCLI.exe")), clear=True):
                 self.assertEqual(catalog.discover_pvsyst_roots(work), (work, env, user, profile, builtin))
                 self.assertEqual(catalog.discover_pvsyst_roots(work, extra_roots=[env, work, env]), (work, env))
                 self.assertEqual([r["name"] for r in catalog.search_catalog(work, "sites")], ["weather.csv"])
-                variant, = catalog.search_catalog(work, "variants", project="plant.prj")
-                self.assertEqual(variant["source"], "pvsyst_builtin")
+                self.assertEqual(catalog.search_catalog(work, "variants", project="p.prj")[0]["source"], "pvsyst_builtin")
 
     def test_nameplates_and_component_references(self):
-        with TemporaryDirectory() as tmp:
-            work, library = Path(tmp).resolve() / "work", Path(tmp).resolve() / "library"
-            panel, inverter = work / "ComposPV/PVModules/a.pan", library / "b.OND"
+        with TemporaryDirectory() as tmp, TemporaryDirectory() as other:
+            work, library = Path(tmp).resolve(), Path(other).resolve()
+            panel, inverter, copy = work / "ComposPV/PVModules/a.pan", library / "b.OND", library / "copy.PAN"
             panel.parent.mkdir(parents=True)
-            library.mkdir()
             pan = catalog.build_pan_text("LR-580", "Longi", 580, 51.5, 14.1, 43.3, 13.4, 2.278, 1.134)
             ond = catalog.build_ond_text("SG250", "Sun", 250, vmin_mppt_v=500, vmax_mppt_v=1200, vmax_abs_v=1500,
                                          imax_mppt_a=30, isc_max_mppt_a=45, mppt_count=12)
@@ -199,19 +195,23 @@ class CatalogTests(unittest.TestCase):
             peak = (14.1 - (51.5 - 14.1 * rs) / rsh) / (1 - exp((14.1 * rs - 51.5) / thermal))
             self.assertAlmostEqual(peak * (1 - exp(-gap / thermal)) + gap / rsh, 13.4)
             panel.write_text(pan, encoding="utf-8")
-            inverter.write_text(ond, encoding="utf-8")
+            copy.write_bytes(panel.read_bytes())
+            inverter.write_text(ond.replace("Model=", "End of series=0\n    Model="), encoding="utf-8")
+            (work / "broken.OND").write_bytes(b"PVObject_=pvGInverter\nModel=SG250")
+            pv, inv = (SimpleNamespace(**catalog.inspect_component_file(file)) for file in (panel, inverter))
+            self.assertEqual((pv.length_m, pv.cells_series, pv.temp_coeff_voc_pct_per_c), (2.278, 72, -0.26))
+            self.assertEqual((inv.imax_mppt_a, inv.imax_total_a, inv.terminals_per_mppt, inv.warnings), (30, 360, 2, []))
             module, = catalog.search_catalog(work, "components", query="LONGI 580", extra_roots=[library])
             self.assertEqual((module["path"], module["rated_power_w"]), ("ComposPV/PVModules/a.pan", 580))
             entry, = catalog.search_catalog(work, "inverters", extra_roots=[library])
             self.assertEqual((entry["path"], entry["mppt_count"], entry["source"]), (str(inverter), 12, "pvsyst_user"))
-            self.assertLessEqual({"NbInputs=24", "IDCMax=360"}, set(ond.split()))
             self.assertEqual(catalog.resolve_component_path(work, entry["path"], "OND", extra_roots=[]), inverter)
             for ref in ("lr-580", panel.name, panel, module["path"]):
-                self.assertEqual(catalog.resolve_component_path(work, ref, "PAN", extra_roots=[]), panel)
-            (library / "copy.PAN").write_text(pan, encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "ambiguous"):
+                self.assertEqual(catalog.resolve_component_path(work, ref, "PAN", extra_roots=[library]), panel)
+            copy.write_text(pan.replace("Longi", "Other"), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "ambiguous") as error:
                 catalog.resolve_component_path(work, "LR-580", "module", extra_roots=[library])
-            with self.assertRaises(ValueError):
-                catalog.resolve_component_path(work, "../library/b.OND", "OND", extra_roots=[])
+            self.assertEqual(str(error.exception).splitlines()[1:], [str(panel), str(copy)])
+            self.assertRaises(ValueError, catalog.resolve_component_path, work, "../b.OND", "OND", extra_roots=[])
             with self.assertRaisesRegex(ValueError, "Pmax"):
                 catalog.build_pan_text("X", "Y", 650, 51.5, 14.1, 43.3, 13.4, 2.278, 1.134)

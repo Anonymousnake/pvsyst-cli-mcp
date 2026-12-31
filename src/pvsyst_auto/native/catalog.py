@@ -1,6 +1,7 @@
 """Read-only discovery of loose PVsyst files and nameplate-based component text."""
 
 from collections.abc import Iterable, Iterator
+from hashlib import sha256
 from math import exp, expm1, isfinite, log, sqrt
 import os
 from pathlib import Path
@@ -8,7 +9,10 @@ import stat
 from sys import float_info
 
 
-__all__ = ("discover_pvsyst_roots", "search_catalog", "resolve_component_path", "build_pan_text", "build_ond_text")
+__all__ = (
+    "discover_pvsyst_roots", "search_catalog", "resolve_component_path", "inspect_component_file",
+    "build_pan_text", "build_ond_text",
+)
 
 _Roots = Iterable[str | Path] | None
 _SUFFIXES = {
@@ -17,36 +21,35 @@ _SUFFIXES = {
 }
 _KINDS = {".pan": "module", ".ond": "inverter", ".prj": "project", ".vc?": "variant"}
 _SKIP = {"__pycache__", "node_modules", "venv", "cache", "pvmoduledb.csv", "inverterdb.csv"}
-_PAN_FIELDS = {"pnom": "rated_power_w", "voc": "voc_v", "isc": "isc_a", "vmp": "vmp_v", "imp": "imp_a"}
+_PAN_FIELDS = {"pnom": "pmax_w", "voc": "voc_v", "isc": "isc_a", "vmp": "vmp_v", "imp": "imp_a"}
 _OND_FIELDS = {
-    "pnomconv": "rated_power_kw", "vmppmin": "vmin_mppt_v", "vmppmax": "vmax_mppt_v",
-    "vabsmax": "vmax_abs_v", "nbmppt": "mppt_count",
+    "pnomconv": "pnom_kw", "pmaxout": "pmax_kw", "vmppmin": "vmin_mppt_v", "vmppmax": "vmax_mppt_v",
+    "vabsmax": "vmax_abs_v", "voutconv": "vac_v", "efficmax": "efficiency_pct",
 }
 
 
-def _read_text(path: Path, size: int) -> str:
-    """Bound catalog I/O even when a file has the wrong extension."""
+def _decode_text(data: bytes) -> str:
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16")
+    if b"\0" in data[:64]:
+        return data.decode("utf-16-le")
     try:
-        with path.open("rb") as stream:
-            data = stream.read(size)
-        if data.startswith((b"\xff\xfe", b"\xfe\xff")):
-            return data.decode("utf-16")
-        if b"\0" in data[:64]:
-            return data.decode("utf-16-le")
-        try:
-            return data.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            return data.decode("latin-1")
-    except (OSError, UnicodeError):
-        return ""
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("latin-1")
 
 
 def _ini_roots(path: Path) -> Iterator[Path]:
     directory = False
-    for line in _read_text(path, 1024 * 1024).splitlines():
+    try:
+        with path.open("rb") as stream:
+            text = _decode_text(stream.read(1024 * 1024))
+    except (OSError, UnicodeError):
+        return
+    for line in text.splitlines():
         line = line.strip()
         if line.startswith("["):
-            directory = line.casefold() == "[directory]"
+            directory = line.casefold() in ("[directory]", "[system]")
         elif directory:
             key, _, value = line.partition("=")
             value = value.strip().strip('"').strip()
@@ -141,60 +144,192 @@ def _files(roots: tuple[Path, ...], kind: str) -> Iterator[tuple[Path, str, Path
             yield path, _KINDS.get(suffix, "site"), root
 
 
-def _assignments(text: str) -> Iterator[tuple[str, str, str]]:
-    """Project direct ratings and identity only. Nested curves have their own fields."""
+def _field_owner(stack) -> str | None:
+    if not stack or stack[-1][0] == "pvobject_":
+        return ""
+    if len(stack) > 2 or len(stack) == 2 and stack[0][0] != "pvobject_":
+        return None
+    if stack[-1] in (("pvobject_commercial", "pvCommercial"), ("converter", "TConverter")):
+        return stack[-1][0]
+    return None
+
+
+def _assignments(text: str, expected: str) -> Iterator[tuple[str, str, str]]:
+    """Read direct ratings and commercial fields, ignoring curve contents."""
     stack = []
+    closed = False
     for line in text.splitlines():
         line = line.strip()
-        if line.startswith("End of "):
-            if stack:
-                stack.pop()
+        if not line:
+            continue
+        if closed:
+            raise ValueError("unexpected content after component")
+        # Commercial assignments may also begin with "End of ".
+        if line.startswith("End of ") and "=" not in line:
+            closing = line.removeprefix("End of ").removeprefix("PVObject ")
+            if not stack or stack.pop()[1] != closing:
+                raise ValueError("unmatched component closing tag")
+            closed = not stack and closing == expected
             continue
         key, sep, value = line.partition("=")
         if not sep:
             continue
         key, value = key.strip().casefold(), value.strip()
+        if key == "pvobject_" and (stack or value != expected):
+            raise ValueError("unexpected component root type")
         if key.startswith("pvobject_") or value in ("TConverter", "TCubicProfile"):
-            stack.append(key)
-        elif not stack or stack == ["pvobject_"]:
-            yield "", key, value
-        elif len(stack) <= 2 and stack[:-1] in ([], ["pvobject_"]):
-            if stack[-1] in ("pvobject_commercial", "converter"):
-                yield stack[-1], key, value
+            if len(stack) >= 64:
+                raise ValueError("excessive component nesting")
+            stack.append((key, value))
+        elif (owner := _field_owner(stack)) is not None:
+            yield owner, key, value
+    if stack:
+        raise ValueError("unclosed component object")
 
 
-def _rating(raw: str | None, key: str) -> float | int | None:
-    if not raw:
+def _number(raw: str | None, *, count: bool = False, signed: bool = False) -> float | int | None:
+    if not raw or "_" in raw:
         return None
     try:
         value = float(raw)
     except ValueError:
         return None
-    if not isfinite(value):
+    if not isfinite(value) or (not signed and value <= 0):
         return None
-    if key == "nbmppt":
-        return int(value) if value.is_integer() and value > 0 else None
+    if count:
+        return int(value) if value.is_integer() else None
     return value
 
 
-def _summary(path: Path) -> dict:
-    fields = {}
-    for owner, key, raw in _assignments(_read_text(path, 65536)):
-        if fields.setdefault((owner, key), raw) != raw:
-            fields[owner, key] = None
-    commercial = "pvobject_commercial"
-    summary = {
-        "model": fields.get((commercial, "model"), fields.get(("", "model"))),
-        "manufacturer": (fields.get((commercial, "manufacturer")) or fields.get((commercial, "manufact"))
-                         or fields.get(("", "manufacturer")) or fields.get(("", "manufact"))),
+def _panel_parameters(root, commercial):
+    values = {target: _number(root.get(key)) for key, target in _PAN_FIELDS.items()}
+    values["width_m"] = _number(commercial.get("width") or root.get("largapp") or root.get("width"))
+    values["length_m"] = _number(commercial.get("height") or root.get("longapp") or root.get("height"))
+    values["cells_series"] = _number(root.get("ncels"), count=True)
+    values["vmax_iec_v"] = _number(root.get("vmaxiec"))
+    # MuISC and muVocSpec are mA and mV per degree, respectively.
+    for field, key, reference in (("isc", "muisc", "isc_a"), ("voc", "muvocspec", "voc_v")):
+        coefficient = _number(root.get(key), signed=True)
+        base = values[reference]
+        ratio = coefficient / base / 10 if coefficient is not None and base else None
+        values[f"temp_coeff_{field}_pct_per_c"] = ratio if ratio is not None and isfinite(ratio) else None
+    values["temp_coeff_pmax_pct_per_c"] = _number(root.get("mupmpreq") or root.get("mpmpp"), signed=True)
+    return values
+
+
+def _port_current(fields, *bases, fallback=None):
+    """Only uniform, explicit port limits can describe an arbitrary tracker."""
+    limits = set()
+    for base in bases:
+        main, secondary = base + "main", base + "sec"
+        if secondary in fields and main not in fields:
+            return None
+        for key in (main, secondary):
+            if key in fields:
+                limits.add(_number(fields[key]))
+    if not limits:
+        return fallback
+    return limits.pop() if len(limits) == 1 else None
+
+
+def _inverter_parameters(root, converter):
+    fields = {**root, **converter}
+    values = {target: _number(fields.get(key)) for key, target in _OND_FIELDS.items()}
+    trackers = _number(root.get("nbmppt"), count=True)
+    values["mppt_count"] = trackers
+    total = _number(root.get("nbinputs"), count=True)
+    main = _number(root.get("nbinputsmain"), count=True)
+    secondary = _number(root.get("nbinputssec"), count=True)
+    terminals = total // trackers if trackers and total and not total % trackers else None
+    if main not in (None, terminals) or secondary not in (None, main):
+        terminals = None
+    values["terminals_per_mppt"] = terminals
+    # IDCMax is a device limit. Multiple trackers need their own declared rating.
+    device = _number(fields.get("idcmax")) or _number(fields.get("imaxdc") or fields.get("i_mp"))
+    values["imax_mppt_a"] = _port_current(fields, "imax", "imaxdc", "idcmax",
+                                          fallback=device if trackers == 1 else None)
+    short = _number(fields.get("iscmax") or fields.get("i_sc"))
+    values["isc_max_mppt_a"] = _port_current(fields, "iscmax", fallback=short)
+    if device is not None:
+        values["imax_total_a"] = device
+    return values
+
+
+def _component_values(text: str, kind: str, warnings: list[str]) -> dict:
+    expected = "pvModule" if kind == "PAN" else "pvGInverter"
+    fields = {"": {}, "pvobject_commercial": {}, "converter": {}}
+    for owner, key, raw in _assignments(text, expected):
+        group = fields[owner]
+        if group.setdefault(key, raw) != raw:
+            group[key] = None
+            warnings.append(f"conflicting field: {key}")
+    root, commercial = fields[""], fields["pvobject_commercial"]
+    values = {
+        "model": commercial.get("model", root.get("model")),
+        "manufacturer": (commercial.get("manufacturer") or commercial.get("manufact")
+                         or root.get("manufacturer") or root.get("manufact")),
     }
-    module = path.suffix.casefold() == ".pan"
-    for key, target in (_PAN_FIELDS if module else _OND_FIELDS).items():
-        raw = fields.get(("", key))
-        if not module and key != "nbmppt":
-            raw = fields.get(("converter", key), raw)
-        summary[target] = _rating(raw, key)
-    return summary
+    if kind == "PAN":
+        values.update(_panel_parameters(root, commercial))
+    else:
+        values.update(_inverter_parameters(root, fields["converter"]))
+    if not values["model"] and not values.get("pmax_w") and not values.get("pnom_kw"):
+        raise ValueError("no recognizable component model or nominal power")
+    if not text.lstrip().startswith("PVObject_"):
+        warnings.append("missing PVObject envelope")
+    missing = [key for key, value in values.items() if value is None or value == ""]
+    if missing:
+        warnings.append("missing or invalid fields: " + ", ".join(missing))
+    return values
+
+
+def _read_component(path: Path) -> tuple[dict, bytes]:
+    kind = path.suffix[1:].upper()
+    if kind not in ("PAN", "OND"):
+        raise ValueError("expected a PAN or OND file")
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not _visible(path.name, info):
+        raise ValueError("expected a regular component file")
+    # Read once so the parsed fields and duplicate check always refer to the same bytes.
+    with path.open("rb") as stream:
+        data = stream.read(1024 * 1024 + 1)
+    if len(data) > 1024 * 1024:
+        raise ValueError("component exceeds the 1 MiB inspection limit")
+    text = _decode_text(data)
+    if "\0" in text or "\ufffd" in text or "\ufeff" in text:
+        raise ValueError("invalid component text")
+    warnings = []
+    values = _component_values(text, kind, warnings)
+    details = dict(kind=kind, filename=path.name, path=str(path.absolute()), warnings=warnings, **values)
+    return details, sha256(data).digest()
+
+
+def inspect_component_file(path: Path) -> dict[str, object]:
+    """Inspect a loose PAN/OND. Unavailable ratings are None and listed in warnings.
+
+    Unreadable files raise OSError. Invalid envelopes and unsupported formats raise ValueError.
+    """
+    details, _ = _read_component(Path(path))
+    return details
+
+
+def _candidate(path: Path) -> tuple[dict, bytes] | None:
+    try:
+        return _read_component(path)
+    except (OSError, ValueError):
+        return None
+
+
+def _summary(details: dict) -> dict:
+    result = {key: details[key] for key in ("model", "manufacturer")}
+    if details["kind"] == "PAN":
+        result.update(rated_power_w=details["pmax_w"], voc_v=details["voc_v"], isc_a=details["isc_a"],
+                      vmp_v=details["vmp_v"], imp_a=details["imp_a"])
+    else:
+        result.update(rated_power_kw=details["pnom_kw"], vmin_mppt_v=details["vmin_mppt_v"],
+                      vmax_mppt_v=details["vmax_mppt_v"], vmax_abs_v=details["vmax_abs_v"],
+                      mppt_count=details["mppt_count"])
+    return result
 
 
 def _reference(path: Path, root: Path, workspace: Path) -> tuple[str, str]:
@@ -202,6 +337,30 @@ def _reference(path: Path, root: Path, workspace: Path) -> tuple[str, str]:
         return "workspace", path.relative_to(workspace).as_posix()
     builtin = any(part.casefold() == "dataro" for part in root.parts)
     return ("pvsyst_builtin" if builtin else "pvsyst_user"), str(path)
+
+
+def _catalog_matches(roots, kind, stem, words):
+    seen = set()
+    for path, category, root in _files(roots, kind):
+        if stem and path.stem.casefold() != stem:
+            continue
+        summary = {}
+        identity = None
+        if category in ("module", "inverter"):
+            candidate = _candidate(path)
+            if candidate is None:
+                continue
+            details, digest = candidate
+            identity = (category, digest)
+            if identity in seen:
+                continue
+            summary = _summary(details)
+        labels = (path.name, summary.get("model"), summary.get("manufacturer"))
+        haystack = " ".join(filter(None, labels)).casefold()
+        if all(word in haystack for word in words):
+            if identity is not None:
+                seen.add(identity)
+            yield path, category, root, summary
 
 
 def search_catalog(workspace_root: str | Path, kind: str, *, query: str | None = None,
@@ -218,14 +377,7 @@ def search_catalog(workspace_root: str | Path, kind: str, *, query: str | None =
     words = (query or "").casefold().split()
     stem = Path(project).name.casefold().removesuffix(".prj") if project else None
     results = []
-    for path, category, root in _files(roots, kind):
-        if stem and path.stem.casefold() != stem:
-            continue
-        summary = _summary(path) if category in ("module", "inverter") else {}
-        labels = (path.name, summary.get("model"), summary.get("manufacturer"))
-        haystack = " ".join(filter(None, labels)).casefold()
-        if not all(word in haystack for word in words):
-            continue
+    for path, category, root, summary in _catalog_matches(roots, kind, stem, words):
         source, reference = _reference(path, root, workspace)
         results.append(dict(kind=category, name=path.name, source=source, path=reference, **summary))
         if len(results) == limit:
@@ -248,27 +400,24 @@ def _direct_file(path: Path, base: Path) -> bool:
         return False
 
 
-def _component_file(path: Path, roots: tuple[Path, ...], kind: str) -> Path:
-    if path.suffix.casefold() not in _SUFFIXES[kind]:
-        raise ValueError("component extension does not match the requested kind")
+def _reference_files(path: Path, roots: tuple[Path, ...], kind: str) -> Iterator[Path]:
     if path.is_absolute():
         base = next((root for root in roots if path.is_relative_to(root)), Path(path.anchor))
         if _direct_file(path, base):
-            return path
+            yield path
     elif len(path.parts) > 1:
         for root in roots:
             if _direct_file(root / path, root):
-                return root / path
+                yield root / path
     else:
         for candidate, _, _ in _files(roots, kind):
             if candidate.name.casefold() == path.name.casefold():
-                return candidate
-    raise FileNotFoundError(str(path))
+                yield candidate
 
 
 def resolve_component_path(workspace_root: str | Path, ref: str | Path, kind: str, *,
                            extra_roots: _Roots = None) -> Path:
-    """Resolve an explicit file, then an exact filename or unique model without a result cap."""
+    """Resolve exact paths, filenames or models. Report all distinct conflicting files."""
     aliases = {"pan": "modules", "module": "modules", "ond": "inverters", "inverter": "inverters"}
     kind = aliases.get(kind.casefold(), kind.casefold())
     if kind not in ("modules", "inverters", "components"):
@@ -278,18 +427,27 @@ def resolve_component_path(workspace_root: str | Path, ref: str | Path, kind: st
     if not text or ".." in path.parts:
         raise ValueError("invalid component reference")
     roots = discover_pvsyst_roots(workspace_root, extra_roots=extra_roots)
-    if path.is_absolute() or path.suffix.casefold() in _SUFFIXES["components"]:
-        return _component_file(path, roots, kind)
-    match = None
-    for candidate, _, _ in _files(roots, kind):
-        model = _summary(candidate)["model"]
-        if model and model.casefold() == text.casefold():
-            if match is not None:
-                raise ValueError("ambiguous component model: supply the file path")
-            match = candidate
-    if match is None:
+    by_file = path.is_absolute() or path.suffix.casefold() in _SUFFIXES["components"]
+    if by_file:
+        if path.suffix.casefold() not in _SUFFIXES[kind]:
+            raise ValueError("component extension does not match the requested kind")
+        files = _reference_files(path, roots, kind)
+    else:
+        files = (candidate for candidate, _, _ in _files(roots, kind))
+    matches = {}
+    for file in files:
+        candidate = _candidate(file)
+        if candidate is None:
+            continue
+        details, digest = candidate
+        if by_file or (details["model"] or "").casefold() == text.casefold():
+            matches.setdefault((details["kind"], digest), file)
+    if not matches:
         raise FileNotFoundError(text)
-    return match
+    if len(matches) > 1:
+        paths = "\n".join(map(str, matches.values()))
+        raise ValueError(f"ambiguous component, select an absolute file path:\n{paths}")
+    return next(iter(matches.values()))
 
 
 # Thermal voltage per cell at 25 degC. The kernel uses a constant 1.12 eV silicon band gap.
