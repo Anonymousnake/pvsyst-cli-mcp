@@ -2,6 +2,14 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## [0.220.0]
+
+- The 11 tools let you run a design, comparison or simulation in one request. Preview is optional. The workflow no longer requires authorization, approval, a simulation budget or a second confirmation with a 64-character hash.
+- Search local PVsyst component and weather libraries. Create module and inverter files from nameplate data and inspect the saved ratings.
+- Previews, results and reports distinguish documented facts (资料事实), engineering assumptions (工程假设) and system defaults (系统默认). Open checks appear alongside them (待核实清单). Module dimensions cite the PAN file.
+- Rectangular layouts use the widest complete tables that fit the available width and depth. Comparisons show each option’s difference from the reference.
+- Failed simulations now show the relevant PVsyst Admin log error, even when the program exits normally without writing a CSV. Diagnostics hide local paths and long hashes. Empty weather records are rejected before simulation.
+
 ## v0.109.0 — Budgeted comparison of design changes
 
 - Preview authorized changes and a simulation budget, then compare verified grid energy, cost and remaining constraints against the baseline. Report ties, pending checks and missing evidence instead of picking an unsupported winner.

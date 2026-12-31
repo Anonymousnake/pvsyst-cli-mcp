@@ -113,9 +113,16 @@ def _field(design, geometry, quantity, size):
 
 def _origins(design, geometry, field, prior):
     prefix = "geometry." if len(design.geometry) == 1 else f"geometry.{geometry.plane_id}."
+    panel = prior.get("module")
+    dimensions = {"module_width_m": "PAN.LargApp", "module_length_m": "PAN.LongApp"}
     for member in members_of(Field):
         key = member.name
         value = getattr(field, key)
+        if key in dimensions:
+            locator = dimensions[key]
+            source = panel.source if panel and panel.kind == "document_fact" else locator
+            yield domain.InputProvenance(prefix + key, str(value), "document_fact", source, locator)
+            continue
         if key in ("family", "wiring_loss", "mismatch"):
             name = key
             given = getattr(design, key) is not None
@@ -128,8 +135,7 @@ def _origins(design, geometry, field, prior):
         if name in prior:
             yield prior[name]
             continue
-        source = {"module_width_m": "PAN.LargApp", "module_length_m": "PAN.LongApp",
-                  "pitch_m": "projected_table_depth", "width_m": "boundary",
+        source = {"pitch_m": "projected_table_depth", "width_m": "boundary",
                   "depth_m": "boundary"}.get(key, "default_" + key)
         yield domain.InputProvenance(name, str(value), "user_assumption" if given else "system_default",
                                      "user_input" if given else source)

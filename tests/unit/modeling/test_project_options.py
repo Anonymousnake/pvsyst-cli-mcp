@@ -98,7 +98,10 @@ class ProjectOptionsTests(SurveyCase):
         self.assertGreater(field.pitch_m, 1.8 * math.cos(math.radians(15)))
         defaults = {item.parameter for item in origins if item.kind == "system_default"}
         self.assertTrue({"geometry.azimuth_deg", "geometry.pitch_m", "grid.export_limit_kw",
-                         "geometry.module_width_m", "wiring_loss", "mismatch"} <= defaults)
+                         "wiring_loss", "mismatch"} <= defaults)
+        facts = {item.parameter: item.source for item in origins if item.kind == "document_fact"}
+        self.assertEqual(facts["geometry.module_width_m"], "PAN.LargApp")
+        self.assertEqual(facts["geometry.module_length_m"], "PAN.LongApp")
         model, result = self.plan(self.design)
         self.assertEqual(result, fields)
         self.assertEqual(len(placement(model, field)), 3)
