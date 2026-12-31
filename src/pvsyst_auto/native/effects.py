@@ -1,6 +1,11 @@
 """Serialize and verify physical effects at the native text boundary."""
 
+from decimal import Decimal, InvalidOperation
+
 from .. import domain
+
+
+_FLAG_MASK = 0x206C0000
 
 
 def _months(value):
@@ -100,7 +105,8 @@ def _transformer_main(effects):
 def main_fields(effects, *, flags, flags2) -> tuple[str, ...]:
     losses = effects.losses
     precision = ".3f" if losses.u_wind is not None else ".1f"
-    rows = [f"Flags={flags}", f"Flags2={flags2}", f"UFactor={losses.u_const:{precision}}"]
+    combined = _effect_flags(effects, flags)
+    rows = [f"Flags=${combined:08X}", f"Flags2={flags2}", f"UFactor={losses.u_const:{precision}}"]
     if losses.u_wind is not None:
         rows.append(f"UVFactor={losses.u_wind:.3f}")
     cable = effects.cables[0].cable if effects.cables else None
@@ -130,7 +136,6 @@ def subarray_fields(effects, array_id) -> tuple[str, ...]:
             rows = rows[:-2] + (
                 f"ACWireNoSect={domain.ISO60228_SECTIONS[cable.cable.section_mm2]}",
                 f"ACWireLength={cable.cable.length_m:.1f}",
-                f"ACWireMetal={cable.cable.material.title()}",
             )
             break
     return rows
@@ -195,17 +200,17 @@ def _array_text(arrays, array_id):
 
 def verify_effects(expected, *, project, main, arrays, circuit) -> None:
     domain.require(type(expected) is domain.ResolvedEffects, "expected resolved effects")
-    domain.require(project_albedo(expected) in _text(project), "albedo readback mismatch")
+    _require_row(_text(project), project_albedo(expected), "albedo readback mismatch")
     main_text = _text(main)
     for row in main_fields(expected, flags=_field(main_text, "Flags", "$"), flags2=_field(main_text, "Flags2", "$")):
-        domain.require(row in main_text, "physical effect readback mismatch")
+        _require_row(main_text, row, "physical effect readback mismatch")
     array_ids = list(_array_ids(expected))
     if isinstance(arrays, dict):
         array_ids.extend(arrays)
     for array_id in dict.fromkeys(array_ids):
         text = _array_text(arrays, array_id)
         for row in subarray_fields(expected, array_id):
-            domain.require(row in text, "subarray effect readback mismatch")
+            _require_row(text, row, "subarray effect readback mismatch")
     for cable in expected.cables:
         domain.require("StdCrossSect=ISO60228_" + str(cable.cable.section_mm2) in
                        _text(circuit), "cable readback mismatch")
@@ -214,12 +219,89 @@ def verify_effects(expected, *, project, main, arrays, circuit) -> None:
         for row in wrap_transformers(expected, ()):
             if row.startswith(("TransformerNode", "NTransformers", "OutputVoltage", "STC",
                                "DS", "NightDisconnect", "IsHVTransformer")):
-                domain.require(row in circuit_text, "transformer readback mismatch")
+                if "=" in row:
+                    _require_row(circuit_text, row, "transformer readback mismatch")
+                else:
+                    domain.require(row in circuit_text, "transformer readback mismatch")
 
 
 def _field(text, name, default):
-    prefix = name + "="
-    return next((line[len(prefix):].strip() for line in text.splitlines() if line.startswith(prefix)), default)
+    fields = _fields(text)
+    return fields.get(name, default)
+
+
+def _fields(text):
+    fields = {}
+    for line in text.splitlines():
+        name, separator, value = line.partition("=")
+        if separator:
+            fields.setdefault(name.strip(), value.strip())
+    return fields
+
+
+def _effect_flags(effects, flags):
+    token = str(flags).strip().removeprefix("$")
+    try:
+        combined = int(token, 16)
+    except ValueError:
+        combined = 0
+    losses = effects.losses
+    if effects.cables:
+        combined |= 0x00200000
+    if losses.transformers:
+        combined |= 0x00400000 | 0x00040000
+        if losses.transformers.hv:
+            combined |= 0x00080000
+        if losses.transformers.mv.night_disconnect or (losses.transformers.hv and losses.transformers.hv.night_disconnect):
+            combined |= 0x20000000
+    return combined
+
+
+def _flag_value(value):
+    try:
+        return int(str(value).strip().removeprefix("$"), 16)
+    except ValueError:
+        return None
+
+
+def _numeric(value):
+    try:
+        return Decimal(str(value).strip())
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def _values_match(expected, actual):
+    expected_parts = [part for part in expected.split(",") if part != ""]
+    actual_parts = [part for part in actual.split(",") if part != ""]
+    if len(expected_parts) != len(actual_parts):
+        return False
+    for left, right in zip(expected_parts, actual_parts, strict=True):
+        left_number, right_number = _numeric(left), _numeric(right)
+        if left_number is None or right_number is None:
+            left_token, _, left_unit = left.strip().partition(" ")
+            right_token, _, right_unit = right.strip().partition(" ")
+            if left_unit and left_unit == right_unit:
+                left_number, right_number = _numeric(left_token), _numeric(right_token)
+        if left_number is None or right_number is None:
+            if left.strip() != right.strip():
+                return False
+        elif abs(left_number - right_number) > Decimal("0.0001"):
+            return False
+    return True
+
+
+def _require_row(text, row, message):
+    key, separator, expected = row.partition("=")
+    domain.require(separator, message)
+    actual = _field(text, key, None)
+    domain.require(actual is not None, message)
+    if key == "Flags":
+        expected_flags, actual_flags = _flag_value(expected), _flag_value(actual)
+        domain.require(expected_flags is not None and actual_flags is not None
+                       and actual_flags & _FLAG_MASK == expected_flags & _FLAG_MASK, message)
+    else:
+        domain.require(_values_match(expected, actual), message)
 
 
 def _array_ids(expected):

@@ -1,8 +1,10 @@
 """Resolve typed physical loss inputs into native-ready effect records."""
 
+from collections import defaultdict
 from math import isfinite, sqrt
 
 from .. import domain
+from ..domain import NativeComponentSnapshot
 
 
 _RESISTIVITY = {"copper": 0.0175, "aluminium": 0.028264}
@@ -12,6 +14,14 @@ def _number(component, *names, default=None):
     if component is None:
         return default
     for name in names:
+        value = _field_value(component, name)
+        if value is not None:
+            try:
+                value = float(value)
+            except (TypeError, ValueError):
+                value = None
+            if value is not None and isfinite(value):
+                return value
         attributes = {
             "INomAC": ("operating_current_a",), "IscMax": ("short_circuit_current_a",),
             "PNomConv": ("nominal_power_kw", "nominal_power_w", "rated_power_kw"),
@@ -25,41 +35,127 @@ def _number(component, *names, default=None):
         if value is None:
             value = next((getattr(component, key, None) for key in attributes
                           if hasattr(component, key)), None)
-        if value is not None and isfinite(value):
-            return value
+        try:
+            if value is not None and isfinite(float(value)):
+                return float(value)
+        except (TypeError, ValueError):
+            pass
     return default
 
 
-def _component(components, kind):
+def _field_value(snapshot, key):
+    if type(snapshot) is NativeComponentSnapshot:
+        fields = defaultdict(list)
+        for field in snapshot.fields:
+            fields[field.key.casefold()].append(field.raw.strip())
+        raw = next(iter(fields.get(key.casefold(), ())), None)
+        if raw is not None:
+            if key == "MonoTri":
+                token = raw.casefold()
+                if token == "tri":
+                    return 3
+                if token == "mono":
+                    return 1
+            try:
+                return float(raw)
+            except (TypeError, ValueError):
+                return raw
+    values = snapshot if isinstance(snapshot, dict) else None
+    if values is not None and key in values:
+        value = values[key]
+    else:
+        value = getattr(snapshot, key, None)
+    if key == "MonoTri" and isinstance(value, str):
+        token = value.strip().casefold()
+        if token == "tri":
+            return 3
+        if token == "mono":
+            return 1
+    if isinstance(value, str):
+        try:
+            return float(value)
+        except ValueError:
+            pass
+    return value
+
+
+def _components(components, kind):
     if isinstance(components, dict):
-        return components.get(kind) or components.get(kind.upper())
-    return next((item for item in components if getattr(item, "kind", None) == kind), None)
+        if components.get("kind"):
+            return (components,) if components.get("kind") == kind else ()
+        values = components.get(kind) or components.get(kind.upper()) or ()
+        return tuple(values) if isinstance(values, (tuple, list)) else (values,)
+    return tuple(item for item in components if getattr(item, "kind", None) == kind
+                 or isinstance(item, dict) and item.get("kind") == kind)
 
 
-def _power_kw(component):
-    for key in ("nominal_power_kw", "rated_power_kw"):
+def _component(components, kind):
+    return next(iter(_components(components, kind)), None)
+
+
+def _component_model(component):
+    if isinstance(component, dict):
+        return component.get("model")
+    return getattr(component, "model", None)
+
+
+def _by_model(components, kind, model):
+    items = _components(components, kind)
+    match = next((item for item in items if _component_model(item) == model), None)
+    return match if match is not None or len(items) != 1 else items[0]
+
+
+def _attribute_number(component, keys):
+    for key in keys:
         value = component.get(key) if isinstance(component, dict) else getattr(component, key, None)
-        if value is not None and isfinite(value):
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            continue
+        if isfinite(value):
             return value
-    for key in ("nominal_power_w", "rated_power_w"):
-        value = component.get(key) if isinstance(component, dict) else getattr(component, key, None)
-        if value is not None and isfinite(value):
+    return None
+
+
+def _power_kw(component, native_key=None):
+    if native_key == "PNom":
+        value = _field_value(component, native_key)
+        if value is not None and not isinstance(value, str):
+            return float(value) / 1000
+        value = _attribute_number(component, ("nominal_power_w", "rated_power_w", "pmax_w", "pmpp_w"))
+        if value is not None:
             return value / 1000
+        value = _attribute_number(component, ("nominal_power_kw", "rated_power_kw"))
+        if value is not None:
+            return value
+        return 0
+    if native_key:
+        value = _field_value(component, native_key)
+        if value is not None and not isinstance(value, str):
+            return float(value)
+    value = _attribute_number(component, ("nominal_power_kw", "rated_power_kw"))
+    if value is not None:
+        return value
+    value = _attribute_number(component, ("nominal_power_w", "rated_power_w"))
+    if value is not None:
+        return value / 1000
     value = _number(component, "PNomConv", "PMaxOUT", "Pnom", "Pmax", "Pmpp", default=0) or 0
     return value / 1000
 
 
-def _stc_power(design, topology, pan):
-    rating = _power_kw(pan) * 1000
-    quantity = sum(item.module_count for item in topology.strings)
-    if rating > 0 and quantity > 0:
-        return rating * quantity / 1000
+def _stc_power(design, topology, components):
+    total = sum(item.module_count * _power_kw(_by_model(components, "PAN", item.module_model), "PNom")
+                for item in topology.strings
+                if _by_model(components, "PAN", item.module_model) is not None)
+    if total > 0:
+        return total
     return float(getattr(design, "target_kwp", None) or 0)
 
 
-def _ac_power(inverters, ond, fallback):
-    value = _power_kw(ond)
-    values = [value for _ in inverters if value > 0]
+def _ac_power(inverters, components, fallback):
+    values = [_power_kw(_by_model(components, "OND", item.model), "PNomConv")
+              for item in inverters]
+    values = [value for value in values if value > 0]
     return sum(values) if values else fallback
 
 
@@ -79,10 +175,11 @@ def _array_owners(topology, features):
     return {key: tuple(sorted(value)) for key, value in result.items()}
 
 
-def _equivalent_cable(target, inverters, ond, owners):
+def _equivalent_cable(target, inverter, components, owners=None):
     section = 50
     resistivity = _RESISTIVITY["copper"]
-    power_kw = _ac_power(inverters, ond, 0)
+    ond = _by_model(components, "OND", inverter.model)
+    power_kw = _power_kw(ond, "PNomConv") if ond is not None else 0
     voltage = _number(ond, "VOutConv", "VOutAC", default=400) or 400
     phases = _number(ond, "MonoTri", default=3) or 3
     factor = 3 if phases >= 3 else 2
@@ -140,22 +237,23 @@ def resolve_effects(design, *, components, topology, inverters) -> domain.Resolv
     cables = []
     if losses.ac_wiring is not None and (not isinstance(losses.ac_wiring, domain.ACLossTarget)
                                          or losses.ac_wiring.loss_fraction > 0):
-        ond = _component(components, "OND")
         if isinstance(losses.ac_wiring, domain.CableSpec):
             cable = losses.ac_wiring
             reference = resistance = temperature = actual = None
         else:
-            cable, reference, resistance, temperature, actual = _equivalent_cable(
-                losses.ac_wiring, inverters, ond, owners)
-        for inverter in inverters:
-            cables.append(domain.ResolvedCable(inverter.inverter_id, owners.get(inverter.inverter_id, ()),
-                                               cable, reference, resistance, temperature, actual))
+            for inverter in inverters:
+                cable, reference, resistance, temperature, actual = _equivalent_cable(
+                    losses.ac_wiring, inverter, components, owners)
+                cables.append(domain.ResolvedCable(inverter.inverter_id, owners.get(inverter.inverter_id, ()),
+                                                   cable, reference, resistance, temperature, actual))
+        if isinstance(losses.ac_wiring, domain.CableSpec):
+            for inverter in inverters:
+                cables.append(domain.ResolvedCable(inverter.inverter_id, owners.get(inverter.inverter_id, ()),
+                                                   cable, reference, resistance, temperature, actual))
     transformers = []
     if losses.transformers:
-        pan = _component(components, "PAN")
-        ond = _component(components, "OND")
-        stc = _stc_power(design, topology, pan) or 1.0
-        ac_power = _ac_power(inverters, ond, stc)
+        stc = _stc_power(design, topology, components) or 1.0
+        ac_power = _ac_power(inverters, components, stc)
         transformers.append(_transformer(losses.transformers.mv, "mv", stc, ac_power))
         if losses.transformers.hv:
             transformers.append(_transformer(losses.transformers.hv, "hv", stc, ac_power))
@@ -169,7 +267,7 @@ def required_variables(plant, *, mapped_wind, export_limit_kw) -> tuple[domain.V
     if mapped_wind:
         variables.append("WindVel")
     mounts = getattr(plant, "mounts", ())
-    if getattr(plant, "obstacles", ()):
+    if getattr(plant, "obstacles", ()) or getattr(plant, "tables", ()):
         variables.append("GlobShd")
     if any(getattr(mount, "partition", None) for mount in mounts):
         variables.append("ShdElec")

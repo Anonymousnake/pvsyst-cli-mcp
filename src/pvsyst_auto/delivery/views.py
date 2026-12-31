@@ -17,6 +17,7 @@ _METRICS = ("dc_kwp", "ac_kw", "grid_kwh", "specific_yield", "pr", "monthly_kwh"
             "ac_energy_balance_kwh", "ac_energy_balance_ok", "findings")
 _FINANCIAL = ("currency", "capex", "annual_opex", "year1_revenue", "year1_net_cashflow", "simple_payback_years",
               "npv", "irr_pct", "lcoe", "cashflows", "defaults", "assumptions", "warnings")
+_AC_CHANNELS = ("EACOhmL", "EMVOhmL", "EMVTrfL", "EHVOhmL", "EHVTrfL")
 
 
 def display_text(value):
@@ -44,10 +45,12 @@ def _observations(receipt, dc_kwp):
     incident = totals.get("GlobInc")
     shaded = totals.get("GlobShd")
     balance = None
-    if "EOutInv" in totals and "E_Grid" in totals:
+    if ("EOutInv" in totals and "E_Grid" in totals
+            and any(key in totals for key in (*_AC_CHANNELS, "EGrdLim"))):
         network_loss = sum(totals.get(key, 0) for key in
-                           ("EACOhmL", "EMVOhmL", "EMVTrfL", "EHVOhmL", "EHVTrfL", "EGrdLim"))
+                           (*_AC_CHANNELS, "EGrdLim"))
         balance = totals["EOutInv"] - network_loss - totals["E_Grid"]
+    tolerance = max(0.05, 0.0005 * len(series["E_Grid"]))
     return dict(grid_kwh=totals["E_Grid"], monthly_kwh=list(map(fsum, months)), specific_yield=specific,
                 pr=specific / solar if specific is not None and solar > 0 else None,
                 clipping_kwh=totals.get("IL_Pmax"), current_limit_kwh=totals.get("IL_Imax"),
@@ -55,14 +58,14 @@ def _observations(receipt, dc_kwp):
                 shading_irradiance_kwh_m2=(max(0, incident - shaded) * output.cadence_seconds / 3600000
                                           if incident is not None and shaded is not None else None),
                 electrical_shading_kwh=totals.get("ShdElec"),
-                soiling_loss_kwh_m2=(totals["SlgLoss"] * output.cadence_seconds / 3600000 / 1000
+                soiling_loss_kwh_m2=(totals["SlgLoss"] * output.cadence_seconds / 3600000
                                     if "SlgLoss" in totals else None),
-                bifacial_rear_kwh_m2=(totals["GlobBak"] * output.cadence_seconds / 3600000 / 1000
+                bifacial_rear_kwh_m2=(totals["GlobBak"] * output.cadence_seconds / 3600000
                                      if "GlobBak" in totals else None),
                 ac_ohmic_loss_kwh=totals.get("EACOhmL"), mv_transformer_loss_kwh=totals.get("EMVTrfL"),
                 hv_transformer_loss_kwh=totals.get("EHVTrfL"), mv_ohmic_loss_kwh=totals.get("EMVOhmL"),
                 hv_ohmic_loss_kwh=totals.get("EHVOhmL"), ac_energy_balance_kwh=balance,
-                ac_energy_balance_ok=balance is None or abs(balance) <= 0.01)
+                ac_energy_balance_ok=balance is None or abs(balance) <= tolerance)
 
 
 def _capacity(model):

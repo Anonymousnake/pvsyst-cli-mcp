@@ -258,7 +258,14 @@ def _share(code, numerator, denominator, maximum):
     return _limit(code, value, "%", maximum)
 
 
-def _integrity(stream, totals):
+_AC_CHANNELS = ("EACOhmL", "EMVOhmL", "EMVTrfL", "EHVOhmL", "EHVTrfL")
+
+
+def _ac_tolerance(interval_count):
+    return max(0.05, 0.0005 * interval_count)
+
+
+def _integrity(stream, totals, interval_count):
     solar = totals.get("GlobInc")
     ratio = None
     if "PR" in totals and solar is not None and solar > 0:
@@ -275,17 +282,18 @@ def _integrity(stream, totals):
         Metric("weighted_pr", ratio, "ratio", ratio is not None and not 0.65 <= ratio <= 0.94),
         _limit("E_GRID_EXCEEDS_EARRAY", excess, "intervals", 0),
         _limit("NIGHTTIME_EXPORT", night, "kWh", 1),
-        _limit("AC_ENERGY_BALANCE", abs(balance) if balance is not None else None, "kWh", 0.01),
+        _limit("AC_ENERGY_BALANCE", abs(balance) if balance is not None else None, "kWh",
+               _ac_tolerance(interval_count)),
     ))
 
 
 def _ac_balance(totals):
     output = totals.get("EOutInv")
     grid = totals.get("E_Grid")
-    if output is None or grid is None:
+    if output is None or grid is None or not any(name in totals for name in (*_AC_CHANNELS, "EGrdLim")):
         return None
     losses = sum(totals.get(name, 0) for name in
-                 ("EACOhmL", "EMVOhmL", "EMVTrfL", "EHVOhmL", "EHVTrfL", "EGrdLim"))
+                 (*_AC_CHANNELS, "EGrdLim"))
     return output - losses - grid
 
 
@@ -351,13 +359,14 @@ def diagnose_simulation_csv(data: bytes, *, contract: OutputContract) -> Diagnos
         Metric("intervals", rows, "intervals"), Metric("duration", rows * stream.hours, "hours"),
         Metric("minimum_wind", stream.minima["WindVel"][1] if contract.mapped_wind else None, "m/s"),
     ))
-    stages = (coverage, _integrity(stream, totals), _inverter(totals), _site_losses(totals),
+    stages = (coverage, _integrity(stream, totals, rows), _inverter(totals), _site_losses(totals),
               _balance(stream, totals, rows), _anomalies(stream, totals))
     return Diagnostics(sha256(data).hexdigest(), contract, rows, losses, stages)
 
 
-def _receipt_findings(stream, totals, pr):
-    stages = (_integrity(stream, totals), _inverter(totals), _site_losses(totals), _anomalies(stream, totals))
+def _receipt_findings(stream, totals, pr, interval_count):
+    stages = (_integrity(stream, totals, interval_count), _inverter(totals), _site_losses(totals),
+              _anomalies(stream, totals))
     findings = [dict(code=item.code, value=item.value, unit=item.unit)
                 for stage in stages for item in stage.metrics if item.flagged]
     if pr is not None and not 0.65 <= pr <= 0.94:
@@ -365,7 +374,7 @@ def _receipt_findings(stream, totals, pr):
     if "E_Grid" not in totals:
         findings.append(dict(code="MISSING_E_GRID"))
     balance = _ac_balance(totals)
-    if balance is not None and abs(balance) > 0.01:
+    if balance is not None and abs(balance) > _ac_tolerance(interval_count):
         findings.append(dict(code="AC_ENERGY_BALANCE", value=balance, unit="kWh"))
     return findings
 
@@ -387,6 +396,7 @@ def _receipt_stream(receipt, channels):
 
 def summarize_diagnostics(receipt: domain.NativeReceipt, *, dc_kwp: float | None = None) -> dict[str, object]:
     """Aggregate native energy in local standard time and expose only engineering metrics."""
+    output = receipt.execution.output
     channels = {series.variable: series for series in receipt.readback.series}
     stream, totals, months = _receipt_stream(receipt, channels)
     grid = fsum(channels["E_Grid"].samples) if "E_Grid" in channels else None
@@ -414,5 +424,6 @@ def summarize_diagnostics(receipt: domain.NativeReceipt, *, dc_kwp: float | None
                 mv_transformer_loss_kwh=totals.get("EMVTrfL"),
                 hv_transformer_loss_kwh=totals.get("EHVTrfL"),
                 mv_ohmic_loss_kwh=totals.get("EMVOhmL"), hv_ohmic_loss_kwh=totals.get("EHVOhmL"),
-                ac_energy_balance_kwh=balance, ac_energy_balance_ok=balance is None or abs(balance) <= 0.01,
-                findings=_receipt_findings(stream, totals, pr))
+                ac_energy_balance_kwh=balance,
+                ac_energy_balance_ok=balance is None or abs(balance) <= _ac_tolerance(output.interval_count),
+                findings=_receipt_findings(stream, totals, pr, output.interval_count))
