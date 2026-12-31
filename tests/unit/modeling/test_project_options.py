@@ -203,6 +203,8 @@ class ProjectOptionsTests(SurveyCase):
         fields, _ = resolve_fields(design, topology=wires, components=parts)
         pair = resolve_scene(design, fields, wires, parts, ledger=None).tables
         self.assertEqual([t.orientation_id for t in pair], [1, 2])
+        origins = [tuple(round(x, 6) for x in t.origin_m) for t in (plant.tables[0], *pair)]
+        self.assertEqual(origins, [(-1.9, -6, 2.5), (-3, 0, 0), (-3, 0, 0)])
         self.assertEqual({s.mppt for s in wires.strings}, {1, 2})
 
         mixed = replace(dome, dome=domain.DomeSpec(wiring="mixed"))

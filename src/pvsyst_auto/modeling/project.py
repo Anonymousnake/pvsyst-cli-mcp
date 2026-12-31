@@ -83,7 +83,10 @@ def _field(design, geometry, circuits, mount):
     else:
         quantity = sum(c.module_count for c in circuits)
         columns, rows, pitch = _fixed_grid(design, geometry, quantity, size, width, depth)
-    return Field(design.family, geometry.tilt_deg, 180 if geometry.azimuth_deg == -180 else geometry.azimuth_deg,
+    tracking = mount.tracking if mount else None
+    tilt = 0 if tracking else geometry.tilt_deg
+    azimuth = tracking.axis_azimuth_deg if tracking else geometry.azimuth_deg
+    return Field(design.family, tilt, 180 if azimuth == -180 else azimuth,
                  width, depth, geometry.elevation_m or 0, pitch, *size, columns, rows,
                  0.015 if design.wiring_loss is None else design.wiring_loss,
                  0.02 if design.mismatch is None else design.mismatch)
@@ -109,13 +112,15 @@ def _fixed_grid(design, geometry, quantity, size, width, depth):
     return columns, rows, pitch
 
 
-def _origins(design, geometry, field, prior):
+def _origins(design, geometry, field, prior, mount):
     prefix = "geometry." if len(design.geometry) == 1 else f"geometry.{geometry.plane_id}."
     panel = prior.get("module")
     dimensions = {"module_width_m": "PAN.LargApp", "module_length_m": "PAN.LongApp"}
     for member in members_of(Field):
         key = member.name
-        value = getattr(field, key)
+        # Keep the original survey angles distinct from the resolved horizontal tracker axis.
+        survey_angle = mount and mount.tracking and key in ("tilt_deg", "azimuth_deg")
+        value = getattr(geometry if survey_angle else field, key)
         if key in dimensions:
             locator = dimensions[key]
             source = panel.source if panel and panel.kind == "document_fact" else locator
@@ -158,9 +163,10 @@ def resolve_fields(
     origins = {}
     for geometry in design.geometry:
         circuits = groups[geometry.plane_id]
-        field = _field(design, geometry, circuits, mounts.get(geometry.plane_id))
+        mount = mounts.get(geometry.plane_id)
+        field = _field(design, geometry, circuits, mount)
         fields.append(field)
-        for item in _origins(design, geometry, field, prior):
+        for item in _origins(design, geometry, field, prior, mount):
             origins[item.parameter] = item
         if len(circuits) > 1:
             for circuit in circuits:

@@ -141,7 +141,8 @@ def _bifacial(circuit, mount, field, features, orientation):
             f"{pan.model}: missing bifacial PAN flag 0x00800000")
     declared = _number(native, "BifacialityFactor", optional=True)
     factor = spec.bifaciality_factor if spec.bifaciality_factor is not None else declared
-    require(factor is not None and 0 < factor <= 1 and declared in (None, factor),
+    require(factor is not None and 0 < factor <= 1
+            and (declared is None or math.isclose(declared, factor, rel_tol=0, abs_tol=1e-6)),
             f"{pan.model}: missing or conflicting PAN bifaciality factor")
     albedo = spec.ground_albedo if spec.ground_albedo is not None else features.losses.albedo
     require(not isinstance(albedo, tuple), "supply scalar bifacial ground_albedo with monthly project albedo")
@@ -280,7 +281,11 @@ def _bays(racks, ids):
             for _ in range(rack.copies):
                 yield tuple((rack, key) for key in orientations)
     require(len(faces["front"]) == len(faces["back"]), "Dome needs matching front and back tables")
-    yield from zip(faces["front"], faces["back"])
+    for front, back in zip(faces["front"], faces["back"]):
+        # With a shared low-edge origin each face reconstructs the ridge from its own slope length.
+        require(math.isclose(front[0].depth, back[0].depth, rel_tol=0, abs_tol=1e-6),
+                "Dome slopes must meet at the same ridge height")
+        yield front, back
 
 
 def _fits_site(bounds, boundary, cutouts, g):
@@ -303,8 +308,7 @@ def _positions(g, mount, field, bays):
     occupied = 0
     for bay in bays:
         width = max(rack.width for rack, _ in bay)
-        # Each paired face contributes its own projection and half of the ridge gap.
-        depth = sum(rack.footprint for rack, _ in bay) / len(bay)
+        depth = max(rack.footprint for rack, _ in bay)
         while True:
             require(width <= right - left + 1e-7 and y + depth <= top + 1e-7,
                     f"{g.plane_id}: insufficient space for {bay[0][0].circuit.id} tables")
@@ -346,19 +350,21 @@ def _overlaps(first, second):
 
 def _place(g, field, mount, bays, prior):
     tracking = mount.tracking
-    frame = _frame(g.origin_m, tracking.axis_azimuth_deg if tracking else g.azimuth_deg)
+    frame = _frame(g.origin_m, field.azimuth_deg)
     envelopes = []
     for bay, x, y, width, depth, eave in _positions(g, mount, field, bays):
         if tracking:
             centre = y + depth / 2
             z = field.elevation_m + tracking.axis_height_m + (centre - eave) * math.tan(
                 math.radians(tracking.pitch_slope_deg))
-            point = frame.world(centre, x, z)
+            # TypeOrigine=2 starts at the axis endpoint and extends along native +Y.
+            point = frame.world(centre, x + width, z)
             sweep = depth / 2 * math.sin(math.radians(max(-tracking.min_phi_deg, tracking.max_phi_deg)))
             envelope = _rectangle(frame, y, x, depth, width, z - sweep, z + sweep)
         else:
             z = _height(mount, field, y - eave)
-            point = frame.world(x, y, z)
+            # TypeOrigine=1 spans [-width, 0] in native X. A Dome is centred on its front edge.
+            point = frame.world(x + width / 2 if mount.dome else x, y, z)
             rise = max(r.depth for r, _ in bay) * math.sin(math.radians(g.tilt_deg))
             envelope = _rectangle(frame, x, y, width, depth, z, z + rise)
         require(not any(_overlaps(envelope, other) for other in prior), f"{g.plane_id}: overlapping tables")
@@ -386,7 +392,9 @@ def resolve_scene(design, fields, topology, components, *, ledger) -> domain.Res
     """Resolve all physical placements before asking the effects solver for circuit losses.
 
     Positions and obstacle vertices in the solved scene are native west/south/up.
-    A tracker's width runs along its axis and its depth includes the central gap.
+    Fixed and Dome width/depth are LongShed/LargShed for one face. A tracker
+    uses width along the axis (LargShed) and depth across it (LongShed, including
+    the central gap). Origins are ready for DOrigine without another transform.
     """
     features = design.features
     mounts = {m.plane_id: m for m in features.mounts}
