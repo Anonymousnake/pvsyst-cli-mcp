@@ -1,6 +1,7 @@
 """Profile-local launch ledger. A committed reservation precedes any process creation."""
 
 from contextlib import closing, contextmanager
+import logging
 from pathlib import Path
 import re
 import sqlite3
@@ -10,10 +11,7 @@ from ..domain import (
     Attempt, NativeExecutionPlan, NativeReceipt, VerificationFinding, fingerprint, require,
 )
 from .materialize import guard_path, inventory
-
-
-class UncertainLaunch(ValueError):
-    """Keep the reservation open until independent process evidence is reconciled."""
+from .windows import UncertainLaunch, check_recovery_lock
 
 
 @contextmanager
@@ -82,6 +80,26 @@ def reconcile(database, case_id: str, launch_id: str, *, resumed: bool, evidence
         _transition(database, matches[0], "post_start_failure" if resumed else "pre_start_failure", evidence_sha256)
 
 
+def _recover_stale(database, case_id):
+    pending = database.execute("""SELECT launch_id FROM attempts JOIN requests USING(request_id)
+                                  WHERE case_id=? AND status IN ('reserved', 'started')""", (case_id,)).fetchone()
+    if pending is None:
+        return
+    # Commit recovery even when the next reservation will exceed the new allowance.
+    with database:
+        database.execute("BEGIN IMMEDIATE")
+        rows = _history(database, case_id)
+        require(rows and rows[-1]["launch_id"] == pending["launch_id"]
+                and rows[-1]["status"] in ("reserved", "started"), "pending launch changed during recovery")
+        directory = Path(database.execute("PRAGMA database_list").fetchone()["file"]).parent
+        check_recovery_lock(directory)
+        row = rows[-1]
+        status = "post_start_failure" if row["status"] == "started" else "pre_start_failure"
+        evidence = fingerprint("recovered_interrupted", row["status"], row["checksum"])
+        _transition(database, row, status, evidence)
+    logging.getLogger(__name__).warning("recovered_interrupted launch %s (%s)", row["launch_id"], row["status"])
+
+
 class Launch:
     def __init__(self, database, case_id, budget, request_id, plan, original, effective):
         self.database = database
@@ -95,12 +113,15 @@ class Launch:
         self.finished = False
         self.prior = ()
         self.run_id = None
+        require(budget is None or type(budget) is int and 0 < budget < 2**63, "invalid launch budget")
+        _recover_stale(database, case_id)
         with database:
             database.execute("BEGIN IMMEDIATE")
-            seed = fingerprint("native-case", case_id, budget)
-            database.execute("INSERT OR IGNORE INTO cases VALUES (?, ?, ?)", (case_id, budget, seed))
-            stored = database.execute("SELECT budget FROM cases WHERE case_id=?", (case_id,)).fetchone()
-            require(stored[0] == budget, "case budget changed")
+            # The original budget seeds the immutable checksum chain. Only the caller's
+            # current allowance limits new starts. Zero is the seed for an unbounded case.
+            initial = budget if budget is not None else 0
+            seed = fingerprint("native-case", case_id, initial)
+            database.execute("INSERT OR IGNORE INTO cases VALUES (?, ?, ?)", (case_id, initial, seed))
             self._reserve(budget)
 
     def _reserve(self, budget):
@@ -111,8 +132,7 @@ class Launch:
         require(request["binding"] == self.binding and request["case_id"] == self.case_id,
                 "request ID already bound to a different payload")
         rows = _history(database, self.case_id)
-        pending = database.execute("SELECT 1 FROM attempts WHERE status IN ('reserved', 'started') LIMIT 1")
-        require(pending.fetchone() is None, "uncertain launch: reconcile before retry")
+        require(not any(row["status"] in ("reserved", "started") for row in rows), "pending launch for this case")
         self.prior = tuple(Attempt(row["launch_id"], row["status"], row["checksum"]) for row in rows
                            if row["request_id"] == self.request_id)
         self.run_id = request["run_id"]
@@ -122,9 +142,10 @@ class Launch:
             self.finished = True
             return
         require(not any(item.status == "success" for item in self.prior), "missing sealed run ID")
-        require(sum(row["status"] != "pre_start_failure" for row in rows) < budget, "launch budget exhausted")
+        spent = sum(row["status"] != "pre_start_failure" for row in rows)
+        require(budget is None or spent < budget, "launch budget exhausted")
         self.launch_id = uuid4().hex
-        self.previous = rows[-1]["checksum"] if rows else fingerprint("native-case", self.case_id, budget)
+        self.previous = database.execute("SELECT head FROM cases WHERE case_id=?", (self.case_id,)).fetchone()[0]
         checksum = _checksum(self.previous, self.binding, self.launch_id, "reserved", None)
         database.execute("INSERT INTO attempts VALUES (NULL, ?, ?, 'reserved', NULL, ?)",
                          (self.launch_id, self.request_id, checksum))
@@ -144,7 +165,7 @@ class Launch:
                 require(row["status"] == "reserved", "missing reservation")
                 _transition(self.database, row, "started")
         except Exception as error:
-            raise UncertainLaunch("resume accounting failed: reconcile before retry") from error
+            raise UncertainLaunch("resume accounting failed. Retry after PVsystCLI.exe exits") from error
 
     def failed(self, error: BaseException) -> None:
         if self.finished or isinstance(error, UncertainLaunch) or not isinstance(error, Exception):

@@ -3,12 +3,15 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
+from pvsyst_auto import bootstrap
 from pvsyst_auto.domain import Dependency, OutputContract
 from pvsyst_auto.native.materialize import guard_path, materialization_digest, relative
 from pvsyst_auto.native.outputs import emit_sfi, validate_readback
 from pvsyst_auto.native.readback import intervals
-from pvsyst_auto.native.windows import protect_profile
+from pvsyst_auto.native.receipt import Launch, journal
+from pvsyst_auto.native.windows import profile_queue, protect_profile
 
 
 class ExportContractTests(unittest.TestCase):
@@ -73,6 +76,47 @@ class ExportContractTests(unittest.TestCase):
 
 
 class WorkspaceTests(unittest.TestCase):
+    def test_native_provider_requires_one_factory_and_absolute_executable(self):
+        with patch.object(bootstrap, "distribution") as distribution, patch.dict(bootstrap.os.environ, {}, clear=True):
+            package = distribution.return_value
+            package.locate_file.return_value = bootstrap.__file__
+            select = package.entry_points.select
+            factory = package.factory
+            root = Path(bootstrap.__file__).parent
+            for entries, env in (((factory,), {}), ((factory,), {"ProgramFiles": "."}),
+                                 ((factory,), {"PVSYST_CLI": "cli.exe", "ProgramFiles": str(root)}),
+                                 ((), {"ProgramFiles": str(root)}), ((factory, factory), {"ProgramFiles": str(root)})):
+                select.return_value = entries
+                with patch.dict(bootstrap.os.environ, env):
+                    self.assertIsInstance(bootstrap._provider(root), bootstrap.OfflineProvider)
+            factory.load.assert_not_called()
+            select.return_value = (factory,)
+            with patch.dict(bootstrap.os.environ, {"ProgramFiles": str(root)}):
+                self.assertIs(bootstrap._provider(root), factory.load.return_value.return_value)
+
+    def test_allowance_changes_preserve_starts_and_recover_only_the_locked_case(self):
+        with TemporaryDirectory() as temporary, self.assertLogs("pvsyst_auto.native.receipt"):
+            root = Path(temporary)
+            ini = root / "PVsystCLI.ini"
+            with journal(root / "native-session") as db:
+                def reserve(case, budget):
+                    return Launch(db, case, budget, case, "plan", "original", "effective")
+
+                with profile_queue(ini, 1):
+                    first = reserve("A", 1)
+                    first.started()
+                    first.failed(TimeoutError())
+                    reserve("A", 2).started()
+                with profile_queue(root / "other.ini", 1), self.assertRaisesRegex(ValueError, "matching profile"):
+                    reserve("A", None)
+                with profile_queue(ini, 1):
+                    reserve("B", 1)
+                    with self.assertRaisesRegex(ValueError, "exhausted"):
+                        reserve("A", 2)
+                    self.assertEqual([a.status for a in reserve("A", None).prior], ["timeout", "post_start_failure"])
+                with profile_queue(ini, 1):
+                    self.assertFalse(reserve("B", 1).prior[0].charged)
+
     def test_layout_and_digest_bind_role_path_and_bytes(self):
         pan = Dependency("PAN", "Demo.PAN", sha256(b"module").hexdigest(), True)
         self.assertEqual(relative(pan), "ComposPV/PVmodules/Demo.PAN")
@@ -102,7 +146,7 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(ini.read_bytes(), b"[System]\nDataPath=old\nOther=after\n[Working]\nProject=old\n")
             self.assertFalse(ini.with_suffix(".ini.pending").exists())
 
-    def test_unrelated_selection_conflict_keeps_recovery_evidence(self):
+    def test_interrupted_profile_restores_only_when_idle_with_a_readable_backup(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             ini = root / "PVsystCLI.ini"
@@ -110,9 +154,17 @@ class WorkspaceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "foreign workspace"):
                 with protect_profile(ini, root):
                     ini.write_bytes(b"[System]\nDataPath=unrelated\n")
-            with self.assertRaisesRegex(ValueError, "pending profile"):
-                with protect_profile(ini, root):
-                    self.fail("pending profile must prevent dispatch")
+            pending = ini.with_suffix(".ini.pending")
+            with patch("pvsyst_auto.native.windows._cli_running", return_value=True):
+                with self.assertRaisesRegex(ValueError, "is running"), protect_profile(ini, root):
+                    self.fail("external process must prevent dispatch")
+            with self.assertLogs("pvsyst_auto.native.windows"), protect_profile(ini, root):
+                self.assertEqual(ini.read_bytes(), b"[System]\nDataPath=old\n")
+            self.assertFalse(pending.exists())
+            pending.write_bytes(b"present\n\0")
+            with self.assertRaisesRegex(ValueError, "damaged"), protect_profile(ini, root):
+                self.fail("damaged backup must prevent dispatch")
+            self.assertEqual(pending.read_bytes(), b"present\n\0")
 
     def test_first_run_removes_transient_selection_not_new_unrelated_settings(self):
         with TemporaryDirectory() as temporary:

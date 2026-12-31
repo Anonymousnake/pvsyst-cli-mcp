@@ -46,9 +46,15 @@ def _provider(root):
         return OfflineProvider()
     if Path(package.locate_file("pvsyst_auto/bootstrap.py")).resolve() != Path(__file__).resolve():
         return OfflineProvider()
-    factory, = package.entry_points.select(group="pvsyst_auto.native", name="windows")
-    default = Path(os.environ.get("ProgramFiles", "")) / "PVsyst8.1.7" / "PVsystCLI.exe"
-    executable = Path(os.environ.get("PVSYST_CLI", default))
+    factories = package.entry_points.select(group="pvsyst_auto.native", name="windows")
+    if len(factories) != 1:
+        return OfflineProvider()
+    override = os.environ.get("PVSYST_CLI")
+    base = Path(override if override is not None else os.environ.get("ProgramFiles", ""))
+    if not base.is_absolute():
+        return OfflineProvider()
+    executable = base if override is not None else base / "PVsyst8.1.7" / "PVsystCLI.exe"
+    factory, = factories
     return factory.load()(executable, root / ".pvsyst" / "native")
 
 

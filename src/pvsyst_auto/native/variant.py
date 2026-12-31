@@ -3,8 +3,10 @@
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
+from hashlib import sha256
 from pathlib import PurePosixPath
 import re
+from unicodedata import normalize
 
 from ..domain import Inverter, Loss, NativeExecutionPlan, SavedModel, StringAssignment, Topology, require
 from .materialize import digest, native_text, one
@@ -16,10 +18,34 @@ def lines(data: bytes) -> list[str]:
     return [line.strip() for line in text.splitlines() if line.strip()]
 
 
-def value(rows, key: str) -> str:
+SITE_LABEL = "PVSYST_AUTO_SITE_UTF8="
+
+
+def site_identifier(site: str) -> str:
+    require(type(site) is str and site.strip(), "invalid site identifier")
+    if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9 _-]{0,60}", site) and not site.endswith(" "):
+        return site
+    prefix = "".join(c for c in normalize("NFKD", site) if c.isascii() and c.isalnum()) or "Site"
+    return prefix[:44] + "-" + sha256(site.encode("utf-8")).hexdigest()[:16]
+
+
+def _raw_value(rows, key: str) -> str:
     matches = [line.partition("=")[2].strip() for line in rows if line.partition("=")[0].strip() == key]
     require(len(matches) == 1 and matches[0], f"mandatory_readback: missing or ambiguous {key}")
     return matches[0]
+
+
+def value(rows, key: str) -> str:
+    raw = _raw_value(rows, key)
+    if key in ("Site", "SiteM"):
+        labels = [line.rpartition(SITE_LABEL)[2] for line in rows
+                  if line.partition("=")[0].strip() == "Comment" and SITE_LABEL in line]
+        if labels:
+            require(len(labels) == 1, "ambiguous native site label")
+            name = bytes.fromhex(labels[0]).decode("utf-8")
+            require(site_identifier(name) == raw, "native site identifier mismatch")
+            return name
+    return raw
 
 
 def number(rows, key: str) -> Decimal:
@@ -75,12 +101,16 @@ def own_fields(rows):
     return result
 
 
-def site_offset(plan: NativeExecutionPlan, inputs: dict[str, bytes]) -> int:
+def _site_binding(plan, inputs):
     site = single(lines(inputs[one(plan, "SIT").name]), "pvSite")
     offset = number(site, "TimeZone") * 60
     require(-720 <= offset <= 840 and offset == int(offset), "invalid site UTC offset")
     require(value(site, "Site") == plan.model.spec.intent.site, "site mismatch")
-    return int(offset)
+    return int(offset), _raw_value(site, "Site")
+
+
+def site_offset(plan: NativeExecutionPlan, inputs: dict[str, bytes]) -> int:
+    return _site_binding(plan, inputs)[0]
 
 
 def _check_context(plan, inputs, rows):
@@ -88,12 +118,12 @@ def _check_context(plan, inputs, rows):
     met = PurePosixPath(one(plan, "MET").name).name.casefold()
     require(value(own_fields(project), "MeteoFileName").casefold() == met
             and value(own_fields(single(rows, "pvMeteo")), "NomF").casefold() == met, "weather binding mismatch")
-    offset = site_offset(plan, inputs)
+    offset, identifier = _site_binding(plan, inputs)
     site_name = PurePosixPath(one(plan, "SIT").name).name.casefold()
     require("PVObject_SiteSimul=pvSite" in rows and "PVObject_SitePrj=pvSite" in project,
             "missing native simulation or project site")
     for site in blocks(project, "pvSite") + blocks(rows, "pvSite"):
-        require(number(site, "TimeZone") * 60 == offset and value(site, "Site") == plan.model.spec.intent.site,
+        require(number(site, "TimeZone") * 60 == offset and _raw_value(site, "Site") == identifier,
                 "native site mismatch")
         if any(line.partition("=")[0].strip() == "NomF" for line in site):
             require(value(site, "NomF").casefold() == site_name, "native site reference mismatch")
@@ -215,6 +245,7 @@ def _sharing(nodes, arrays):
         require(len(identifiers) == 1 and all(_flags(arrays[member]) & 0x400 for member in members),
                 "inconsistent power-sharing group")
         identifier = identifiers.pop()
+        require(identifier in members, "invalid power-sharing leader")
         require(groups.setdefault(identifier, members) == members, "unrelated shared inverters")
 
 

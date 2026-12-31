@@ -13,9 +13,10 @@ from pvsyst_auto.domain import DeltaOp, Socket
 from pvsyst_auto.intake import Station
 from pvsyst_auto.modeling.project import Field, approval, field_geometry, placement, solve
 from pvsyst_auto.native.compiler import compile_field, verify_scene
+from pvsyst_auto.native.conversion import _label_site, _validate_site
 from pvsyst_auto.native.materialize import check_inventory
 from pvsyst_auto.native.session import NativeWorkspaceSession, compile_native_plan
-from pvsyst_auto.native.variant import blocks, lines, own_fields, saved_model, single, value
+from pvsyst_auto.native.variant import blocks, lines, own_fields, saved_model, single, site_identifier, value
 from tests.support.electrical import SurveyCase
 from tests.support.plant import inverter_sample, panel_sample
 
@@ -313,6 +314,20 @@ class FieldCompilationTests(SurveyCase):
         with self.assertRaisesRegex(ValueError, "wrong delta target or unit: rows"):
             self.compile(parent, original.variant, (*changes[:-1], replace(changes[-1], after_value=4)))
 
+    def test_unicode_station_identifier_and_rounded_coordinates(self):
+        name = "上海-A:1"
+        self.station = replace(self.station, site=name)
+        identifier = site_identifier(name)
+        self.assertRegex(identifier, r"^[A-Za-z0-9_-]{1,61}$")
+        self.assertNotEqual(identifier, site_identifier("北京-A:1"))
+        raw = self.sit.replace(b"Harbor Mill", identifier.encode() + b"\nLatitude=51.71\nLongitude=-2.19\nAltitude=21")
+        _validate_site(raw, identifier, 51.7, -2.2, 19, 0)
+        with self.assertRaisesRegex(ValueError, "differs"):
+            _validate_site(raw, identifier, 51.69, -2.2, 19, 0)
+        self.sit = _label_site(raw, name)
+        self.met = _label_site(self.met.replace(b"Harbor Mill", identifier.encode()), name)
+        self.compile()
+
     def test_multiple_groups_sharing_physical_inverters_and_non_south_roof(self):
         self.roof()
         self.sensitivity.add("Loft")
@@ -338,6 +353,9 @@ class FieldCompilationTests(SurveyCase):
     def test_corrupted_circuit_orientation_and_simultaneously_rewritten_scene_fail(self):
         self.roof()
         result = self.compile()
+        changed = result.variant.replace(b"PowerSharingInverterId=1", b"PowerSharingInverterId=9")
+        with self.assertRaisesRegex(ValueError, "invalid power-sharing leader"):
+            saved_model(result.plan, {**result.inputs, "Field.VC0": changed})
         for initial, replacement in ((b"Orientations, list of=2", b"Orientations, list of=1"),
                                      (b"FieldAzim=-77", b"FieldAzim=77"), (b"NInvMPPT=4", b"NInvMPPT=3"),
                                      (b"PowerSharingInverterId=1", b"PowerSharingInverterId=2"),
