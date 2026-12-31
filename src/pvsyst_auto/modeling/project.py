@@ -2,7 +2,6 @@
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass, fields as members_of, replace
-from decimal import Decimal
 import json
 import math
 from typing import Literal
@@ -10,11 +9,15 @@ from typing import Literal
 from .. import domain
 from ..domain.evidence import equivalent
 from ..domain.values import Value, finite_number, logical_name_key, require
-from .electrical import _fields, _number, validate_electrical
+from .effects import required_variables
+from .electrical import validate_electrical
 from .ground import GroundFitError, GroundOptions, plan_ground_layout
 from .reconcile import reconcile
 from .roof import RoofFitError, RoofOptions, plan_roof_layout
-from .wiring import ac_rating, check_inventory
+from .scene import panel_dimensions, rack_sizes, resolve_scene, table_columns
+from .wiring import (
+    array_circuits, check_capacity, checked_circuits, component_pool, physical_inverters, study_components,
+)
 
 __all__ = ("Field", "evidence_holds", "resolve_fields", "solve", "placement")
 
@@ -71,24 +74,25 @@ def _dimensions(geometry):
     return geometry.width_m, geometry.depth_m
 
 
-def _table_columns(units, available, depth, projected, pitch):
-    """Choose the widest complete table that fits, including side-by-side tables."""
-    bands = 1 + math.floor((depth - projected + 1e-7) / max(projected, pitch))
-    if available <= 0 or bands <= 0:
-        return 1
-    best = 1
-    for divisor in range(1, min(available, math.isqrt(units)) + 1):
-        if units % divisor:
-            continue
-        for columns in (units // divisor, divisor):
-            if best < columns <= available and units // columns <= bands * (available // columns):
-                best = columns
-    # The existing placement check reports exact capacity for an infeasible site.
-    return best
-
-
-def _field(design, geometry, quantity, size):
+def _field(design, geometry, circuits, mount):
+    size = panel_dimensions(circuits[0].module)
     width, depth = _dimensions(geometry)
+    if mount:
+        racks, pitch = rack_sizes(geometry, mount, circuits, width, depth, design.family)
+        columns, rows = racks[0].columns, racks[0].rows
+    else:
+        quantity = sum(c.module_count for c in circuits)
+        columns, rows, pitch = _fixed_grid(design, geometry, quantity, size, width, depth)
+    tracking = mount.tracking if mount else None
+    tilt = 0 if tracking else geometry.tilt_deg
+    azimuth = tracking.axis_azimuth_deg if tracking else geometry.azimuth_deg
+    return Field(design.family, tilt, 180 if azimuth == -180 else azimuth,
+                 width, depth, geometry.elevation_m or 0, pitch, *size, columns, rows,
+                 0.015 if design.wiring_loss is None else design.wiring_loss,
+                 0.02 if design.mismatch is None else design.mismatch)
+
+
+def _fixed_grid(design, geometry, quantity, size, width, depth):
     across, length = size
     rows = geometry.module_rows or 1
     require(quantity % rows == 0, f"{quantity} modules cannot fill {rows} rows per table")
@@ -102,22 +106,21 @@ def _field(design, geometry, quantity, size):
         if not geometry.boundary and not geometry.exclusions:
             margin = 2 * geometry.setback_m
             available = math.floor((width - margin + 1e-7) / across)
-            columns = _table_columns(quantity // rows, available, depth - margin, projected, pitch)
+            columns = table_columns(quantity // rows, available, depth - margin, projected, pitch)
     require(quantity % (columns * rows) == 0,
             f"{quantity} modules cannot fill complete {columns} x {rows} tables on {geometry.plane_id}")
-    return Field(design.family, geometry.tilt_deg, 180 if geometry.azimuth_deg == -180 else geometry.azimuth_deg,
-                 width, depth, geometry.elevation_m or 0, pitch, across, length, columns, rows,
-                 0.015 if design.wiring_loss is None else design.wiring_loss,
-                 0.02 if design.mismatch is None else design.mismatch)
+    return columns, rows, pitch
 
 
-def _origins(design, geometry, field, prior):
+def _origins(design, geometry, field, prior, mount):
     prefix = "geometry." if len(design.geometry) == 1 else f"geometry.{geometry.plane_id}."
     panel = prior.get("module")
     dimensions = {"module_width_m": "PAN.LargApp", "module_length_m": "PAN.LongApp"}
     for member in members_of(Field):
         key = member.name
-        value = getattr(field, key)
+        # Keep the original survey angles distinct from the resolved horizontal tracker axis.
+        survey_angle = mount and mount.tracking and key in ("tilt_deg", "azimuth_deg")
+        value = getattr(geometry if survey_angle else field, key)
         if key in dimensions:
             locator = dimensions[key]
             source = panel.source if panel and panel.kind == "document_fact" else locator
@@ -144,25 +147,33 @@ def _origins(design, geometry, field, prior):
 def resolve_fields(
     design: domain.DirectDesignSpec,
     *,
-    module: domain.NativeComponentSnapshot,
+    module: domain.NativeComponentSnapshot | None = None,
     topology: domain.Topology,
+    components: tuple[domain.NativeComponentSnapshot, ...] = (),
 ) -> tuple[tuple[Field, ...], tuple[domain.InputProvenance, ...]]:
     """Derive all compiler fields from the survey, PAN dimensions and string inventory."""
-    require(module.kind == "PAN", "supply module dimensions from PAN")
-    check_inventory(design, module, topology)
-    native = _fields(module)
-    size = _number(native, "LargApp"), _number(native, "LongApp")
-    require(min(size) > 0, "invalid PAN dimensions")
-    counts = _counts(topology)
-    require(counts.keys() == {g.plane_id for g in design.geometry}, "geometry and wiring plane mismatch")
+    pool = component_pool(components, module)
+    groups = defaultdict(list)
+    for circuit in checked_circuits(design, topology, pool):
+        groups[circuit.plane_id].append(circuit)
+    require(groups.keys() == {g.plane_id for g in design.geometry}, "geometry and wiring plane mismatch")
+    mounts = {m.plane_id: m for m in design.features.mounts} if isinstance(design, domain.DetailedDesignSpec) else {}
     prior = {item.parameter: item for item in design.provenance}
     fields = []
     origins = {}
     for geometry in design.geometry:
-        field = _field(design, geometry, counts[geometry.plane_id], size)
+        circuits = groups[geometry.plane_id]
+        mount = mounts.get(geometry.plane_id)
+        field = _field(design, geometry, circuits, mount)
         fields.append(field)
-        for item in _origins(design, geometry, field, prior):
+        for item in _origins(design, geometry, field, prior, mount):
             origins[item.parameter] = item
+        if len(circuits) > 1:
+            for circuit in circuits:
+                for name, value in zip(("LargApp", "LongApp"), panel_dimensions(circuit.module)):
+                    parameter = f"subarrays.{circuit.id}.module.{name}"
+                    origins[parameter] = domain.InputProvenance(parameter, str(value), "document_fact",
+                                                                circuit.module.model, "PAN." + name)
     if design.export_limit_kw is None:
         grid = domain.InputProvenance("grid.export_limit_kw", "无额外限电", "system_default",
                                       "default_no_export_cap", "Verify the export setpoint at the grid connection.")
@@ -231,15 +242,23 @@ def _fact(facts, key, subject=None, *, scope=None, optional=False):
 
 def _equipment(ledger, facts, components):
     entries = []
-    for kind, snapshot in zip(("module", "inverter"), components, strict=True):
-        fact = _fact(facts, "equipment", scope=kind)
-        require(fact.normalized == snapshot.model, "equipment identity mismatch")
-        for source in ledger.sources:
-            if source.source_id == fact.source_id and source.revision == fact.revision:
-                if source.source_id == "input:" + kind or any(
-                        d.logical_id == source.source_id and d.display_name.lower().endswith((".pan", ".ond"))
-                        for d in ledger.documents):
-                    require(source.sha256 == snapshot.sha256, "equipment digest mismatch")
+    files = {d.logical_id for d in ledger.documents if d.display_name.lower().endswith((".pan", ".ond"))}
+    sources = {(s.source_id, s.revision): s for s in ledger.sources}
+    equipment = defaultdict(list)
+    for fact in facts:
+        if fact.field == "equipment":
+            equipment[fact.scope, fact.normalized].append(fact)
+    require(len(components) != 2 or len(equipment) == 2, "conflicting equipment")
+    for snapshot in components:
+        kind = "module" if snapshot.kind == "PAN" else "inverter"
+        matches = equipment[kind, snapshot.model]
+        require(matches, f"equipment identity mismatch: {snapshot.model}")
+        direct = {"input:" + kind, f"input:{kind}:{snapshot.model}"}
+        bound = [f for f in matches if f.source_id in direct or f.source_id in files]
+        for citation in bound:
+            source = sources[citation.source_id, citation.revision]
+            require(source.sha256 == snapshot.sha256, f"equipment digest mismatch: {snapshot.model}")
+        fact = min(bound or matches, key=lambda f: f.fact_id)
         entries.append(domain.Equipment(kind, snapshot.model, snapshot.sha256, fact.fact_id))
     return tuple(entries)
 
@@ -253,7 +272,7 @@ def _derived(key, value, subject, scope, inputs, rule):
     return fact, domain.Derivation(identity, ids, rule)
 
 
-def _bind_geometry(ledger, facts, design, fields, topology, module):
+def _bind_geometry(ledger, facts, design, fields, topology, modules):
     by_id = {fact.fact_id: fact for fact in facts}
     counts = _counts(topology)
     losses = tuple(f for f in facts if f.field in ("wiring_loss", "mismatch"))
@@ -266,13 +285,14 @@ def _bind_geometry(ledger, facts, design, fields, topology, module):
         for fact in applied:
             require(fact.normalized == getattr(field, fact.field), f"conflicting {fact.field}")
         rings = _drawing_inputs(ledger, facts, geometry, design)
-        inputs = (survey, module, *applied, *(by_id[i] for i in rings))
+        models = dict.fromkeys(s.module_model for s in topology.strings if s.plane_id == key)
+        inputs = (survey, *(modules[m] for m in models), *applied, *(by_id[i] for i in rings))
         derived.append(_derived("geometry", domain.canonical_bytes(field).decode(), key, "plane", inputs, "field"))
         planes.append(domain.Plane(key, field.tilt_deg, field.azimuth_deg, counts[key], derived[-1][0].fact_id))
     return tuple(planes), derived
 
 
-def _intent(design, facts, topology, weather, wind, derived):
+def _intent(design, facts, topology, weather, wind, derived, plant):
     site = _fact(facts, "site")
     require(design.site is None or site.normalized == design.site.name, "site identity mismatch")
     count = sum(s.module_count for s in topology.strings)
@@ -285,16 +305,23 @@ def _intent(design, facts, topology, weather, wind, derived):
     limit = _fact(facts, "export_limit", optional=True)
     require((limit.normalized if limit is not None else None) == design.export_limit_kw,
             "conflicting export_limit_kw")
-    return domain.PhysicalIntent(site.normalized, site.fact_id, weather, count, total.fact_id, wind,
-                                 design.export_limit_kw, limit.fact_id if limit is not None else None)
+    args = (site.normalized, site.fact_id, weather, count, total.fact_id, wind,
+            design.export_limit_kw, limit.fact_id if limit is not None else None)
+    if plant is not None:
+        return domain.DetailedIntent(*args, plant=plant)
+    return domain.PhysicalIntent(*args)
 
 
-def _bind_temperatures(design, module, facts, derived):
+def _bind_temperatures(design, modules, facts, derived, topology):
     for field, value in (("cell_min_temperature", design.min_cell_c),
                          ("cell_max_temperature", design.max_cell_c)):
-        if value is not None:
-            survey = _fact(facts, "geometry", design.geometry[0].plane_id)
-            derived.append(_derived(field, value, module.normalized, "module", (survey, module), field))
+        if value is None:
+            continue
+        for model, module in modules.items():
+            plane = next((s.plane_id for s in topology.strings if s.module_model == model), None)
+            if plane is not None:
+                survey = _fact(facts, "geometry", plane)
+                derived.append(_derived(field, value, model, "module", (survey, module), field))
 
 
 def _circuits(design, topology, facts, parent):
@@ -329,14 +356,12 @@ def _verified_parent(parent):
     return parent.execution.model.spec
 
 
-def _grid(design, facts, inverter, count):
+def _grid(design, facts, components, devices):
     capacity = _fact(facts, "approved_capacity", optional=True)
     approved = design.approved_capacity_kw
     require((capacity.normalized if capacity else None) == approved, "conflicting approved_capacity_kw")
     if approved is not None:
-        total = count * ac_rating(inverter)
-        require(total <= Decimal(str(approved)),
-                f"inverter capacity {total.normalize():f} kW exceeds approved_capacity_kw {approved:g} kW")
+        check_capacity(devices, components, approved)
         if design.export_limit_kw is not None:
             require(design.export_limit_kw <= approved, "export_limit_kw exceeds approved_capacity_kw")
 
@@ -358,10 +383,13 @@ def _losses(field):
 
 
 def _model(spec, facts, design, components, fields):
-    inverter = components[1]
-    ids = _check_ports(spec.wiring.topology)
-    _grid(design, facts, inverter, len(ids))
-    devices = tuple(domain.Inverter(name, inverter.model, inverter.mppt_count) for name in ids)
+    if isinstance(spec.intent, domain.DetailedIntent):
+        devices = physical_inverters(array_circuits(design, spec.wiring.topology, components))
+    else:
+        inverter = components[1]
+        ids = _check_ports(spec.wiring.topology)
+        devices = tuple(domain.Inverter(name, inverter.model, inverter.mppt_count) for name in ids)
+    _grid(design, facts, components, devices)
     findings = list(validate_electrical(spec, devices, components=components))
     failures = [item.detail for item in findings if item.status == "hard_infeasible"]
     require(not failures, "hard_infeasible: " + "; ".join(failures))
@@ -374,7 +402,10 @@ def _model(spec, facts, design, components, fields):
                 findings.append(domain.Finding("review", plane.plane_id, (plane.geometry_fact_id,),
                                                "Verify roof sections and structural loading."))
     variables = ("E_Grid", "EOutInv", "EArray", "IL_Imax", "IL_Pmax", "GlobInc")
-    if spec.intent.mapped_wind:
+    if isinstance(spec.intent, domain.DetailedIntent):
+        variables = required_variables(spec.intent.plant, mapped_wind=spec.intent.mapped_wind,
+                                       export_limit_kw=spec.intent.export_limit_kw)
+    elif spec.intent.mapped_wind:
         variables += ("WindVel",)
     return domain.ModelPlan(spec, devices, _losses(fields[0]), variables, tuple(findings), spec.holds)
 
@@ -383,7 +414,7 @@ def solve(
     design: domain.DirectDesignSpec,
     *,
     ledger: domain.EvidenceLedger,
-    components: tuple[domain.NativeComponentSnapshot, domain.NativeComponentSnapshot],
+    components: tuple[domain.NativeComponentSnapshot, ...],
     topology: domain.Topology,
     weather_digest: domain.Digest,
     mapped_wind: bool,
@@ -392,15 +423,20 @@ def solve(
 ) -> tuple[domain.ModelPlan, tuple[Field, ...]]:
     """Build a cited, placeable model from the prepared design and expanded wiring."""
     require(ledger.purpose == design.purpose, "wrong design purpose")
-    require(tuple(c.kind for c in components) == ("PAN", "OND"), "supply PAN and OND in order")
+    detailed = isinstance(design, domain.DetailedDesignSpec)
+    if detailed:
+        components = study_components(design, components)
+    else:
+        require(tuple(c.kind for c in components) == ("PAN", "OND"), "supply PAN and OND in order")
     facts, holds = reconcile(ledger, design.scope, candidate_id=candidate_id)
     require(not holds.prohibits("launch"), "; ".join(h.code + ": " + h.remedy for h in holds.holds))
-    fields, _ = resolve_fields(design, module=components[0], topology=topology)
+    fields, _ = resolve_fields(design, topology=topology, components=components)
     equipment = _equipment(ledger, facts, components)
-    module = ledger.cite(equipment[0].fact_id, "equipment")
-    planes, derived = _bind_geometry(ledger, facts, design, fields, topology, module)
-    intent = _intent(design, facts, topology, weather_digest, mapped_wind, derived)
-    _bind_temperatures(design, module, facts, derived)
+    modules = {e.model: ledger.cite(e.fact_id, "equipment") for e in equipment if e.kind == "module"}
+    planes, derived = _bind_geometry(ledger, facts, design, fields, topology, modules)
+    plant = resolve_scene(design, fields, topology, components, ledger=ledger) if detailed else None
+    intent = _intent(design, facts, topology, weather_digest, mapped_wind, derived, plant)
+    _bind_temperatures(design, modules, facts, derived, topology)
     wiring, lineage = _circuits(design, topology, facts, parent)
     additions, links = zip(*derived, strict=True)
     bound = domain.with_derived_facts(ledger, additions, links)
@@ -478,11 +514,20 @@ def placement(model, field):
     fields = (field,) if isinstance(field, Field) else field
     require(len(fields) == len(spec.planes), "wrong number of fields")
     groups = []
+    solved = defaultdict(list)
+    if isinstance(spec.intent, domain.DetailedIntent):
+        plant = spec.intent.plant
+        planes = {a.id: a.plane_id for a in plant.arrays}
+        for table in plant.tables:
+            solved[planes[table.array_id]].append(table.origin_m)
     for plane, survey in zip(spec.planes, fields, strict=True):
         geometry = _geometry(spec.ledger, plane, survey)
         require(_losses(survey) == model.losses and survey.family == spec.family, "field differs from model")
         require(geometry.origin_m is not None or geometry.boundary or len(fields) == 1,
                 "missing plane_origin for multi-plane site")
+        if solved:
+            groups.append(tuple(solved[plane.plane_id]))
+            continue
         origin = geometry.origin_m or (0., 0.)
         angle = math.radians(plane.azimuth_deg)
         cosine, sine = math.cos(angle), math.sin(angle)
@@ -490,6 +535,6 @@ def placement(model, field):
         groups.append(tuple((origin[0] + across * cosine + uphill * sine,
                              origin[1] - across * sine + uphill * cosine, height)
                             for across, uphill, height in points))
-    require(len({point for group in groups for point in group}) == sum(map(len, groups)),
+    require(solved or len({point for group in groups for point in group}) == sum(map(len, groups)),
             "overlapping table origins: check survey coordinates")
     return groups[0] if len(groups) == 1 else tuple(groups)

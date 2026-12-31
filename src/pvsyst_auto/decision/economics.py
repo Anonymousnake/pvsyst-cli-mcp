@@ -3,6 +3,7 @@
 from dataclasses import asdict, dataclass, field, replace
 from decimal import ROUND_HALF_UP
 from fractions import Fraction
+from math import fsum, isfinite
 
 from .. import domain
 from ..domain import require
@@ -45,9 +46,66 @@ class _Estimate:
     year1_net_cashflow: float | None = None
     simple_payback_years: float | None = None
     npv: float | None = None
+    irr_pct: float | None = None
+    lcoe: float | None = None
     cashflows: list[dict] = field(default_factory=list)
     defaults: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+
+
+def _project_irr(flows, warnings):
+    signs = [amount > 0 for amount in flows if amount]
+    changes = sum(a != b for a, b in zip(signs, signs[1:]))
+    if changes != 1:
+        warnings.append("现金流多次变号，IRR 可能有多个根" if changes else "现金流未变号，IRR 无唯一有效解")
+        return None
+    if sum(flows) == 0:
+        return 0.0
+    amounts = [float(value) for value in flows]
+
+    def npv(rate):
+        factor = 1 + rate
+        value = 0.0
+        for year, amount in enumerate(amounts):
+            value += amount / factor ** year
+        return value
+
+    low = -1 + 1e-12
+    high = 1.0
+    low_value = npv(low)
+    high_value = npv(high)
+    while low_value * high_value > 0 and isfinite(high):
+        high *= 2
+        high_value = npv(high)
+    if not isfinite(high) or low_value * high_value > 0:
+        warnings.append("IRR 超出可计算范围")
+        return None
+    for _ in range(100):
+        middle = (low + high) / 2
+        value = npv(middle)
+        if value == 0:
+            return round(middle * 100, 12)
+        if low_value * value <= 0:
+            high, high_value = middle, value
+        else:
+            low, low_value = middle, value
+    return round(((low + high) / 2) * 100, 12)
+
+
+def _lcoe(receipt, capital, annual, pricing, scale):
+    grid = next((s for s in receipt.readback.series if s.variable == "E_Grid"), None)
+    if grid is None or (energy := fsum(grid.samples)) <= 0:
+        return None
+    discount = 1 + _exact(pricing.discount_rate)
+    decline = 1 - _exact(pricing.degradation)
+    discounted_kwh = sum(_exact(energy) * decline ** (year - 1) / discount ** year
+                         for year in range(1, pricing.study_years + 1))
+    costs = _exact(capital)
+    operating = _exact(annual)
+    escalation = 1 + _exact(pricing.opex_escalation)
+    costs += sum(operating * escalation ** (year - 1) / discount ** year
+                 for year in range(1, pricing.study_years + 1))
+    return float(costs / scale / discounted_kwh)
 
 
 def _cashflows(result: _Estimate, capital, annual, revenue, pricing, scale):
@@ -55,11 +113,14 @@ def _cashflows(result: _Estimate, capital, annual, revenue, pricing, scale):
         return _round_minor(value) / scale
 
     present = 0
+    flows = []
     for year, income, cost, net, discounted in _flows(capital, annual, revenue, pricing):
+        flows.append(net)
         present += discounted
         result.cashflows.append(dict(year=year, revenue=money(income), opex=money(cost),
                                      net_cashflow=money(net), discounted_cashflow=money(discounted)))
     result.npv = money(present)
+    result.irr_pct = _project_irr(flows, result.warnings)
     if revenue > annual:
         result.simple_payback_years = float(capital / (revenue - annual))
 
@@ -99,6 +160,10 @@ def calculate_economics(
     scale = 10 ** minor_digits(pricing.currency)
     try:
         capital, annual = _investment(result, pricing, dc_kwp, scale)
+        if capital is not None:
+            result.lcoe = _lcoe(receipt, capital, annual, pricing, scale)
+            if result.lcoe is None:
+                result.warnings.append("缺少正的净并网电量，无法计算 LCOE")
         if load is None and (pricing.demand_rate_per_kw is not None or pricing.mode in ("self_use", "self_consumption")):
             result.warnings.append("缺少自用或需量计费所需的负荷曲线 load")
             return asdict(result)

@@ -1,18 +1,15 @@
 """Expand direct wiring inputs into physical strings and independent MPPTs."""
 
-from collections import Counter
+from collections import Counter, defaultdict
+from dataclasses import dataclass, replace
 from decimal import Decimal
 import math
 
 from .. import domain
 from ..domain import require
-from .electrical import _fields, _limits, _module, _number, _thermal_violations
-
-
-def ac_rating(inverter):
-    power = _number(_fields(inverter, converter=True), "PMaxOUT")
-    require(power > 0, "supply a positive AC inverter rating in kW")
-    return Decimal(str(power))
+from .electrical import (
+    _fields, _limits, _module, _number, _thermal_violations, ac_rating, port_orientation,
+)
 
 
 def _series_window(panel, limits):
@@ -44,13 +41,17 @@ def _capacity(panel, limits, ports, requested):
     return parallel, capacity
 
 
+def _watts(module):
+    watts = Decimal(str(_number(_fields(module), "PNom")))
+    require(watts > 0, "invalid PAN nominal power")
+    return watts
+
+
 def _target(design, module):
     total = design.total_quantity
     if design.wiring.target_kwp is None:
         return total
-    watts = Decimal(str(_number(_fields(module), "PNom")))
-    require(watts > 0, "invalid PAN nominal power")
-    target = int(Decimal(str(design.wiring.target_kwp)) * 1000 // watts)
+    target = int(Decimal(str(design.wiring.target_kwp)) * 1000 // _watts(module))
     require(total is None or total <= target, f"total_quantity {total} exceeds target_kwp capacity {target}")
     return target if total is None else total
 
@@ -204,7 +205,61 @@ def _temperatures(design):
             "max_cell_c": high if high is not None else max(70, low or 0)}
 
 
-def _automatic(design, module, inverter):
+def _dome_runs(inventory, wiring, ports, parallel, capacity, max_devices, mode):
+    """Mirror string lengths. Dual faces may share a converter but never a port."""
+    count, _, quantity, low, high = inventory
+    if count % 2:
+        require(wiring.string_count is None, "Dome needs an even string count or explicit faces")
+        count += 1 if (count + 1) * low <= quantity else -1
+    require(count > 0, "insufficient modules for both Dome faces")
+    quantity = min(quantity, count * high)
+    base, extra = divmod(quantity // 2, count // 2)
+    require(base >= low, "insufficient modules for both Dome faces")
+    # A port carries a single length, and in dual mode a single face.
+    groups = []
+    for length, number in ((base, count // 2 - extra), (base + 1, extra)):
+        if not number:
+            continue
+        for face in ((0, 1) if mode == "dual_mppt" else (None,)):
+            size = number if face is not None else 2 * number
+            groups.append((length, face, size))
+    minimum = sum(math.ceil(size / parallel) for _, _, size in groups)
+    devices = max(wiring.inverter_count or 1, math.ceil(minimum / ports), math.ceil(count / capacity))
+    while devices <= count and (max_devices is None or devices <= max_devices):
+        runs = _face_loads(groups, devices, ports, parallel, capacity)
+        if runs:
+            return runs
+        devices += 1
+    raise ValueError("Dome faces exceed available MPPT or converter capacity")
+
+
+def _face_loads(groups, devices, ports, parallel, capacity):
+    loads = [0] * devices
+    used = [0] * devices
+    faces = [[], []]
+    free = devices
+    unassigned = sum(size for _, _, size in groups)
+    for length, face, size in sorted(groups, key=lambda item: -item[2]):
+        for index in range(size):
+            if index == 0 or remaining == 0:
+                available = [i for i in range(devices) if used[i] < ports and loads[i] < capacity]
+                if not available:
+                    return None
+                unit = min(available, key=lambda i: (loads[i], used[i]))
+                if not used[unit]:
+                    free -= 1
+                used[unit] += 1
+                # Leave one string for each requested inverter that has yet to be connected.
+                remaining = min(parallel, capacity - loads[unit], unassigned - free)
+            side = face if face is not None else index % 2
+            faces[side].append((unit + 1, used[unit], length))
+            remaining -= 1
+            unassigned -= 1
+            loads[unit] += 1
+    return faces[0] + faces[1] if all(loads) else None
+
+
+def _automatic(design, module, inverter, dome=None):
     require(len(design.geometry) <= 1, "supply a topology assigning strings to each plane")
     plane = design.geometry[0].plane_id if design.geometry else "plane-1"
     wiring = design.wiring
@@ -220,7 +275,10 @@ def _automatic(design, module, inverter):
         max_devices = min(allowed, max_devices) if max_devices is not None else allowed
     inventory = _inventory(wiring, ports, capacity, _series_window(panel, limits),
                            _target(design, module), max_devices)
-    runs = _size_strings(inventory, ports, parallel, capacity, max_devices, wiring.string_count is not None)
+    if dome is None:
+        runs = _size_strings(inventory, ports, parallel, capacity, max_devices, wiring.string_count is not None)
+    else:
+        runs = _dome_runs(inventory, wiring, ports, parallel, capacity, max_devices, dome.wiring)
     strings = tuple(domain.StringAssignment(f"S{i}", plane, module.model, length, f"INV{device}", port)
                     for i, (device, port, length) in enumerate(runs, 1))
     return domain.Topology("auto", strings)
@@ -255,29 +313,268 @@ def _provenance(design, topology, quantity):
                 yield prior.get(key, domain.InputProvenance(key, f"{value:g} °C", "user_assumption", "user_input"))
 
 
-def check_inventory(design, module, topology):
-    """Check the topology at both expansion and the independent solve boundary."""
-    require(all(s.module_model == module.model for s in topology.strings), "wiring module model mismatch")
-    quantity = sum(s.module_count for s in topology.strings)
+def component_pool(components, module=None, inverter=None):
+    for item, kind in ((module, "PAN"), (inverter, "OND")):
+        if item is not None:
+            require(item.kind == kind and (not components or item in components), f"conflicting {kind} identity")
+    pool = components or tuple(c for c in (module, inverter) if c is not None)
+    require(all(c.kind in ("PAN", "OND") and c.model for c in pool), "supply identified PAN and OND components")
+    require(len({(c.kind, c.model) for c in pool}) == len(pool), "duplicate component snapshot")
+    return pool
+
+
+def study_components(design, pool):
+    """Apply OND-specific study limits to both sizing and final electrical checks."""
+    refs = {}
+    for array in _arrays(design):
+        ref = array.inverter
+        model = _component(pool, "OND", ref).model
+        require(refs.setdefault(model, ref) == ref, f"conflicting MPPT limits for {model}")
+    result = []
+    for c in pool:
+        if c.kind == "OND":
+            ref = refs.get(c.model, design)
+            for key, limit in (("operating_current_a", ref.imax_mppt_a),
+                               ("short_circuit_current_a", ref.isc_max_mppt_a)):
+                if limit is not None:
+                    rating = getattr(c, key)
+                    require(rating is None or limit <= rating, f"{c.model}: MPPT {key} exceeds the OND limit")
+                    c = replace(c, **{key: limit})
+        result.append(c)
+    return tuple(result)
+
+
+def _component(pool, kind, ref=None):
+    choices = [c for c in pool if c.kind == kind]
+    if ref is not None:
+        choices = [c for c in choices if ref.source_id in (c.model, c.sha256, f"{c.model}.{kind}")]
+    require(len(choices) == 1, f"missing or ambiguous {kind}: {ref.source_id if ref else kind}")
+    return choices[0]
+
+
+def _arrays(design):
+    return design.features.subarrays if isinstance(design, domain.DetailedDesignSpec) else ()
+
+
+@dataclass(frozen=True, slots=True)
+class Circuit:
+    id: str
+    plane_id: str
+    module: domain.NativeComponentSnapshot
+    inverter: domain.NativeComponentSnapshot | None
+    strings: tuple[domain.StringAssignment, ...]
+    face: str | None = None
+    bifacial: domain.BifacialSpec | None = None
+
+    @property
+    def module_count(self):
+        return sum(s.module_count for s in self.strings)
+
+
+def _group_strings(design, topology, panels):
+    arrays = _arrays(design)
+    owners = {}
+    planes = defaultdict(list)
+    for array in arrays:
+        planes[array.plane_id, panels[array.id].model].append(array.id)
+        if array.wiring.topology:
+            for string in array.wiring.topology.strings:
+                owners[string.string_id] = array.id
+    groups = defaultdict(list)
+    for string in topology.strings:
+        if design.wiring.topology:
+            matches = planes[string.plane_id, string.module_model]
+            require(len(matches) == 1, "supply unambiguous subarray topology for installed strings")
+            owner = matches[0]
+        else:
+            owner = owners.get(string.string_id, string.string_id.rpartition(":")[0])
+        require(owner in panels, f"unbound string {string.string_id}")
+        groups[owner].append(string)
+    return groups
+
+
+def array_circuits(design, topology, components):
+    """Recover ownership from typed connections, independently of component tuple order."""
+    arrays = _arrays(design)
+    if not arrays:
+        panel = _component(components, "PAN")
+        inverter = _component(components, "OND") if any(c.kind == "OND" for c in components) else None
+        groups = defaultdict(list)
+        for string in topology.strings:
+            groups[string.plane_id].append(string)
+        return tuple(Circuit(key, key, panel, inverter, tuple(strings)) for key, strings in groups.items())
+    panels = {a.id: _component(components, "PAN", a.module) for a in arrays}
+    groups = _group_strings(design, topology, panels)
+    circuits = []
+    for a in arrays:
+        strings = tuple(groups[a.id])
+        require(strings and all(s.plane_id == a.plane_id for s in strings), f"missing or misplaced strings: {a.id}")
+        if a.wiring.topology:
+            require(strings == a.wiring.topology.strings, f"changed subarray topology: {a.id}")
+        else:
+            replace(a.wiring, topology=domain.Topology(a.id, strings))
+        inverter = _component(components, "OND", a.inverter)
+        circuit = Circuit(a.id, a.plane_id, panels[a.id], inverter, strings, a.face, a.bifacial)
+        require(a.total_quantity in (None, circuit.module_count), f"total_quantity mismatch for {a.id}")
+        if a.wiring.target_kwp is not None:
+            require(circuit.module_count <= _target(a, circuit.module), f"{a.id} exceeds target_kwp")
+        circuits.append(circuit)
+    return tuple(circuits)
+
+
+def physical_inverters(circuits):
+    devices = {}
+    for circuit in circuits:
+        ond = circuit.inverter
+        require(ond is not None and ond.mppt_count, "missing OND MPPT count")
+        for key in {s.inverter_id for s in circuit.strings}:
+            device = domain.Inverter(key, ond.model, ond.mppt_count)
+            require(devices.setdefault(key, device) == device, f"conflicting OND for physical inverter {key}")
+    return tuple(devices[key] for key in sorted(devices))
+
+
+def dome_faces(circuit, dome):
+    """Preserve each installed MPPT group when dividing an implicit dual Dome."""
+    strings = circuit.strings
+    require(circuit.module_count % 2 == 0, "Dome requires equal module quantities or explicit faces")
+    if dome.wiring == "dual_mppt":
+        ports = defaultdict(list)
+        for s in strings:
+            ports[s.inverter_id, s.mppt].append(s)
+        groups = tuple(ports.values())
+    else:
+        groups = tuple((s,) for s in strings)
+    target = circuit.module_count // 2
+    front, back = [], []
+    for group in groups:
+        size = sum(s.module_count for s in group)
+        if size <= target:
+            front.extend(group)
+            target -= size
+        else:
+            back.extend(group)
+    if not target:
+        return tuple(front), tuple(back)
+    # Installed groups can be interleaved. Find a balanced subset without moving their MPPTs.
+    return _balanced_faces(groups, circuit.module_count // 2)
+
+
+def _balanced_faces(groups, target):
+    previous = {0: None}
+    for index, group in enumerate(groups):
+        size = sum(s.module_count for s in group)
+        for total in tuple(previous):
+            if total + size <= target:
+                previous.setdefault(total + size, (total, index))
+        if target in previous:
+            break
+    require(target in previous, "Dome needs equal faces and independent MPPTs for dual_mppt")
+    selected = set()
+    while target:
+        target, index = previous[target]
+        selected.add(index)
+    return tuple(tuple(s for i, group in enumerate(groups) if (i in selected) == front for s in group)
+                 for front in (True, False))
+
+
+def _connections(design, circuits):
+    mounts = {m.plane_id: m for m in design.features.mounts}
+    planes = {g.plane_id: g for g in design.geometry}
+    ports = {}
+    for c in circuits:
+        m, g = mounts[c.plane_id], planes[c.plane_id]
+        groups = ((c.face, c.strings),)
+        if m.dome and not c.face:
+            groups = zip(("front", "back"), dome_faces(c, m.dome), strict=True)
+        for face, strings in groups:
+            orientation = port_orientation(g, m, face)
+            for s in strings:
+                port = s.inverter_id, s.mppt
+                rating = (s.module_model, s.module_count, orientation)
+                require(ports.setdefault(port, rating) == rating, f"incompatible strings on MPPT {port}")
+
+
+def checked_circuits(design, topology, pool):
+    """Check each PAN quantity, then the combined nameplate capacity in watts."""
+    circuits = array_circuits(design, topology, pool)
+    quantity = sum(c.module_count for c in circuits)
     require(design.total_quantity in (None, quantity),
             f"total_quantity {design.total_quantity} conflicts with topology total {quantity}")
+    for c in circuits:
+        require(all(s.module_model == c.module.model for s in c.strings), "wiring module model mismatch")
     if design.wiring.target_kwp is not None:
-        require(quantity <= _target(design, module), "topology exceeds target_kwp")
-    return quantity
+        watts = sum(c.module_count * _watts(c.module) for c in circuits)
+        require(watts <= Decimal(str(design.wiring.target_kwp)) * 1000, "topology exceeds target_kwp")
+    if isinstance(design, domain.DetailedDesignSpec):
+        if design.wiring.topology:
+            require(design.wiring.topology == topology, "topology differs from supplied circuits")
+        require({c.plane_id for c in circuits} == {g.plane_id for g in design.geometry},
+                "geometry and wiring plane mismatch")
+        _connections(design, circuits)
+        if any(c.inverter for c in circuits):
+            devices = physical_inverters(circuits)
+            if design.approved_capacity_kw is not None:
+                check_capacity(devices, pool, design.approved_capacity_kw)
+    return circuits
+
+
+def check_inventory(design, module, topology, *, components=()):
+    circuits = checked_circuits(design, topology, component_pool(components, module))
+    return sum(c.module_count for c in circuits)
+
+
+def check_capacity(devices, components, approved):
+    ratings = {c.model: ac_rating(c) for c in components if c.kind == "OND"}
+    total = sum(ratings[d.model] for d in devices)
+    require(total <= Decimal(str(approved)),
+            f"inverter capacity {total.normalize():f} kW exceeds approved_capacity_kw {approved:g} kW")
+
+
+def _expand_arrays(design, pool):
+    planes = {g.plane_id: g for g in design.geometry}
+    mounts = {m.plane_id: m for m in design.features.mounts}
+    strings, origins = [], []
+    for a in _arrays(design):
+        panel = _component(pool, "PAN", a.module)
+        ond = _component(pool, "OND", a.inverter)
+        local = domain.DirectDesignSpec(design.scope, design.family, design.purpose, geometry=(planes[a.plane_id],),
+                                        wiring=a.wiring, total_quantity=a.total_quantity,
+                                        min_cell_c=design.min_cell_c, max_cell_c=design.max_cell_c)
+        topology = a.wiring.topology
+        if topology is None:
+            require(design.purpose != "as_built", "supply installed topology for as_built")
+            topology = _automatic(local, panel, ond, None if a.face else mounts[a.plane_id].dome)
+            strings.extend(replace(s, string_id=f"{a.id}:{s.string_id}", inverter_id=f"{a.id}:{s.inverter_id}")
+                           for s in topology.strings)
+        else:
+            strings.extend(topology.strings)
+        quantity = sum(s.module_count for s in topology.strings)
+        origins.extend(replace(p, parameter=f"subarrays.{a.id}.{p.parameter}")
+                       for p in _provenance(local, topology, quantity))
+    return domain.Topology("subarrays", tuple(strings)), tuple(origins)
 
 
 def expand_wiring(
     design: domain.DirectDesignSpec,
     *,
-    module: domain.NativeComponentSnapshot,
-    inverter: domain.NativeComponentSnapshot,
+    module: domain.NativeComponentSnapshot | None = None,
+    inverter: domain.NativeComponentSnapshot | None = None,
+    components: tuple[domain.NativeComponentSnapshot, ...] = (),
 ) -> tuple[domain.Topology, tuple[domain.InputProvenance, ...]]:
-    """Keep explicit circuits, or size a single-plane array within its DC ratings."""
-    require(module.kind == "PAN" and module.model and inverter.kind == "OND" and inverter.model,
-            "supply identified PAN and OND components")
+    """Keep physical connections or size each array using its own PAN and OND."""
+    pool = component_pool(components, module, inverter)
+    if isinstance(design, domain.DetailedDesignSpec):
+        pool = study_components(design, pool)
     topology = design.wiring.topology
+    if _arrays(design) and topology is None:
+        topology, origins = _expand_arrays(design, pool)
+        checked_circuits(design, topology, pool)
+        return topology, origins
+    if not _arrays(design):
+        module, inverter = _component(pool, "PAN"), _component(pool, "OND")
     if topology is None:
         require(design.purpose != "as_built", "supply installed topology for as_built")
-        topology = _automatic(design, module, inverter)
-    quantity = check_inventory(design, module, topology)
+        mounts = design.features.mounts if isinstance(design, domain.DetailedDesignSpec) else ()
+        topology = _automatic(design, module, inverter, mounts[0].dome if mounts else None)
+    quantity = check_inventory(design, module, topology, components=pool)
     return topology, tuple(_provenance(design, topology, quantity))

@@ -7,8 +7,12 @@ import unittest
 from unittest.mock import patch
 
 from pvsyst_auto import bootstrap
-from pvsyst_auto.domain import Dependency, OutputContract
+from pvsyst_auto import domain
+from pvsyst_auto.domain import (ACLossTarget, Dependency, Inverter, NativeComponentSnapshot, NativeField,
+                                OutputContract, StringAssignment, Topology)
+from pvsyst_auto.modeling.effects import _ac_power, _equivalent_cable, _stc_power
 from pvsyst_auto.native.materialize import guard_path, materialization_digest, read_regular, relative
+from pvsyst_auto.native.effects import main_fields, project_albedo, verify_effects
 from pvsyst_auto.native.outputs import emit_sfi, validate_readback
 from pvsyst_auto.native.readback import intervals
 from pvsyst_auto.native.receipt import Launch, journal
@@ -39,6 +43,40 @@ class ExportContractTests(unittest.TestCase):
         self.assertIn(b"TypeValW=SubHour\n", emit_sfi(calm))
         with self.assertRaisesRegex(ValueError, "cadence"):
             emit_sfi(replace(calm, cadence_seconds=4000))
+
+    def test_extended_ac_channel_uses_native_case_and_power_conversion(self):
+        contract = replace(self.contract, cadence_seconds=1800,
+                           required_variables=self.contract.required_variables + ("EACOhmL",))
+        data = (b"date;E_Grid;WindVel;EArray;IL_Imax;IL_Pmax;EACOhmL\n"
+                b";kWh;m/s;kWh;kWh;kWh;kW\n"
+                b"01/01/25 01:00;1;2.5;2;0;0;4\n"
+                b"01/01/25 01:30;1;4;2;0;0;2\n")
+        result = self.parse(data, contract=contract, sfi=emit_sfi(contract))
+        self.assertIn(b"viEAcOhmL", emit_sfi(contract))
+        self.assertEqual(next(item for item in result.series if item.variable == "EACOhmL").samples, (2, 1))
+
+    def test_effects_use_native_fields_per_component_model_and_verify_tolerance(self):
+        pan = (NativeComponentSnapshot("PAN", "a" * 64, (NativeField(("p",), "PNom", "400"),), "A"),
+               NativeComponentSnapshot("PAN", "b" * 64, (NativeField(("p",), "PNom", "600"),), "B"))
+        ond = (NativeComponentSnapshot("OND", "c" * 64, tuple(NativeField(("o",), k, v) for k, v in
+                    (("PNomConv", "10"), ("VOutConv", "400"), ("MonoTri", "Tri"), ("INomAC", "14"))), "IA"),
+               NativeComponentSnapshot("OND", "d" * 64, tuple(NativeField(("o",), k, v) for k, v in
+                    (("PNomConv", "20"), ("VOutConv", "230"), ("MonoTri", "Mono"), ("INomAC", "87"))), "IB"))
+        components = pan + ond
+        topology = Topology("t", (StringAssignment("s1", "p", "A", 2, "i1", 1), StringAssignment("s2", "p", "B", 3, "i2", 1)))
+        inverters = (Inverter("i1", "IA", 1), Inverter("i2", "IB", 1))
+        self.assertAlmostEqual(_stc_power(SimpleNamespace(target_kwp=None), topology, components), 2.6)
+        self.assertEqual(_ac_power(inverters, components, 0), 30)
+        first = _equivalent_cable(ACLossTarget(0.01), inverters[0], components)
+        second = _equivalent_cable(ACLossTarget(0.01), inverters[1], components)
+        self.assertNotEqual(first[0].length_m, second[0].length_m)
+        effects = domain.ResolvedEffects()
+        main = "\n".join(main_fields(effects, flags="$00100400", flags2="$0"))
+        verify_effects(effects, project=project_albedo(effects),
+                       main=main.replace("UFactor=20.0", "UFactor=20.000"), arrays={}, circuit=b"")
+        with self.assertRaises(ValueError):
+            verify_effects(effects, project=project_albedo(effects), main=main.replace("UFactor=20.0", "UFactor=21.0"),
+                           arrays={}, circuit=b"")
 
     def test_local_standard_time_and_observed_zero(self):
         result = self.parse(self.csv)

@@ -14,6 +14,12 @@ from .outputs import validate_readback
 from .variant import lines, saved_model, site_offset, value
 
 
+_ENERGY_VARIABLES = frozenset((
+    "E_Grid", "EOutInv", "EArray", "IL_Imax", "IL_Pmax", "EGrdLim", "ShdElec",
+    "EACOhmL", "EMVTrfL", "EHVTrfL", "EMVOhmL", "EHVOhmL",
+))
+
+
 def _stamp(token: str, offset: timezone, calendar: str) -> int:
     if re.fullmatch(r"\d{2}/\d{2}/\d{2} \d{2}:\d{2}", token):
         stamp = datetime.strptime(token, "%d/%m/%y %H:%M")
@@ -50,9 +56,9 @@ def _sample(token: str) -> float:
 
 
 def _energy_units(names, units, columns, cadence):
-    canonical = {"°C": "degC", "W/m²": "W/m2"}
+    canonical = {"°C": "degC", "W/m²": "W/m2", "°": "deg"}
     for name, unit in zip(names, units, strict=True):
-        if unit == "kW" and name in ("E_Grid", "EOutInv", "EArray", "IL_Imax", "IL_Pmax", "EGrdLim"):
+        if unit == "kW" and name in _ENERGY_VARIABLES:
             columns[name] = [sample * (cadence / 3600) for sample in columns[name]]
             unit = "kWh"
         yield name, canonical.get(unit, unit)
@@ -63,6 +69,7 @@ def intervals(data: bytes, *, contract: OutputContract, source_sha256: str, sfi:
     selected = value(lines(sfi), "VarIdentWr")
     require(selected.endswith(","), "invalid SFI selection")
     variables = tuple(selected[:-1].split(","))
+    require(variables == contract.sfi_variables, "required_channel_missing: SFI mismatch")
     offset = timezone(timedelta(minutes=utc_offset_minutes))
     rows = _rows(data)
     names, units = next(rows, ()), next(rows, ())

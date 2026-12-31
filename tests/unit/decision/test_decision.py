@@ -399,6 +399,13 @@ class ComparisonTests(DecisionCase):
 
 
 class QuickEstimateTests(DecisionCase):
+    def test_irr_and_lcoe_use_unrounded_cashflows_and_energy(self):
+        pricing = domain.PricingSpec(export_rate=0.5, capex=2, annual_opex=0,
+                                     study_years=1, discount_rate=0, degradation=0)
+        result = calculate_economics(self.bindings[0].receipt, pricing, dc_kwp=1)
+        self.assertAlmostEqual(result["irr_pct"], 100.0)
+        self.assertEqual(result["lcoe"], 0.25)
+
     def test_export_only_absolute_npv_and_explicit_default(self):
         price = domain.PricingSpec(export_rate=0.5, cost_per_w=0.1, study_years=2, discount_rate=0, degradation=0)
         result = calculate_economics(self.bindings[0].receipt, price, dc_kwp=1)
@@ -435,3 +442,15 @@ class QuickEstimateTests(DecisionCase):
         self.assertEqual((result["clipping_kwh"], result["current_limit_kwh"], result["curtailment_kwh"],
                           result["inverter_loss_kwh"]), (0, 0, 3, 3))
         self.assertNotIn(WEATHER, json.dumps(result, allow_nan=False))
+
+    def test_irradiance_loss_units_and_ac_balance_gate(self):
+        run = self.bindings[0].receipt
+        stamps = tuple(run.execution.output.start_utc + index * run.execution.output.cadence_seconds for index in range(3))
+        series = run.readback.series + (domain.IntervalSeries("SlgLoss", "W/m2", stamps, (100, 100, 100)),
+                                        domain.IntervalSeries("GlobBak", "W/m2", stamps, (50, 50, 50)))
+        output = replace(run.execution.output, required_variables=run.execution.output.required_variables + ("SlgLoss", "GlobBak"))
+        readback = replace(run.readback, sfi_variables=output.sfi_variables, series=series)
+        run = replace(run, execution=replace(run.execution, output=output), readback=readback)
+        result = summarize_diagnostics(run, dc_kwp=10)
+        self.assertEqual((result["soiling_loss_kwh_m2"], result["bifacial_rear_kwh_m2"]), (0.3, 0.15))
+        self.assertIsNone(result["ac_energy_balance_kwh"])

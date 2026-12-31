@@ -350,11 +350,59 @@ def _bind(spec, components):
     return snapshots, evidence
 
 
+def ac_rating(inverter):
+    power = _number(_fields(inverter, converter=True), "PMaxOUT")
+    require(power > 0, f"{inverter.model}: supply a positive AC inverter rating in kW")
+    return Decimal(str(power))
+
+
+def port_orientation(plane, mount, face):
+    """A single mixed Dome can put opposing strings on one physical input."""
+    if mount.dome:
+        return plane.plane_id, face if mount.dome.wiring == "dual_mppt" else None
+    if mount.tracking:
+        return mount.tracking
+    return plane.tilt_deg, plane.azimuth_deg % 360
+
+
+def _plant_ports(spec, physical, snapshots):
+    """Recheck saved bindings, including the string boundary between paired Dome faces."""
+    plant = spec.intent.plant
+    mounts = {m.plane_id: m for m in plant.mounts}
+    planes = {p.plane_id: p for p in spec.planes}
+    strings = {s.string_id: s for s in spec.wiring.topology.strings}
+    for model in {a.inverter_model for a in plant.arrays}:
+        ac_rating(snapshots["OND", model])
+    counts = Counter()
+    for table in plant.tables:
+        counts[table.array_id, table.orientation_id] += table.rows * table.columns
+    ports = {}
+    for array in plant.arrays:
+        plane = planes[array.plane_id]
+        mount = mounts[array.plane_id]
+        orientations = iter(array.orientation_ids)
+        orientation = next(orientations)
+        for key in array.string_ids:
+            run = strings[key]
+            device = physical.get(run.inverter_id)
+            require(device and device.model == array.inverter_model,
+                    f"{run.inverter_id}: physical inverter model mismatch")
+            if not counts[array.id, orientation]:
+                orientation = next(orientations)
+            counts[array.id, orientation] -= run.module_count
+            require(counts[array.id, orientation] >= 0, "a string crosses array orientations")
+            direction = port_orientation(plane, mount, orientation)
+            port = run.inverter_id, run.mppt
+            require(ports.setdefault(port, direction) == direction, f"incompatible orientations on MPPT {port}")
+
+
 def _allocation(spec, inverters, snapshots):
     require(type(inverters) is tuple and all(type(item) is Inverter for item in inverters),
             "provide physical inverter inventory")
     physical = {item.inverter_id: item for item in inverters}
     require(len(physical) == len(inverters), "duplicate physical inverter")
+    if isinstance(spec.intent, domain.DetailedIntent):
+        _plant_ports(spec, physical, snapshots)
     for inverter in inverters:
         ond = snapshots.get(("OND", inverter.model))
         require(ond is not None, "unknown inverter model")

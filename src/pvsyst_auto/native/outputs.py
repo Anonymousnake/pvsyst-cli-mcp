@@ -1,6 +1,6 @@
 """One native export definition and its corresponding observation contract."""
 
-from ..domain import IntervalReadback, OutputContract, require
+from ..domain import IntervalReadback, OutputContract, VARIABLE_TO_SFI, require
 
 
 def _check_contract(contract: OutputContract) -> None:
@@ -13,7 +13,7 @@ def _check_contract(contract: OutputContract) -> None:
 def emit_sfi(contract: OutputContract) -> bytes:
     _check_contract(contract)
     step = "Hour" if contract.cadence_seconds == 3600 else "SubHour"
-    selected = ",".join(contract.sfi_variables)
+    selected = ",".join(VARIABLE_TO_SFI[name] for name in contract.required_variables)
     return (
         "PVObject_=pvSimulFile\n  Comment=Interval Results\n  Version=8.0.0\n  Flags=$0001\n"
         f"  FileNameWr=results.CSV\n  VarIdentWr={selected},\n"

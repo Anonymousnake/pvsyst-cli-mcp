@@ -10,7 +10,7 @@ import re
 from typing import get_args
 
 from .. import domain
-from ..domain import IntervalSeries, LossObservation, OutputContract
+from ..domain import IntervalSeries, LossObservation, OutputContract, VARIABLE_UNITS
 from ..domain.physical import Variable
 from ..domain.values import Digest, Value, distinct, require
 from .commercial import site_offset
@@ -69,6 +69,14 @@ def _header(lines, contract):
     units = tuple(unit.strip() for unit in next(reader, ()))
     require(len(units) == len(header) and units[0] in ("", "ISO8601") and all(units[1:]),
             "incompatible_units: supply the complete SFI units row")
+    aliases = {"°C": "degC", "W/m²": "W/m2", "°": "deg"}
+    for name, unit in zip(names, units[1:], strict=True):
+        expected = VARIABLE_UNITS.get(name)
+        if expected is None:
+            continue
+        actual = aliases.get(unit, unit)
+        require(actual == expected or expected == "kWh" and unit == "kW",
+                f"incompatible_units: {name}")
     return reader, dict(zip(names, units[1:])), delimiter
 
 
@@ -120,9 +128,10 @@ def _optional_scales(units, hours):
         if name in ("PR", "SOC", "SOC_End"):
             require(unit in ("ratio", "%"), f"incompatible_units: {name}")
             scales[name] = 0.01 if unit == "%" else 1.0
-        elif name in ("GlobHrz", "GlobShd", "SlgLoss"):
+        elif name in ("GlobHrz", "GlobShd", "GlobSlg", "SlgLoss", "GlobBak", "GlobInc"):
             require(unit == "W/m2", f"incompatible_units: {name}")
-        elif name in ("ShdElec", "E_User", "E_Miss", "EBatDis", "EUnused", "IL_Vmax", "IL_Vmin", "IL_Pmin"):
+        elif name in ("ShdElec", "EGrdLim", "EACOhmL", "EMVTrfL", "EHVTrfL", "EMVOhmL", "EHVOhmL",
+                      "E_User", "E_Miss", "EBatDis", "EUnused", "IL_Vmax", "IL_Vmin", "IL_Pmin"):
             require(unit in ("kW", "kWh"), f"incompatible_units: {name}")
             scales[name] = hours if unit == "kW" else 1.0
     return scales
@@ -249,7 +258,14 @@ def _share(code, numerator, denominator, maximum):
     return _limit(code, value, "%", maximum)
 
 
-def _integrity(stream, totals):
+_AC_CHANNELS = ("EACOhmL", "EMVOhmL", "EMVTrfL", "EHVOhmL", "EHVTrfL")
+
+
+def _ac_tolerance(interval_count):
+    return max(0.05, 0.0005 * interval_count)
+
+
+def _integrity(stream, totals, interval_count):
     solar = totals.get("GlobInc")
     ratio = None
     if "PR" in totals and solar is not None and solar > 0:
@@ -258,6 +274,7 @@ def _integrity(stream, totals):
     excess = stream.excess if check_grid and "EArray" in totals else None
     night = stream.night.result() if check_grid and solar is not None else None
     peak = stream.peak_grid / stream.hours if stream.peak_grid is not None else None
+    balance = _ac_balance(totals)
     return Stage("energy_integrity", (
         Metric("E_Grid", totals.get("E_Grid"), "kWh"),
         Metric("EArray", totals.get("EArray"), "kWh"),
@@ -265,7 +282,19 @@ def _integrity(stream, totals):
         Metric("weighted_pr", ratio, "ratio", ratio is not None and not 0.65 <= ratio <= 0.94),
         _limit("E_GRID_EXCEEDS_EARRAY", excess, "intervals", 0),
         _limit("NIGHTTIME_EXPORT", night, "kWh", 1),
+        _limit("AC_ENERGY_BALANCE", abs(balance) if balance is not None else None, "kWh",
+               _ac_tolerance(interval_count)),
     ))
+
+
+def _ac_balance(totals):
+    output = totals.get("EOutInv")
+    grid = totals.get("E_Grid")
+    if output is None or grid is None or not any(name in totals for name in (*_AC_CHANNELS, "EGrdLim")):
+        return None
+    losses = sum(totals.get(name, 0) for name in
+                 (*_AC_CHANNELS, "EGrdLim"))
+    return output - losses - grid
 
 
 def _inverter(totals):
@@ -330,19 +359,23 @@ def diagnose_simulation_csv(data: bytes, *, contract: OutputContract) -> Diagnos
         Metric("intervals", rows, "intervals"), Metric("duration", rows * stream.hours, "hours"),
         Metric("minimum_wind", stream.minima["WindVel"][1] if contract.mapped_wind else None, "m/s"),
     ))
-    stages = (coverage, _integrity(stream, totals), _inverter(totals), _site_losses(totals),
+    stages = (coverage, _integrity(stream, totals, rows), _inverter(totals), _site_losses(totals),
               _balance(stream, totals, rows), _anomalies(stream, totals))
     return Diagnostics(sha256(data).hexdigest(), contract, rows, losses, stages)
 
 
-def _receipt_findings(stream, totals, pr):
-    stages = (_integrity(stream, totals), _inverter(totals), _site_losses(totals), _anomalies(stream, totals))
+def _receipt_findings(stream, totals, pr, interval_count):
+    stages = (_integrity(stream, totals, interval_count), _inverter(totals), _site_losses(totals),
+              _anomalies(stream, totals))
     findings = [dict(code=item.code, value=item.value, unit=item.unit)
                 for stage in stages for item in stage.metrics if item.flagged]
     if pr is not None and not 0.65 <= pr <= 0.94:
         findings.append(dict(code="PR_OUT_OF_RANGE", value=pr, unit="ratio"))
     if "E_Grid" not in totals:
         findings.append(dict(code="MISSING_E_GRID"))
+    balance = _ac_balance(totals)
+    if balance is not None and abs(balance) > _ac_tolerance(interval_count):
+        findings.append(dict(code="AC_ENERGY_BALANCE", value=balance, unit="kWh"))
     return findings
 
 
@@ -363,6 +396,7 @@ def _receipt_stream(receipt, channels):
 
 def summarize_diagnostics(receipt: domain.NativeReceipt, *, dc_kwp: float | None = None) -> dict[str, object]:
     """Aggregate native energy in local standard time and expose only engineering metrics."""
+    output = receipt.execution.output
     channels = {series.variable: series for series in receipt.readback.series}
     stream, totals, months = _receipt_stream(receipt, channels)
     grid = fsum(channels["E_Grid"].samples) if "E_Grid" in channels else None
@@ -372,7 +406,24 @@ def summarize_diagnostics(receipt: domain.NativeReceipt, *, dc_kwp: float | None
     loss = None
     if "EArray" in totals and "EOutInv" in totals:
         loss = totals["EArray"] - totals["EOutInv"]
+    incident = totals.get("GlobInc")
+    shaded = totals.get("GlobShd")
+    shading = (max(0, incident - shaded) * stream.hours / 1000
+               if incident is not None and shaded is not None else None)
+    soiling = totals.get("SlgLoss")
+    rear = totals.get("GlobBak")
+    balance = _ac_balance(totals)
     return dict(grid_kwh=grid, monthly_kwh=[month.result() if grid is not None else None for month in months],
                 specific_yield=specific, pr=pr, clipping_kwh=totals.get("IL_Pmax"),
                 current_limit_kwh=totals.get("IL_Imax"), curtailment_kwh=totals.get("EGrdLim"),
-                inverter_loss_kwh=loss, findings=_receipt_findings(stream, totals, pr))
+                inverter_loss_kwh=loss, shading_irradiance_kwh_m2=shading,
+                electrical_shading_kwh=totals.get("ShdElec"),
+                soiling_loss_kwh_m2=soiling * stream.hours / 1000 if soiling is not None else None,
+                bifacial_rear_kwh_m2=rear * stream.hours / 1000 if rear is not None else None,
+                ac_ohmic_loss_kwh=totals.get("EACOhmL"),
+                mv_transformer_loss_kwh=totals.get("EMVTrfL"),
+                hv_transformer_loss_kwh=totals.get("EHVTrfL"),
+                mv_ohmic_loss_kwh=totals.get("EMVOhmL"), hv_ohmic_loss_kwh=totals.get("EHVOhmL"),
+                ac_energy_balance_kwh=balance,
+                ac_energy_balance_ok=balance is None or abs(balance) <= _ac_tolerance(output.interval_count),
+                findings=_receipt_findings(stream, totals, pr, output.interval_count))

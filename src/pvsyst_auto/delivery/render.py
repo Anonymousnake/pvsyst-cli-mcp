@@ -13,12 +13,19 @@ _SUMMARY = {
     "dc_kwp": "直流装机 (kWp)", "ac_kw": "交流装机 (kW)", "grid_kwh": "年发电量 (kWh)",
     "specific_yield": "等效小时 (h)", "pr": "PR", "currency": "币种", "capex": "投资额",
     "annual_opex": "年运维费", "year1_revenue": "首年收益", "year1_net_cashflow": "首年净现金流",
-    "npv": "NPV", "simple_payback_years": "简单回收期 (年)",
+    "npv": "NPV", "irr_pct": "IRR (%)", "lcoe": "LCOE",
+    "simple_payback_years": "简单回收期 (年)",
     "amount_minor": "首年收益 (最小货币单位)", "incremental_npv_minor": "增量 NPV (最小货币单位)",
 }
 _KINDS = {"document_fact": "资料事实", "user_assumption": "工程假设", "system_default": "系统默认"}
 _LOSSES = {"clipping_kwh": "逆变器削峰", "current_limit_kwh": "逆变器限流",
-           "inverter_loss_kwh": "逆变器总损耗", "curtailment_kwh": "电网限发"}
+           "inverter_loss_kwh": "逆变器总损耗", "curtailment_kwh": "电网限发",
+           "shading_irradiance_kwh_m2": "遮挡辐照损失", "electrical_shading_kwh": "电气遮挡损失",
+           "soiling_loss_kwh_m2": "污渍辐照损失", "bifacial_rear_kwh_m2": "背面辐照",
+           "ac_ohmic_loss_kwh": "AC 线损", "mv_transformer_loss_kwh": "MV 变压器损耗",
+           "hv_transformer_loss_kwh": "HV 变压器损耗", "mv_ohmic_loss_kwh": "MV 电缆损耗",
+           "hv_ohmic_loss_kwh": "HV 电缆损耗"}
+_LOSS_UNITS = {"shading_irradiance_kwh_m2": "kWh/m²", "soiling_loss_kwh_m2": "kWh/m²"}
 _CASH = ("revenue", "opex", "net_cashflow", "discounted_cashflow")
 
 
@@ -93,7 +100,8 @@ def _diagnostics(lines, views):
     lines.extend(f"- {_markdown(message)}" for message in messages or ["暂无工程警告"])
     lines.append("")
     if any(row[key] is not None for row in views["runs"] for key in _LOSSES):
-        _table(lines, ["方案", *(label + " (kWh)" for label in _LOSSES.values())],
+        _table(lines, ["方案", *(label + " (" + _LOSS_UNITS.get(key, "kWh") + ")"
+                                  for key, label in _LOSSES.items())],
                ([row["name"], *(row[key] for key in _LOSSES)] for row in views["runs"]))
 
 
