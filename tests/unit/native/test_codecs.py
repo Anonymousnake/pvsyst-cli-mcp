@@ -2,13 +2,17 @@
 
 from dataclasses import FrozenInstanceError
 from hashlib import sha256
+from math import exp
+from pathlib import Path
 from struct import pack
 import sys
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 from pvsyst_auto.domain import NativeComponentSnapshot, NativeField
+from pvsyst_auto.native import catalog
 from pvsyst_auto.native.codecs import decode_component, decode_sfi_csv
 from pvsyst_auto.native.pvobject import PVField, PVObject, parse_pvobjects
 
@@ -155,3 +159,59 @@ class NativeProjectionTests(unittest.TestCase):
             self.columnar.return_value = (["date", *names], [pack("<d", 1), pack("<d", 2)], 1, 0, None, None)
             with self.subTest(names=names), self.assertRaisesRegex(ValueError, "sfi_header"):
                 decode_sfi_csv(data)
+
+
+class CatalogTests(unittest.TestCase):
+    def test_discovery_order_and_scoped_search(self):
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            work, env, user, profile, builtin = (base / part for part in (
+                "work", "env", "custom", "Documents/PVsyst8.0_Data", "app/DataRO/PVsyst8.1_Data"))
+            ini = base / "PVsyst/8.1/Admin/PVsyst.ini"
+            for folder in (work / ".pvsyst", env, user / "Meteo", profile, builtin, ini.parent):
+                folder.mkdir(parents=True)
+            ini.write_text(f"[Directory]\nDataPath={user}\n", encoding="utf-16-le")
+            (user / "Meteo/weather.csv").touch()
+            (work / "random.csv").touch()
+            (work / ".pvsyst/private.sit").touch()
+            (builtin / "Plant.VCA").touch()
+            with patch.dict("os.environ", dict(LOCALAPPDATA=tmp, USERPROFILE=tmp, PVSYST_DATA_PATH=str(env),
+                                               PVSYST_CLI=str(base / "app/PVsystCLI.exe")), clear=True):
+                self.assertEqual(catalog.discover_pvsyst_roots(work), (work, env, user, profile, builtin))
+                self.assertEqual(catalog.discover_pvsyst_roots(work, extra_roots=[env, work, env]), (work, env))
+                self.assertEqual([r["name"] for r in catalog.search_catalog(work, "sites")], ["weather.csv"])
+                variant, = catalog.search_catalog(work, "variants", project="plant.prj")
+                self.assertEqual(variant["source"], "pvsyst_builtin")
+
+    def test_nameplates_and_component_references(self):
+        with TemporaryDirectory() as tmp:
+            work, library = Path(tmp).resolve() / "work", Path(tmp).resolve() / "library"
+            panel, inverter = work / "ComposPV/PVModules/a.pan", library / "b.OND"
+            panel.parent.mkdir(parents=True)
+            library.mkdir()
+            pan = catalog.build_pan_text("LR-580", "Longi", 580, 51.5, 14.1, 43.3, 13.4, 2.278, 1.134)
+            ond = catalog.build_ond_text("SG250", "Sun", 250, vmin_mppt_v=500, vmax_mppt_v=1200, vmax_abs_v=1500,
+                                         imax_mppt_a=30, isc_max_mppt_a=45, mppt_count=12)
+            values = dict(line.strip().split("=", 1) for line in pan.splitlines() if "=" in line)
+            rs, rsh, gamma = (float(values[key]) for key in ("RSerie", "RShunt", "Gamma"))
+            thermal = gamma * 72 * 1.380649e-23 * 298.15 / 1.602176634e-19
+            gap = 51.5 - 43.3 - 13.4 * rs
+            peak = (14.1 - (51.5 - 14.1 * rs) / rsh) / (1 - exp((14.1 * rs - 51.5) / thermal))
+            self.assertAlmostEqual(peak * (1 - exp(-gap / thermal)) + gap / rsh, 13.4)
+            panel.write_text(pan, encoding="utf-8")
+            inverter.write_text(ond, encoding="utf-8")
+            module, = catalog.search_catalog(work, "components", query="LONGI 580", extra_roots=[library])
+            self.assertEqual((module["path"], module["rated_power_w"]), ("ComposPV/PVModules/a.pan", 580))
+            entry, = catalog.search_catalog(work, "inverters", extra_roots=[library])
+            self.assertEqual((entry["path"], entry["mppt_count"], entry["source"]), (str(inverter), 12, "pvsyst_user"))
+            self.assertLessEqual({"NbInputs=24", "IDCMax=360"}, set(ond.split()))
+            self.assertEqual(catalog.resolve_component_path(work, entry["path"], "OND", extra_roots=[]), inverter)
+            for ref in ("lr-580", panel.name, panel, module["path"]):
+                self.assertEqual(catalog.resolve_component_path(work, ref, "PAN", extra_roots=[]), panel)
+            (library / "copy.PAN").write_text(pan, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "ambiguous"):
+                catalog.resolve_component_path(work, "LR-580", "module", extra_roots=[library])
+            with self.assertRaises(ValueError):
+                catalog.resolve_component_path(work, "../library/b.OND", "OND", extra_roots=[])
+            with self.assertRaisesRegex(ValueError, "Pmax"):
+                catalog.build_pan_text("X", "Y", 650, 51.5, 14.1, 43.3, 13.4, 2.278, 1.134)
