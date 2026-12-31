@@ -236,6 +236,28 @@ class SurfaceParityTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.structured_content, result)
         return result
 
+    async def test_checklists_and_blocked_preview_share_missing_inputs(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            engine = OfflineEngine(root)
+            operations = build_operations(root=root, provider=engine)
+            initial = await self.both(operations, "pv_inspect", action="checklist")
+            self.assertEqual(initial["required_starts"], 0)
+            self.assertNotIn("evidence_id", initial)
+            self.assertIn("study_scope", {row["key"] for row in initial["missing_inputs"]})
+            (root / "survey.txt").write_text("Site: Mesa", encoding="utf-8")
+            design = dict(family="ci_roof", purpose="design", case_id="Mesa")
+            partial = await self.both(operations, "pv_plan_design", action="checklist", sources=["survey.txt"], **design)
+            self.assertEqual(partial["required_starts"], 0)
+            self.assertNotIn("plan_sha256", partial)
+            keys = {row["key"] for row in partial["missing_inputs"]}
+            self.assertTrue({"roof_authority", "document_binding"} <= keys)
+            blocked = await self.both(operations, "pv_plan_design", exit_code=3, evidence_id=partial["evidence_id"],
+                                      authority_id="owner", budget=1, **design)
+            self.assertEqual(blocked["status"], "blocked")
+            self.assertEqual(blocked["missing_inputs"], partial["missing_inputs"])
+            self.assertEqual((engine.conversions, engine.starts), (0, []))
+
     async def read_options(self, root, scope):
         docs = await asyncio.to_thread(plant.comparison_documents, scope, None)
         for doc in docs:
