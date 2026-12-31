@@ -135,7 +135,9 @@ class DesignInput(Request):
     site: Text | Values | None = Field(None, description="Site file or latitude, longitude, elevation_m and utc_offset_minutes.")
     weather: Text | Values | None = Field(None, description="Workspace weather file or object with path and site.")
     module: Text | Values | None = Field(None, description="PAN model, file or catalog entry.")
-    inverter: Text | Values | None = Field(None, description="OND model, file or catalog entry.")
+    inverter: Text | Values | None = Field(
+        None, description="OND model, file or catalog entry. Supply imax_mppt_a and isc_max_mppt_a with path for missing MPPT limits.",
+    )
     geometry: Values | list[Values] | None = Field(
         None, description="One plane or a list with tilt_deg, azimuth_deg, width_m and depth_m.",
     )

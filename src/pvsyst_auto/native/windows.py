@@ -16,7 +16,7 @@ import time
 from uuid import uuid4
 
 from ..domain import require
-from .materialize import guard_path, read_regular
+from .materialize import RESULT, guard_path, read_regular
 
 
 class UncertainLaunch(ValueError):
@@ -448,6 +448,62 @@ def _stop(kernel, job, process, wait):
     raise ProcessNotStopped("cannot confirm empty process job")
 
 
+def _simulation_detail(data, directory):
+    """Read structured Admin records only for the workspace named by this command."""
+    matched = False
+    reason = ""
+    for row in data.decode("utf-8-sig", errors="replace").splitlines():
+        fields = row.split("|", 4)
+        if len(fields) != 5:
+            continue
+        _, level, component, operation, detail = (field.strip() for field in fields)
+        if component == "PVsystCLI" and operation == "CMD INPUT":
+            matched = detail.replace('"', "").startswith(f"run-simulation -w:{directory} ")
+        elif matched and level == "Err" and component in ("TSimulation", "TSimulationHandl", "PVsystCLI"):
+            reason = reason or detail
+            if component == "TSimulation":
+                reason = detail
+                break
+    reason = re.sub(r"[0-9a-fA-F]{32,}", "[internal]", reason)
+    reason = re.sub(r'(?:[a-zA-Z]:[\\/]|[\\/]{2}|(?<!\w)/)[^"]*', "[path]", reason)
+    return " ".join(reason.split())[:240]
+
+
+def _admin_error(directory, started):
+    # The profile is serialized. A launch has its own workspace, even on replay.
+    try:
+        for path in profile_ini().parent.glob("*.log"):
+            info = path.lstat()
+            if info.st_mtime_ns >= started and info.st_size <= 2_000_000:
+                detail = _simulation_detail(read_regular(path), directory)
+                if detail:
+                    return detail
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
+def _check_exit(command, code, transcript, directory, started):
+    if code:
+        categories = (b"no license", b"license expired", b"unknown command", b"invalid command",
+                      b"not found", b"cannot open", b"does not exist", b"invalid file", b"access violation")
+        reason = next((item.decode() for item in categories if item in transcript.lower()), "check native log")
+        message = f"PVsystCLI exit {code}: {reason}"
+    elif command != "run-simulation":
+        return
+    elif b"Simulation done in " not in transcript:
+        message = "missing native simulation completion diagnostic"
+    elif (b"the simulation cannot be executed" in transcript.lower()
+          or b"output csv file generation failed" in transcript.lower()
+          or not (directory / RESULT).is_file()):
+        message = "PVsystCLI rejected simulation inputs or failed to write results"
+    else:
+        return
+    if command == "run-simulation" and (detail := _admin_error(directory, started)):
+        message = f"{message}. {detail}"
+    raise ValueError(message)
+
+
 def run_contained(argv: list[str], directory: Path, timeout: float, resumed, *, before_resume=None) -> None:
     require(os.name == "nt" and all(not re.search(r'["\x00-\x1f\x7f]', arg) for arg in argv),
             "unsafe Windows launch arguments")
@@ -459,6 +515,7 @@ def run_contained(argv: list[str], directory: Path, timeout: float, resumed, *, 
     with ExitStack() as stack:
         job = _job(kernel, stack, close)
         output = stack.enter_context(tempfile.TemporaryFile())
+        started = time.time_ns()
         process = _spawn(kernel, job, argv, directory, output, _desktop(stack))
         stack.callback(close, process.thread)
         stack.callback(close, process.process)
@@ -478,14 +535,4 @@ def run_contained(argv: list[str], directory: Path, timeout: float, resumed, *, 
         finally:
             _stop(kernel, job, process.process, wait)
         output.seek(0)
-        transcript = output.read()
-        if code.value:
-            categories = (b"no license", b"license expired", b"unknown command", b"invalid command",
-                          b"not found", b"cannot open", b"does not exist", b"invalid file", b"access violation")
-            reason = next((item.decode() for item in categories if item in transcript.lower()), "check native log")
-            raise ValueError(f"PVsystCLI exit {code.value}: {reason}")
-        if argv[1] not in ("create-site", "convert-meteo"):
-            require(b"Simulation done in " in transcript, "missing native simulation completion diagnostic")
-            require(b"the simulation cannot be executed" not in transcript.lower()
-                    and b"output csv file generation failed" not in transcript.lower(),
-                    "PVsystCLI rejected simulation inputs or failed to write results")
+        _check_exit(argv[1], code.value, output.read(), directory, started)

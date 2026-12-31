@@ -97,17 +97,26 @@ def solve(packet, weather_digest):
 
     weather = packet.weather
     station = packet.station
+    require(len(weather.timestamps_utc) == 8760 and weather.cadence_seconds == 3600,
+            "native compilation requires 8760 hourly weather intervals")
     start = datetime.fromtimestamp(weather.timestamps_utc[0] + station.offset * 60, timezone.utc)
     require((start.month, start.day, start.hour, start.minute, start.second) == (1, 1, 0, 0, 0)
-            and len(weather.timestamps_utc) == 8760 and weather.cadence_seconds == 3600
             and datetime(start.year, 12, 31).timetuple().tm_yday == 365,
             "native compilation requires a full non-leap year of local hourly weather")
     if isinstance(weather, domain.WeatherSeries):
         require(min(weather.temperature_c) > -273.15 and (weather.dhi_w_m2 is None or all(
                 d <= g for d, g in zip(weather.dhi_w_m2, weather.ghi_w_m2, strict=True))), "invalid weather observations")
     design = packet.design
-    topology, wiring = modeling.expand_wiring(design, module=packet.module, inverter=packet.inverter)
-    model, fields = modeling.solve(design, ledger=packet.ledger, components=(packet.module, packet.inverter),
+    inverter = packet.inverter
+    # Apply study limits to sizing and validation without editing the source OND.
+    for field, limit in (("operating_current_a", design.imax_mppt_a),
+                         ("short_circuit_current_a", design.isc_max_mppt_a)):
+        if limit is not None:
+            observed = getattr(inverter, field)
+            require(observed is None or limit <= observed, f"MPPT {field} exceeds the OND limit")
+            inverter = replace(inverter, **{field: limit})
+    topology, wiring = modeling.expand_wiring(design, module=packet.module, inverter=inverter)
+    model, fields = modeling.solve(design, ledger=packet.ledger, components=(packet.module, inverter),
                                    topology=topology, weather_digest=weather_digest,
                                    mapped_wind=weather.wind_m_s is not None)
     _, geometry = modeling.resolve_fields(design, module=packet.module, topology=topology)
@@ -202,12 +211,15 @@ def rank(rows, objective, reference):
     if field != "energy":
         currencies = {r["economics"]["currency"] for r in rows if r.get("economics")}
         require(len(currencies) <= 1, "comparison requires a common currency")
+    baseline = next((r for r in scores if r["name"] == reference), None)
     if objective == "incremental_npv":
-        baseline = next((r for r in scores if r["name"] == reference), None)
         require(baseline is not None, "incremental NPV needs a priced reference candidate")
         offset = baseline["value"]
         for row in scores:
             row["value"] -= offset
+    elif baseline is not None:
+        for row in scores:
+            row["delta"] = row["value"] - baseline["value"]
     scores.sort(key=lambda row: -row["value"])
     if not scores:
         return dict(objective=objective, ranking=[], recommendation=None, warnings=["No comparable objective values"])

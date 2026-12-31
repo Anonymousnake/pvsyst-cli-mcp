@@ -321,9 +321,11 @@ def _physical_spec(data, site, wiring, planes):
     if isinstance(topology, dict):
         strings = tuple(domain.StringAssignment(**item) for item in topology["strings"])
         wiring["topology"] = domain.Topology(topology.get("name", "layout"), strings)
+    inverter = data["inverter"]
+    limits = {k: inverter[k] for k in ("imax_mppt_a", "isc_max_mppt_a") if isinstance(inverter, dict) and k in inverter}
     return domain.DirectDesignSpec(
         data.get("scope", site["name"]), data.get("family", "fixed_ground"), site=domain.SiteSpec(**site),
-        geometry=tuple(domain.GeometrySpec(**plane) for plane in planes), wiring=domain.WiringSpec(**wiring),
+        geometry=tuple(domain.GeometrySpec(**plane) for plane in planes), wiring=domain.WiringSpec(**wiring), **limits,
         **{k: data[k] for k in ("total_quantity", "export_limit_kw", "approved_capacity_kw",
                                 "wiring_loss", "mismatch", "min_cell_c", "max_cell_c") if k in data},
         **data.get("losses", {}), **data.get("temperatures", {}))
@@ -895,6 +897,7 @@ def _comparison(runs):
 
 
 def _year(packet):
+    require(packet.weather.timestamps_utc, "missing weather coverage")
     return datetime.fromtimestamp(packet.weather.timestamps_utc[0] + packet.station.offset * 60, timezone.utc).year
 
 

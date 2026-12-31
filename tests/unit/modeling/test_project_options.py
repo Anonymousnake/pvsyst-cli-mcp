@@ -102,6 +102,11 @@ class ProjectOptionsTests(SurveyCase):
         model, result = self.plan(self.design)
         self.assertEqual(result, fields)
         self.assertEqual(len(placement(model, field)), 3)
+        for width, depth, columns in ((13, 14, 12), (8, 11, 4)):
+            plane = replace(self.plane, width_m=width, depth_m=depth)
+            sized, _ = resolve_fields(replace(self.design, geometry=(plane,)), module=self.panel.snapshot,
+                                      topology=topology)
+            self.assertEqual(sized[0].columns, columns)
         self.assertIn("WindVel", model.required_observations)
         self.assertEqual(model, domain.decode_record(domain.encode_record(model)))
         self.assertFalse(evidence_holds(model.spec.ledger, self.design.scope).holds)

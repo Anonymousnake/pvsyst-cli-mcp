@@ -11,7 +11,7 @@ from pvsyst_auto.native.materialize import guard_path, materialization_digest, r
 from pvsyst_auto.native.outputs import emit_sfi, validate_readback
 from pvsyst_auto.native.readback import intervals
 from pvsyst_auto.native.receipt import Launch, journal
-from pvsyst_auto.native.windows import profile_queue, protect_profile
+from pvsyst_auto.native.windows import _check_exit, profile_queue, protect_profile
 
 
 class ExportContractTests(unittest.TestCase):
@@ -76,6 +76,17 @@ class ExportContractTests(unittest.TestCase):
 
 
 class WorkspaceTests(unittest.TestCase):
+    def test_missing_csv_reports_only_current_simulation_error(self):
+        with TemporaryDirectory() as tmp, patch("pvsyst_auto.native.windows.profile_ini") as profile:
+            root = Path(tmp)
+            profile.return_value = root / "PVsystCLI.ini"
+            (root / "runErr.log").write_text(
+                f"|Norm|PVsystCLI|CMD INPUT|run-simulation -w:{root}2 -p:A.PRJ\n|Err|TSimulation||stale\n"
+                f"|Norm|PVsystCLI|CMD INPUT|run-simulation -w:{root} -p:A.PRJ\n"
+                f"|Err|TSimulation|SimulInit ERR|Time shift 62 minutes {'a' * 64} C:\\private file\n", encoding="utf8")
+            with self.assertRaisesRegex(ValueError, r"Time shift 62 minutes \[internal\] \[path\]$"):
+                _check_exit("run-simulation", 0, b"Simulation done in 1s", root, 0)
+
     def test_native_provider_requires_one_factory_and_absolute_executable(self):
         with patch.object(bootstrap, "distribution") as distribution, patch.dict(bootstrap.os.environ, {}, clear=True):
             package = distribution.return_value

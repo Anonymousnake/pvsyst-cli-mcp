@@ -77,12 +77,17 @@ class ServiceVerificationTests(unittest.TestCase):
                 (root / doc.name).write_bytes(doc.data)
             engine = OfflineEngine(root)
             service = build_service(engine)
+            (root / "Grid.OND").write_bytes(plant.INVERTER.replace(b"  IscMax=48.0", b""))
             design = dict(family="ci_roof", site="Station.json", weather="Weather.csv", module="Mono361",
-                          inverter="Grid.OND", geometry=dict(width_m=40, depth_m=30, tilt_deg=10),
+                          inverter=dict(path="Grid.OND", imax_mppt_a=40, isc_max_mppt_a=48),
+                          geometry=dict(width_m=40, depth_m=30, tilt_deg=10),
                           wiring=dict(modules_per_string=18, string_count=3))
             preview = service.design(root, design=design, preview_only=True)
             self.assertEqual(preview["status"], "preview", preview.get("errors"))
             self.assertTrue(all(preview["provenance"].values()))
+            self.assertTrue({"inverter.imax_mppt_a", "inverter.isc_max_mppt_a"} <=
+                            {p["parameter"] for p in preview["provenance"]["assumptions"]})
+            self.assertTrue(any("MPPT" in item for item in preview["unverified_items"]))
             self.assertEqual((engine.conversions, engine.starts), (0, []))
             request = dict(design=design, study_id="roof-10deg", request_id="simulate")
             result = service.design(root, **request)
@@ -111,7 +116,7 @@ class ServiceVerificationTests(unittest.TestCase):
             self.assertTrue(any(p["source"] == "price.json" for p in priced["provenance"]["facts"]))
             report = service.export(root, study_id="options", format="markdown")
             text = (root / report["path"]).read_text(encoding="utf-8")
-            for label in ("资料事实", "工程假设", "系统默认"):
+            for label in ("资料事实", "工程假设", "系统默认", "待核实清单"):
                 self.assertIn(label, text)
             csv = service.export(root, study_id="options", format="csv")
             self.assertIn(b"70080", (root / csv["path"]).read_bytes())

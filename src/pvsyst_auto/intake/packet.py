@@ -310,6 +310,10 @@ def _design_origins(raw, design, site_file, wiring_file):
         yield _origin("grid.export_limit_kw", f"{_number(design.export_limit_kw)} kW")
     if design.approved_capacity_kw is not None:
         yield _origin("grid.approved_capacity_kw", f"{_number(design.approved_capacity_kw)} kW")
+    for key in ("imax_mppt_a", "isc_max_mppt_a"):
+        value = getattr(design, key)
+        if value is not None:
+            yield _origin("inverter." + key, f"{_number(value)} A")
     for key in ("wiring_loss", "mismatch", "min_cell_c", "max_cell_c"):
         value = getattr(design, key)
         if value is not None:
@@ -350,6 +354,8 @@ def _unverified(design):
         items.append(no_cap)
     if design.family == "ci_roof":
         items.append(roof)
+    if design.imax_mppt_a is not None or design.isc_max_mppt_a is not None:
+        items.append("每路 MPPT 电流上限采用工程假设，需对照逆变器铭牌核实")
     return tuple(dict.fromkeys(items))
 
 

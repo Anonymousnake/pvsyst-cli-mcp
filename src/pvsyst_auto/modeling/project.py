@@ -71,23 +71,40 @@ def _dimensions(geometry):
     return geometry.width_m, geometry.depth_m
 
 
+def _table_columns(units, available, depth, projected, pitch):
+    """Choose the widest complete table that fits, including side-by-side tables."""
+    bands = 1 + math.floor((depth - projected + 1e-7) / max(projected, pitch))
+    if available <= 0 or bands <= 0:
+        return 1
+    best = 1
+    for divisor in range(1, min(available, math.isqrt(units)) + 1):
+        if units % divisor:
+            continue
+        for columns in (units // divisor, divisor):
+            if best < columns <= available and units // columns <= bands * (available // columns):
+                best = columns
+    # The existing placement check reports exact capacity for an infeasible site.
+    return best
+
+
 def _field(design, geometry, quantity, size):
     width, depth = _dimensions(geometry)
     across, length = size
     rows = geometry.module_rows or 1
     require(quantity % rows == 0, f"{quantity} modules cannot fill {rows} rows per table")
-    columns = geometry.table_columns
-    if columns is None:
-        # Equal native tables must divide the inventory. Single-column tables can
-        # follow a clipped outline without losing the usable part of a row.
-        available = math.floor((width - 2 * geometry.setback_m + 1e-7) / across)
-        columns = 1 if geometry.boundary or geometry.exclusions else math.gcd(max(1, available), quantity // rows)
-    require(quantity % (columns * rows) == 0,
-            f"{quantity} modules cannot fill complete {columns} x {rows} tables on {geometry.plane_id}")
     projected = rows * length * math.cos(math.radians(geometry.tilt_deg))
     pitch = geometry.pitch_m
     if pitch is None:
         pitch = projected + (0.5 if design.family == "fixed_ground" else 0)
+    columns = geometry.table_columns
+    if columns is None:
+        columns = 1
+        if not geometry.boundary and not geometry.exclusions:
+            margin = 2 * geometry.setback_m
+            available = math.floor((width - margin + 1e-7) / across)
+            columns = _table_columns(quantity // rows, available, depth - margin, projected, pitch)
+    require(quantity % (columns * rows) == 0,
+            f"{quantity} modules cannot fill complete {columns} x {rows} tables on {geometry.plane_id}")
     return Field(design.family, geometry.tilt_deg, 180 if geometry.azimuth_deg == -180 else geometry.azimuth_deg,
                  width, depth, geometry.elevation_m or 0, pitch, across, length, columns, rows,
                  0.015 if design.wiring_loss is None else design.wiring_loss,

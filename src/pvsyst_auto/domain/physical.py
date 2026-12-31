@@ -201,6 +201,8 @@ class DirectDesignSpec(Value):
     mismatch: float | None = None
     min_cell_c: float | None = None
     max_cell_c: float | None = None
+    imax_mppt_a: float | None = None
+    isc_max_mppt_a: float | None = None
     provenance: tuple[InputProvenance, ...] = ()
     unverified_items: tuple[str, ...] = ()
 
@@ -214,6 +216,8 @@ class DirectDesignSpec(Value):
             require(power is None or power >= 0, "negative grid limit")
         for loss in (self.wiring_loss, self.mismatch):
             require(loss is None or 0 <= loss <= 1, "invalid loss fraction")
+        for current in (self.imax_mppt_a, self.isc_max_mppt_a):
+            require(current is None or current > 0, "expected a positive MPPT current in A")
         for temperature in (self.min_cell_c, self.max_cell_c):
             require(temperature is None or temperature >= -273.15, "invalid cell temperature")
         if self.min_cell_c is not None and self.max_cell_c is not None:

@@ -85,9 +85,7 @@ def _finding(finding):
 
 
 def _diagnostics(lines, views):
-    lines.extend(("## 待现场/资料核实清单", ""))
-    lines.extend(f"- {_markdown(item)}" for item in views["unverified_items"] or ["暂无待核实项"])
-    lines.extend(("", "## 工程警告与诊断", ""))
+    lines.extend(("## 工程警告与诊断", ""))
     messages = list(views["warnings"])
     for row in views["runs"]:
         for finding in row["findings"] or ():
@@ -131,6 +129,9 @@ def render_report(views: dict[str, object]) -> str:
     keys, summary = _summary(views, brief=True)
     _table(lines, [_SUMMARY[key] for key in keys], summary)
     lines.extend(("## 输入依据分层台账", "", "资料事实取自列明的文件，工程假设由使用者提供，系统默认由计算程序补入。", ""))
+    lines.extend(("### 待核实清单", ""))
+    lines.extend(f"- {_markdown(item)}" for item in views["unverified_items"] or ["暂无待核实项"])
+    lines.extend(("", "### 参数与来源", ""))
     columns = {"parameter": "参数", "value": "采用值", "kind": "来源类别", "source": "具体依据/说明"}
     inputs = []
     for item in views["provenance"]:
