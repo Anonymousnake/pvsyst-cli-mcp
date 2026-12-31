@@ -1,24 +1,29 @@
 """The typed study orchestration boundary."""
 
-from dataclasses import replace
+from dataclasses import fields, replace
+from fractions import Fraction
 from hashlib import sha256
 from io import BytesIO
 import json
 from types import MappingProxyType
+from typing import get_args
 from zipfile import ZipFile
 
 from . import decision, domain
+from .decision import commercial, economics
 from .delivery.archive import build_archive
 from .delivery.integrity import verify_archive
+from .intake.claims import binding_hint
 from .intake.packet import (
     Document, Inspection, Station, apply_review, bind_submission, inspect_documents, reconstruct_inspection,
 )
 from .intake.weather import extract_load
+from .modeling import project
 from .modeling.project import _HardInfeasible, approval, placement, refresh_plan_with_review, solve
 from .native.session import NativeProvider, compile_native_plan, decode_component
 from .verify import (
     approved_options, check_approval, check_budget, check_documents, check_grid_authority, combined_policy,
-    component_kind, component_pair, document_holds as cited_restrictions, grid_energy, inspection_policy,
+    component_kind, component_matches, component_pair, document_holds as cited_restrictions, grid_energy, inspection_policy,
     loss_terms, model_geometry, project_context, schedule_for,
     verify_study as audit_study,
 )
@@ -61,6 +66,354 @@ def document_review(packet, authority_id, budget):
                for item in packet.ledger.facts):
         reasons.append("Cite a signed owner instruction for this project.")
     return domain.Withheld(tuple(dict.fromkeys(reasons)))
+
+
+_USES = get_args(domain.Use)
+_COMMERCIAL = ("compare", "recommend", "quote")
+
+
+class _InputChecklist:
+    """Accumulate independent questions without changing the ledger or its holds."""
+
+    def __init__(self, packet, purpose):
+        self.packet = packet
+        self.purpose = purpose
+        self.decoded = packet.decoded if packet else ()
+        self.scope = packet.scope if packet else None
+        self.rows = {}
+        self.resolved = set(packet.ledger.resolved_ids) if packet else set()
+        facts = packet.ledger.facts if packet else ()
+        self.facts = tuple(f for f in facts if f.fact_id in self.resolved and f.applicability == self.scope)
+
+    def add(self, key, ask, category="fact", *, uses=("launch",), candidate=None, subject=None, bind=()):
+        identity = key, candidate or "", subject or "", category
+        if identity in self.rows:
+            row = self.rows[identity]
+            uses = (*row["required_for"], *uses)
+        else:
+            fields = bind or ((key,) if key in domain.FIELD_SPECS else ())
+            if fields:
+                ask += " " + ", ".join(map(binding_hint, fields)) + "."
+            row = dict(key=key, category=category, ask_user=ask)
+            if candidate:
+                row["candidate_id"] = candidate
+            if subject:
+                row["subject"] = subject
+            self.rows[identity] = row
+        row["required_for"] = tuple(use for use in _USES if use in uses)
+
+    def documents(self):
+        packet = self.packet
+        if packet.intake_state == "needs_binding" or len(packet.spans) != len(packet.blocks):
+            self.add("document_binding", "Bind cited claims and classify the remaining passages.", "document")
+        for gap in packet.extraction_gaps:
+            self.add("extraction_gap", "Provide a readable copy of the excluded material.", "extraction_gap",
+                     subject=f"{gap.source_id} {gap.locator}", uses=_USES if gap.blocks_launch else ("quote",))
+        for span in packet.dispositions:
+            if span.kind == "unresolved":
+                block = packet.blocks[span.block_id - 1]
+                self.add("coverage_incomplete", "Resolve this passage and cite the supporting evidence.", "document",
+                         subject=f"{block.source_id} block {span.block_id}", uses=_USES)
+        citations = {f.fact_id: f"{f.source_id} {f.field}" for f in packet.ledger.facts}
+        for conflict in packet.conflicts:
+            if conflict.code != "equivalent":
+                refs = sorted({citations.get(key, key) for key in conflict.candidate_ids})
+                self.add(conflict.code, "Reconcile the cited values with the issuing authorities.", "conflict",
+                         subject=", ".join(refs), uses=conflict.affected_actions)
+        claims = {claim.claim_id: claim.body for claim in packet.bound_claims}
+        for item in packet.typed_diagnostics:
+            if item.code in ("unsigned_instrument", "scope_mismatch", "incompatible_units", "review_dispute"):
+                body = claims.get(item.subject)
+                fields = (body.field,) if isinstance(body, domain.CandidateFact) else ()
+                self.add(item.code, "Correct the cited claim and obtain the applicable signed evidence.", "authority",
+                         subject=item.subject, uses=item.prohibited_uses or ("launch",), bind=fields)
+
+    def station_series(self):
+        if not self.packet or self.packet.station is None:
+            keys = ("site", "latitude", "longitude", "elevation_m", "utc_offset_minutes", "calendar", "cadence_seconds")
+            missing = tuple(k for k in keys if len({f.normalized for f in self.facts if f.field == k}) != 1)
+            self.add("station", "Supply Station.json or bind the missing station fields.", "document", bind=missing)
+        weather = [d.series for d in self.decoded if isinstance(d.series, domain.WeatherSeries)]
+        loads = [d.series for d in self.decoded if isinstance(d.series, domain.LoadSeries)]
+        if len(weather) != 1:
+            self.add("weather", "Supply one weather series aligned with the station clock.", "document")
+        if len(loads) > 1 or (loads and len(weather) == 1 and loads[0].timestamps_utc != weather[0].timestamps_utc):
+            self.add("load", "Align a single load series with the weather timestamps.", "document")
+
+    def components(self, names):
+        for kind, role, key in (("PAN", "module", "module_pan"), ("OND", "inverter", "inverter_ond")):
+            inventory = [d.component for d in self.decoded if d.component and d.component.kind == kind]
+            if not inventory:
+                self.add(key, f"Supply a decodable {kind} file for the selected {role}.", "document")
+                continue
+            for name in names:
+                try:
+                    matches = component_matches(self.packet, inventory, name, kind, role, self.purpose)
+                except ValueError:
+                    matches = {}
+                if len(matches) != 1:
+                    ambiguous = len({item.sha256 for item in inventory}) > 1
+                    self.add(key, f"Identify one matching {kind} model and digest for the {role}.",
+                             "conflict" if ambiguous else "document", candidate=name, bind=("equipment",))
+
+    def signed_grants(self):
+        if not self.packet:
+            return ()
+        ledger = self.packet.ledger
+        issued = {i.instrument_id for i in ledger.instruments if i.role == "owner" and i.signed
+                  and i.state == "issued" and i.project_id == ledger.scope}
+        return tuple(g for g in ledger.active_grants if g.instrument_id in issued and g.disposition == "grant"
+                     and g.project_id == ledger.scope and g.purpose == self.purpose)
+
+    def candidates(self, comparison, requested):
+        names = {f.normalized for f in self.facts if f.field == "candidate"}
+        if self.purpose == "as_built":
+            names.clear()
+        if comparison:
+            requested = requested or ()
+            plans = not names and len(set(requested)) >= 2 and all(
+                len(key) == 64 and set(key) <= set("0123456789abcdef") for key in requested)
+            if not plans and (len(names) < 2 or requested and sorted(requested) != sorted(names)):
+                self.add("candidate", "Supply the complete signed comparison candidate set.", "authority",
+                         uses=("compare",))
+        return tuple(sorted(names)) or (None,)
+
+    def authority(self, names, authority_id, comparison, grants):
+        owners = {f.fact_id for f in self.facts if f.field == "authorization" and f.condition == "approved"
+                  and f.normalized == self.purpose}
+        uses = ("launch", "compare") if comparison else ("launch",)
+        if not owners or not grants:
+            self.add("owner_grant", "Supply a signed, issued owner grant for this project and purpose.", "authority",
+                     uses=uses, bind=("authorization",))
+            return
+        if authority_id is not None and authority_id not in owners:
+            self.add("owner_grant", "Cite the approved owner authorization fact ID for this project.", "authority",
+                     uses=uses, bind=("authorization",))
+        self.granted_uses(grants, names, uses)
+
+    def granted_uses(self, grants, names, uses):
+        for name in names:
+            allowed = {use for grant in grants if not grant.candidates or (name or "field") in grant.candidates
+                       for use in grant.granted_uses}
+            missing = tuple(use for use in uses if use not in allowed)
+            if missing:
+                self.add("owner_grant", "Obtain explicit owner approval for the requested uses.", "authority",
+                         uses=missing, candidate=name, bind=("authorization",))
+
+    def start_allowance(self, budget, parent, comparison, names, grants):
+        limits = {g.start_limit for g in grants if g.start_limit is not None}
+        prior = parent_charges(parent)
+        if budget is not None and comparison:
+            budget += prior
+        if len(limits) > 1 or 0 in limits or (budget is not None and limits and budget > min(limits)):
+            self.add("start_budget", "Reconcile the inclusive budget with the signed start limit.", "authority",
+                     bind=("start_limit",))
+        if budget is not None:
+            limits.add(budget)
+            if budget <= prior:
+                self.add("start_budget", "Authorize a start budget beyond charged parent attempts.", "authority")
+        if comparison and limits and min(limits) < prior + len(names):
+            self.add("start_budget", "Allow enough starts to verify the full candidate set.", "authority",
+                     uses=("compare", "recommend"))
+
+    def register_planes(self, name, parent):
+        installed = self.purpose == "as_built"
+        if self.purpose == "revision" and parent and not any(
+                d.register and d.document.kind != "installed" for d in self.decoded):
+            topology = parent.execution.model.spec.wiring.topology
+        elif self.packet:
+            try:
+                topology, _ = self.packet.register(installed, candidate_id=name)
+            except ValueError:
+                topology = None
+        else:
+            topology = None
+        if topology:
+            return {run.plane_id for run in topology.strings}
+        kind = "installed" if installed else "proposed"
+        self.add("wiring", f"Supply one {kind} circuit register with string, plane and MPPT assignments.",
+                 "document", candidate=name)
+        return set()
+
+    def physical(self, family, name, parent):
+        if not self.fact("total_quantity", name, self.scope):
+            self.add("total_quantity", "Bind the total module count for the project.", candidate=name)
+        if not any(self.fact(k, name, self.scope) for k in ("approved_capacity", "export_limit")):
+            self.add("grid_permit", "Cite either utility capacity approval or the approved export limit.", "authority",
+                     candidate=name, bind=("approved_capacity", "export_limit"))
+        planes = self.register_planes(name, parent)
+        if self.packet and (not planes or self.purpose != "revision"):
+            planes.update(f.applicability for f in project._facts(self.packet.ledger, "geometry", name))
+        surveys = {plane: self.fact("geometry", name, plane) for plane in sorted(planes) or (None,)}
+        if family is None:
+            families = {project._decode_geometry(f).family for f in surveys.values() if f}
+            if len(families) == 1:
+                family = families.pop()
+        for plane, geometry in surveys.items():
+            self.survey(family, name, plane, geometry, len(planes) > 1)
+
+    def fact(self, field, name, subject, revision=None):
+        if self.packet:
+            try:
+                fact = project._fact(self.packet.ledger, field, name, subject, optional=True, revision=revision)
+            except ValueError:
+                return None
+            if fact and fact.fact_id in self.resolved and (not revision or fact.revision == revision):
+                return fact
+        return None
+
+    def survey(self, family, name, plane, geometry, multiple):
+        if not geometry:
+            keys = ", ".join(f.name for f in fields(project.Field))
+            self.add("geometry", f"Bind the survey as a JSON object containing {keys}.", candidate=name, subject=plane)
+        if multiple and not self.fact("plane_origin", name, plane):
+            self.add("plane_origin", "Bind the plane origin in the common site coordinates.", candidate=name,
+                     subject=plane)
+        if family == "ci_roof":
+            revision = geometry.revision if geometry else None
+            section = self.fact("roof_section", name, plane, revision)
+            study = self.fact("study_only_authority", name, plane, revision)
+            if not section and not (study and study.fact_id in self.packet.ledger.authority_ids):
+                self.add("roof_authority", "Cite a section or study-only approval for this roof plane and revision.",
+                         "authority", candidate=name, subject=plane, bind=("roof_section", "study_only_authority"))
+
+    def settlement(self):
+        tariffs = self.packet.ledger.tariffs
+        accounts = {band.account.casefold() for band in tariffs}
+        currencies = {band.currency for band in tariffs}
+        axes = set()
+        for field, expected in commercial.SETTLEMENT_CLAUSES:
+            facts = [f for f in self.facts if f.field == field]
+            axes.update(f.context[-1] for f in facts)
+            if {f.normalized for f in facts} != {expected}:
+                self.add(field, f"Bind {field}={expected} for the same account and period.", uses=_COMMERCIAL)
+        if len(accounts) != 1 or len(axes) > 1 or any(account not in accounts for account, _ in axes):
+            self.add("tariff", "Supply tariff bands for one matching settlement account and period.", uses=_COMMERCIAL)
+        if len(currencies) > 1:
+            self.add("currency", "Reconcile the tariff bands in one currency.", uses=_COMMERCIAL)
+        for direction in ("import", "export"):
+            try:
+                commercial.directional_rates(tariffs, direction)
+            except ValueError:
+                self.add(direction + "_rate", f"Cover every settlement hour with unambiguous {direction} bands.",
+                         bind=("tariff",), uses=_COMMERCIAL)
+        return currencies
+
+    def investment_terms(self, names):
+        refs = {f.normalized for f in self.facts if f.field == "reference_candidate"}
+        reference = next(iter(refs)) if len(refs) == 1 and refs.issubset(names) else None
+        if reference is None:
+            self.add("reference_candidate", "Identify the signed reference candidate.", "authority", uses=_COMMERCIAL)
+        terms = {name: {} for name in names}
+        shared = {}
+        for fact in self.facts:
+            if fact.field not in economics._SHARED + economics._OFFER:
+                continue
+            try:
+                name = economics.investment_column(fact, self.packet.scope, names)
+            except ValueError:
+                self.add(fact.field, "Correct the project or candidate scope.", uses=_COMMERCIAL)
+                continue
+            target = shared if name is None else terms[name]
+            if target.setdefault(fact.field, fact.normalized) != fact.normalized:
+                self.add(fact.field, "Reconcile the cited commercial values.", "conflict", uses=_COMMERCIAL,
+                         candidate=name)
+        for field in economics._SHARED:
+            if field not in shared:
+                self.add(field, "Bind the owner's project-wide investment assumption.", uses=_COMMERCIAL)
+        return reference, shared, terms
+
+    def investment(self, names, currencies):
+        reference, shared, terms = self.investment_terms(names)
+        base = shared | terms[reference] if reference else {}
+        for name, specific in terms.items():
+            for field in sorted(shared.keys() & specific.keys()):
+                if shared[field] != specific[field]:
+                    self.add(field, "Reconcile the project and candidate terms.", "conflict", candidate=name,
+                             uses=_COMMERCIAL)
+            self.offer(name, shared | specific, base, bool(reference and name == reference), currencies)
+
+    def costs(self, terms, base, reference, context):
+        costs = (("capital_cost", "incremental_cost"), ("annual_opex", "incremental_opex"))
+        if not any(field in terms for pair in costs for field in pair):
+            self.add("offer", "Supply a firm dated offer for this candidate.", "document", **context)
+        for whole, delta in costs:
+            baseline = None if reference else base.get(whole, base.get(delta))
+            if not reference and baseline is None and delta in terms:
+                # Missing reference terms are reported on the reference itself.
+                continue
+            if baseline is not None:
+                baseline = Fraction(str(baseline))
+            try:
+                economics._whole_amount(terms, whole, delta, 1, baseline, baseline_is_whole=whole in base)
+            except ValueError:
+                self.add(whole, "Bind the full amount or a supported delta against the reference.",
+                         bind=(whole, delta), **context)
+
+    def offer(self, name, terms, base, reference, currencies):
+        context = dict(candidate=name, uses=_COMMERCIAL)
+        self.costs(terms, base, reference, context)
+        retained = reference and terms.get("capital_cost", terms.get("incremental_cost")) == 0
+        free = retained and terms.get("annual_opex", terms.get("incremental_opex")) == 0
+        currency = terms.get("currency")
+        if (not currency and not free) or (currency and currencies and currency not in currencies):
+            self.add("currency", "Match the offer currency to the tariff.", **context)
+        if "degradation" not in terms:
+            self.add("degradation", "Bind the annual degradation fraction.", **context)
+        if retained and not any(field in terms for field in economics._QUOTE_VALIDITY):
+            return
+        self.quote_validity(terms, context)
+
+    def quote_validity(self, terms, context):
+        if terms.get("offer_status") != "firm":
+            self.add("offer_status", 'Obtain an offer with offer_status="firm".', **context)
+        for field in ("issue_date", "valid_until"):
+            if field not in terms:
+                self.add(field, "Cite the offer validity dates.", **context)
+        if "valuation_date" in terms and all(k in terms for k in economics._REQUIRED_QUOTE):
+            try:
+                economics._validate_quote(terms, economics._date(terms["valuation_date"], "valuation_date"))
+            except ValueError:
+                self.add("offer", "Obtain a firm offer effective on the valuation date.", "document", **context)
+
+
+def collect_missing_inputs(
+    packet=None, *,
+    family=None,
+    purpose=None,
+    comparison=False,
+    candidate_ids=(),
+    authority_id=None,
+    budget=None,
+    parent=None,
+) -> tuple[dict[str, object], ...]:
+    """Report outstanding evidence by use without authorizing, solving or spending a start."""
+    purpose = purpose or (packet.ledger.purpose if packet else "design")
+    check = _InputChecklist(packet, purpose)
+    if packet:
+        check.documents()
+    else:
+        check.add("study_scope", "Specify the project, plant family, study purpose and objective.")
+        if comparison:
+            check.add("objective", "Choose E_Grid, year1_revenue or incremental_npv. For financial comparisons, "
+                      "supply applicable tariffs and investment terms.", "authority", uses=("compare", "recommend"))
+    options = check.candidates(comparison, candidate_ids)
+    grants = check.signed_grants()
+    if not parent and (purpose == "revision" or any(g.loss_channel for g in grants)):
+        check.add("verified_parent", "Supply the verified parent run for the requested study.", "document")
+    comparison = comparison or len(options) > 1
+    check.authority(options, authority_id, comparison, grants)
+    check.start_allowance(budget, parent, comparison, options, grants)
+    check.station_series()
+    check.components(options)
+    for name in options:
+        check.physical(family, name, parent)
+    goals = {f.normalized for f in check.facts if f.field == "objective"}
+    if goals.intersection(("year1_revenue", "incremental_npv")):
+        currencies = check.settlement()
+        if "incremental_npv" in goals:
+            check.investment(options, currencies)
+    return tuple(check.rows[key] for key in sorted(check.rows))
 
 
 class StudyService:

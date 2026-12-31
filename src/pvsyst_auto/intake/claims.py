@@ -107,6 +107,13 @@ _GEOMETRY_INTS = ("columns", "rows")
 _GEOMETRY_KEYS = frozenset(("family", *_GEOMETRY_FLOATS, *_GEOMETRY_INTS))
 
 
+def binding_hint(field: str) -> str:
+    """Describe the registered context for both preflight and rejected bindings."""
+    spec = domain.FIELD_SPECS[field]
+    return (f'{field} (role={spec.authority}, scope={"/".join(spec.scopes)}, '
+            f'condition={"/".join(spec.conditions)}, unit="{spec.unit}")')
+
+
 def _canonical_geometry(raw):
     try:
         data = json.loads(raw)
@@ -179,9 +186,12 @@ def scalar(field, value, unit=None):
     require(type(field) is str and field in domain.FIELD_SPECS, "unknown field")
     spec = domain.FIELD_SPECS[field]
     supplied = spec.unit if unit is None else unit
-    require(type(supplied) is str, "invalid unit")
+    if type(supplied) is not str:
+        raise ValueError(f"invalid unit. Check {binding_hint(field)}.")
     factor = "1" if supplied == spec.unit else _SCALES.get(spec.unit, {}).get(supplied)
-    require(factor is not None, f"incompatible_units for {field}: got {supplied!r}, expected {spec.unit!r}")
+    if factor is None:
+        raise ValueError(f"incompatible_units for {field}: got {supplied!r}, expected {spec.unit!r}. "
+                         f"Check {binding_hint(field)}.")
     if spec.value_type == "text":
         require(type(value) is str, "expected text datum")
         if spec.unit == "date":
@@ -278,7 +288,10 @@ def _fact(inspection, item, anchors, value, condition, scope, subject, column):
               domain.FIELD_SPECS[field].unit, column, condition, subject, scope)
     identity = domain.fingerprint("bound-fact", inspection.bundle_id, item["id"], item["instrument"], anchors,
                                   item.get("option"), body.get("subject"), body.get("unit"), values)
-    return domain.CandidateFact(identity, *values)
+    try:
+        return domain.CandidateFact(identity, *values)
+    except ValueError as error:
+        raise ValueError(f"{error}. Check {binding_hint(field)}.") from error
 
 
 def _grid(inspection, item, body, anchors):
