@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from pvsyst_auto import domain
 from pvsyst_auto.intake import Document
-from pvsyst_auto.modeling import evidence_holds, expand_wiring, placement, resolve_fields, solve
+from pvsyst_auto.modeling import evidence_holds, expand_wiring, placement, resolve_fields, resolve_scene, solve
 from tests.support.electrical import SurveyCase, known_kernel
 from tests.support.plant import inverter_sample, panel_sample
 
@@ -161,3 +161,51 @@ class ProjectOptionsTests(SurveyCase):
         self.assertEqual(model.spec.wiring.topology.strings[0].inverter_id, "K1")
         with self.assertRaisesRegex(ValueError, "20 kW.*19 kW"):
             self.plan(replace(design, approved_capacity_kw=19), (doc,))
+
+    def test_landscape_flush_roof_and_sloping_parapet(self):
+        g = replace(self.plane, module_rows=2, table_columns=6, elevation_m=8, origin_m=(3, 4))
+        mount = domain.PlaneMount(g.plane_id, "landscape", .02, .05, "flush", .8)
+        features = domain.DesignFeatures((mount,), (), None, None, (), domain.PhysicalLossSpec())
+        design = domain.DetailedDesignSpec("site", "ci_roof", geometry=(g,), wiring=self.design.wiring,
+                                           features=features)
+        register = self.prepare(replace(self.design, family="ci_roof", geometry=(g,))).ledger
+        model, fields = solve(design, ledger=register, components=(self.panel.snapshot, self.inverter.snapshot),
+                              topology=self.expand(design)[0], weather_digest="d" * 64, mapped_wind=False)
+        plant = model.spec.intent.plant
+        table = plant.tables[0]
+        self.assertEqual((table.width_m, table.depth_m, len(plant.obstacles)), (10.9, 2.05, 4))
+        self.assertEqual(placement(model, fields)[0], (-3, -4, 8))
+        self.assertAlmostEqual(max(z for o in plant.obstacles for _, _, z in o.vertices_m),
+                               8.8 + 14 * math.tan(math.radians(15)))
+
+    def test_bifacial_tracker_chord_and_dome_pair(self):
+        g = replace(self.plane, pitch_m=6, table_columns=6, module_rows=2)
+        track = domain.TrackingSpec(central_gap_m=.2)
+        mount = domain.PlaneMount(g.plane_id, "portrait", 0, 0, "tracking", tracking=track)
+        rear = domain.BifacialSpec(True, None, 0, .05, .1, None)
+        features = domain.DesignFeatures((mount,), (), None, rear, (), domain.PhysicalLossSpec())
+        design = domain.DetailedDesignSpec("site", "fixed_ground", geometry=(g,), wiring=domain.WiringSpec(12, None, 2),
+                                           features=features)
+        pan = self.panel.snapshot
+        extra = tuple(domain.NativeField(("pvModule",), k, v) for k, v in
+                      (("Flags", "$00800000"), ("BifacialityFactor", ".8")))
+        parts = replace(pan, fields=pan.fields + extra), inverter_sample("Grid", roof=True).snapshot
+        wires, _ = expand_wiring(design, components=parts)
+        fields, _ = resolve_fields(design, topology=wires, components=parts)
+        plant = resolve_scene(design, fields, wires, parts, ledger=None)
+        self.assertAlmostEqual(plant.tables[0].depth_m, 3.8)
+        self.assertEqual((plant.bifacial[0].model, plant.bifacial[0].ground_albedo), ("Trackers2D", 0))
+        with self.assertRaisesRegex(ValueError, "chord"):
+            resolve_fields(replace(design, geometry=(replace(g, pitch_m=3.7),)), topology=wires, components=parts)
+        dome = replace(mount, mounting="dome", tracking=None, dome=domain.DomeSpec(.1))
+        design = replace(design, features=replace(features, mounts=(dome,), bifacial=None))
+        wires, _ = expand_wiring(design, components=parts)
+        fields, _ = resolve_fields(design, topology=wires, components=parts)
+        pair = resolve_scene(design, fields, wires, parts, ledger=None).tables
+        self.assertEqual([t.orientation_id for t in pair], [1, 2])
+        self.assertEqual({s.mppt for s in wires.strings}, {1, 2})
+
+        mixed = replace(dome, dome=domain.DomeSpec(wiring="mixed"))
+        design = replace(design, features=replace(features, mounts=(mixed,), bifacial=None),
+                         wiring=replace(design.wiring, inverter_count=2))
+        self.assertEqual(len({s.inverter_id for s in self.expand(design)[0].strings}), 2)

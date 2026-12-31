@@ -6,10 +6,11 @@ import sys
 from unittest.mock import Mock, patch
 
 from pvsyst_auto import domain
-from pvsyst_auto.modeling.electrical import validate_electrical
+from pvsyst_auto.modeling import expand_wiring, solve, validate_electrical
 from pvsyst_auto.modeling.roof import RoofOptions, cluster_roof_orientations, plan_roof_layout
 from pvsyst_auto.native.codecs import decode_component
 from tests.support.electrical import KernelCase, known_kernel
+from tests.support.plant import inverter_sample, panel_sample
 
 
 DECK = domain.Plane("deck", 10, 0, 48, "survey")
@@ -501,3 +502,34 @@ class ElectricalTests(KernelCase):
             ond = replace(self.ond, fields=(*replacement, *self.ond.fields[1:]))
             with self.assertRaisesRegex(ValueError, "VMppMin"):
                 validate_electrical(self.spec, INVERTERS, components=(self.pan, ond))
+
+    def test_two_models_share_a_plane_and_preserve_physical_ports(self):
+        parts = (inverter_sample("Grid", roof=True).snapshot, panel_sample("Module").snapshot,
+                 panel_sample("Wide", width="1.2").snapshot, inverter_sample("Inverter").snapshot)
+        g = domain.GeometrySpec("deck", 30, 4, table_columns=12)
+        mount = domain.PlaneMount("deck", "portrait", 0, 0, "flush")
+        arrays = tuple(domain.SubarraySpec(k, "deck", domain.ComponentRef("PAN", pan), domain.ComponentRef("OND", ond),
+                                           domain.WiringSpec(12, None, 1)) for k, pan, ond in
+                       (("A", "Module", "Inverter"), ("B", "Wide", "Grid")))
+        features = domain.DesignFeatures((mount,), (), None, None, arrays, domain.PhysicalLossSpec())
+        design = domain.DetailedDesignSpec("campus", "ci_roof", geometry=(g,), total_quantity=24, features=features)
+        wires, _ = expand_wiring(design, components=parts)
+        book = ledger(wires, purpose="design")
+        facts = tuple(replace(f, normalized=domain.canonical_bytes(g).decode()) if f.field == "geometry" else f
+                      for f in book.facts)
+        extra = tuple(replace(book.cite(key, "equipment"), fact_id=name, applicability=name, normalized=name)
+                      for key, name in (("pan", "Wide"), ("ond", "Grid")))
+        book = replace(book, facts=facts + extra, resolved_ids=book.resolved_ids + ("Wide", "Grid"))
+        model, _ = solve(design, ledger=book, components=parts, topology=wires, weather_digest="b" * 64, mapped_wind=False)
+        self.assertEqual({i.inverter_id: i.model for i in model.inverters}, {"A:INV1": "Inverter", "B:INV1": "Grid"})
+        self.assertAlmostEqual(model.spec.intent.plant.tables[1].width_m, 14.4)
+        with self.assertRaisesRegex(ValueError, "approved_capacity_kw"):
+            expand_wiring(replace(design, approved_capacity_kw=39), components=parts)
+        together = replace(features, subarrays=(replace(arrays[0], inverter=arrays[1].inverter), arrays[1]))
+        shared = tuple(replace(s, inverter_id="same", mppt=i) for s, i in zip(wires.strings, (1, 3)))
+        single = replace(design, features=together, approved_capacity_kw=20,
+                         wiring=domain.WiringSpec(topology=domain.Topology("dc", shared)))
+        self.assertEqual(expand_wiring(single, components=parts)[0].strings, shared)
+        clash = domain.Topology("dc", (shared[0], replace(shared[1], mppt=1)))
+        with self.assertRaisesRegex(ValueError, "MPPT"):
+            expand_wiring(replace(single, wiring=domain.WiringSpec(topology=clash)), components=parts)
