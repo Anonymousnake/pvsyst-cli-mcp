@@ -4,33 +4,43 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from operator import attrgetter
 
-from ..domain import EvidenceLedger, TariffBand, require
+from ..domain import EvidenceLedger, PricingSpec, TariffBand, require
 from .settlement import RatePeriod, TariffSchedule
 
 
-SETTLEMENT_CLAUSES = (("settlement_boundary", "E_Grid"), ("settlement_deduction", "included"))
-_TERMS = ("tariff", *(field for field, _ in SETTLEMENT_CLAUSES))
-
-
-def resolved(ledger, fields):
-    """Do not turn an unresolved band or optional commercial clause into a default."""
+def resolved(ledger, fields, *, excluded=()):
+    """Resolve only the terms used in this comparison, before checking for conflicts."""
     selected = set(ledger.resolved_ids)
     revisions = {}
     for fact in ledger.facts:
         if fact.fact_id in selected:
             revisions.setdefault(fact.source_id, set()).add(fact.revision)
+    ignored = {"candidate=" + key for key in excluded}
     facts = tuple(fact for fact in ledger.facts if fact.field in fields and fact.applicability == ledger.scope
+                  and fact.model_column not in ignored
                   and (fact.source_id not in revisions or fact.revision in revisions[fact.source_id]))
     active = tuple(fact for fact in facts if fact.fact_id in selected)
     contexts = {fact.context for fact in active}
     for fact in facts:
-        require(fact.context in contexts, f"unresolved {fact.field} at {fact.fact_id}")
-    for gap in ledger.gaps:
-        require(gap not in fields, f"missing {gap}")
+        require(fact.context in contexts, f"unresolved {fact.field}")
     return active
 
 
-def _minor_digits(currency):
+def site_offset(ledger):
+    offsets = {fact.normalized for fact in resolved(ledger, ("utc_offset_minutes",))}
+    require(len(offsets) <= 1, "conflicting station offsets")
+    return next(iter(offsets), 0)
+
+
+def pricing_schedule(pricing: PricingSpec, utc_offset_minutes: int) -> TariffSchedule:
+    periods = tuple(RatePeriod(period.months or tuple(range(1, 13)),
+                               tuple(range(period.start_hour, period.end_hour)), period.day_type,
+                               period.import_rate, period.export_rate) for period in pricing.periods)
+    return TariffSchedule(pricing.currency, utc_offset_minutes, pricing.import_rate, pricing.export_rate, periods,
+                          pricing.demand_rate_per_kw, minor_digits=minor_digits(pricing.currency))
+
+
+def minor_digits(currency):
     if currency in ("BIF", "CLP", "DJF", "GNF", "ISK", "JPY", "KMF", "KRW", "PYG", "RWF", "UGX", "UYI",
                     "VND", "VUV", "XAF", "XOF", "XPF"):
         return 0
@@ -68,8 +78,9 @@ def _rates(tariffs: tuple[TariffBand, ...], account: str):
     currencies = {band.currency for band in tariffs}
     require(len(currencies) == 1, "missing or mixed tariff currency")
     require(all(band.account.casefold() == account for band in tariffs), "tariff account mismatch")
-    buy = directional_rates(tariffs, "import")
     sell = directional_rates(tariffs, "export")
+    buy = (directional_rates(tariffs, "import") if any(band.direction == "import" for band in tariffs)
+           else {key: [None] * 24 for key in sell})
     return currencies.pop(), {key: tuple(zip(buy[key], sell[key], strict=True)) for key in buy}
 
 
@@ -86,27 +97,24 @@ def _periods(rates, base):
 
 
 def bound_schedule(ledger: EvidenceLedger, *, utc_offset_minutes: int) -> TariffSchedule | None:
-    """Only already-net E_Grid at one account and period is representable here."""
+    """Bind one account and currency with complete export coverage."""
     require(type(ledger) is EvidenceLedger, "expected resolved evidence ledger")
+    if not ledger.tariffs:
+        return None
     try:
-        facts = resolved(ledger, _TERMS)
-        axes = {fact.context[-1] for fact in facts if fact.field != "tariff"}
-        clauses = {(fact.field, fact.normalized) for fact in facts if fact.field != "tariff"}
-        if len(axes) != 1 or clauses != set(SETTLEMENT_CLAUSES):
-            return None
-        account, _ = axes.pop()
-        currency, rates = _rates(ledger.tariffs, account)
+        resolved(ledger, ("tariff",))
+        currency, rates = _rates(ledger.tariffs, ledger.tariffs[0].account.casefold())
         base = rates[1, "weekday"][0]
         return TariffSchedule(currency, utc_offset_minutes, *base, _periods(rates, base),
-                              minor_digits=_minor_digits(currency))
+                              minor_digits=minor_digits(currency))
     except ValueError:
         return None
 
 
 def verified_schedule(ledger, receipts, settlement, *, load=None):
     """Recover the fixed local year start; never accept a different tariff or load binding."""
-    schedule = bound_schedule(ledger, utc_offset_minutes=0)
-    require(schedule is not None, "supply complete import/export rates and net E_Grid settlement clauses")
+    schedule = bound_schedule(ledger, utc_offset_minutes=site_offset(ledger))
+    require(schedule is not None, "incomplete or conflicting tariff")
     if not settlement:
         return schedule
     terms = settlement[0].tariff_sha256
@@ -119,6 +127,6 @@ def verified_schedule(ledger, receipts, settlement, *, load=None):
         offset = (start - first) // timedelta(minutes=1)
         require(-720 <= offset <= 840, "align tariff with local January 1 midnight")
         schedule = replace(schedule, utc_offset_minutes=offset)
-    require(schedule.terms_sha256(load) == terms, "settlement does not match the approved tariff calendar")
+    require(schedule.terms_sha256(load) == terms, "settlement does not match the tariff calendar")
     require(all(item.currency == schedule.currency for item in settlement), "settlement currency mismatch")
     return schedule

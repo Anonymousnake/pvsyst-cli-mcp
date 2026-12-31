@@ -1,131 +1,170 @@
-"""Markdown and long-form CSV from the same ordered section rows."""
+"""Markdown engineering brief and horizontal CSV tables."""
 
 import csv
 from html import escape
 from io import StringIO
 
-from ..domain import NeedsVerification, Recommended, StudyArtifact, Tie, Withheld
-from .views import ReportViews, build_views
+from ..domain import require
+from .views import display_text
 
 
-def _summary(views: ReportViews):
-    decision = views.decision
-    outcome = decision.outcome
-    fields = {
-        "outcome": type(outcome).__name__, "scope": decision.scope, "purpose": decision.purpose,
-        **decision.metrics(),
-        **decision.disclosure(), "required_evidence": decision.required_evidence,
-        "study_id": decision.study_id,
-    }
-    if isinstance(outcome, Recommended):
-        fields.update(selected_id=outcome.selected_id, margin=outcome.margin)
-    elif isinstance(outcome, Tie):
-        fields.update(tied_candidates=outcome.candidate_ids)
-    elif isinstance(outcome, NeedsVerification):
-        fields.update(missing=outcome.missing)
-    elif isinstance(outcome, Withheld):
-        fields.update(withheld_for=outcome.required_evidence)
-    return fields
-
-
-def _restrictions(views: ReportViews):
-    groups = [("decision", None, views.decision.holds)]
-    groups.extend(("candidate", item.candidate_id, item.holds) for item in views.candidates)
-    groups.extend(("run", run.run_id, run.receipt.holds) for run in views.runs)
-    for origin, identifier, restrictions in groups:
-        for hold in restrictions.holds:
-            yield dict(origin=origin, identifier=identifier, code=hold.code, subject=hold.subject,
-                       scope=hold.scope, prohibited_uses=hold.prohibited_uses,
-                       evidence_ids=hold.evidence_ids, remedy=hold.remedy)
-
-
-def _sections(views: ReportViews):
-    yield "Holds", list(_restrictions(views))
-    yield "Evidence", [dict(plan_sha256=views.decision.plan_sha256, evidence_id=views.evidence.evidence_id,
-                            ledger_id=views.evidence.ledger_id, gaps=views.evidence.gaps)]
-    yield "Candidates", [
-        dict(candidate_id=item.candidate_id, feasible=item.feasible, model_id=item.model_id, run_id=item.run_id)
-        for item in views.candidates
-    ]
-    yield "Findings", [
-        dict(candidate_id=item.candidate_id, status=finding.status, subject=finding.subject,
-             evidence_ids=finding.evidence_ids, detail=finding.detail)
-        for item in views.candidates for finding in item.findings
-    ]
-    yield "Runs", [
-        dict(role="baseline" if run.candidate_id is None else "candidate", candidate_id=run.candidate_id,
-             run_id=run.run_id, result_sha256=run.receipt.result_sha256,
-             interval_count=run.receipt.execution.output.interval_count, grid_kwh=run.grid_kwh,
-             grid_delta_kwh=run.grid_delta_kwh)
-        for run in views.runs
-    ]
-    yield "Attempts", [
-        dict(run_id=run.run_id, launch_id=attempt.launch_id, status=attempt.status, charged=attempt.charged)
-        for run in views.runs for attempt in run.receipt.attempts
-    ]
-    yield "Observed losses", [
-        dict(run_id=run.run_id, channel=loss.channel, loss_kwh=loss.loss_kwh,
-             denominator_kwh=loss.denominator_kwh)
-        for run in views.runs for loss in run.receipt.readback.loss_totals
-    ]
-    yield "Settlement", [
-        dict(candidate_id=run.candidate_id, run_id=run.run_id, amount_minor=run.settlement.amount_minor,
-             amount_delta_minor=run.amount_delta_minor, incremental_npv_minor=run.settlement.incremental_npv_minor,
-             incremental_npv_delta_minor=run.incremental_npv_delta_minor, currency=run.settlement.currency,
-             tariff_sha256=run.settlement.tariff_sha256, settlement_version=run.settlement.settlement_version)
-        for run in views.runs if run.settlement is not None
-    ]
-    yield "Sources", [
-        dict(source_id=source.source_id, revision=source.revision, sha256=source.sha256)
-        for source in views.evidence.sources
-    ]
-    yield "Conflicts", [
-        dict(conflict_id=item.conflict_id, code=item.code, candidate_ids=item.candidate_ids,
-             affected_actions=item.affected_actions, remedy=item.remedy)
-        for item in views.evidence.conflicts
-    ]
-
-
-def _text(value):
-    if isinstance(value, tuple):
-        return ", ".join(value)
-    return "" if value is None else str(value)
+_SUMMARY = {
+    "study_id": "研究", "candidate_id": "方案编号", "name": "方案名", "status": "工程状态",
+    "dc_kwp": "直流装机 (kWp)", "ac_kw": "交流装机 (kW)", "grid_kwh": "年发电量 (kWh)",
+    "specific_yield": "等效小时 (h)", "pr": "PR", "currency": "币种", "capex": "投资额",
+    "annual_opex": "年运维费", "year1_revenue": "首年收益", "year1_net_cashflow": "首年净现金流",
+    "npv": "NPV", "simple_payback_years": "简单回收期 (年)",
+    "amount_minor": "首年收益 (最小货币单位)", "incremental_npv_minor": "增量 NPV (最小货币单位)",
+}
+_KINDS = {"document_fact": "资料事实", "user_assumption": "工程假设", "system_default": "系统默认"}
+_LOSSES = {"clipping_kwh": "逆变器削峰", "current_limit_kwh": "逆变器限流",
+           "inverter_loss_kwh": "逆变器总损耗", "curtailment_kwh": "电网限发"}
+_CASH = ("revenue", "opex", "net_cashflow", "discounted_cashflow")
 
 
 def _markdown(value):
-    text = escape(" ".join(_text(value).splitlines()), quote=False)
-    for symbol in ("\\", "|", "`", "*", "[", "]", "~"):
+    if value is None:
+        return "—"
+    if type(value) is float:
+        value = f"{value:,.3f}".rstrip("0").rstrip(".")
+    text = escape(" ".join(display_text(value).splitlines()), quote=False)
+    for symbol in ("\\", "|", "\x60", "*", "[", "]", "~"):
         text = text.replace(symbol, "\\" + symbol)
     return text or "—"
 
 
-def render_views(views: ReportViews) -> str:
-    lines = ["# Study decision", ""]
-    for key, value in _summary(views).items():
-        lines.append(f"- {key}: {_markdown(value)}")
-    for title, rows in _sections(views):
-        if not rows:
-            continue
-        lines.extend(("", f"## {title}", "", "| " + " | ".join(rows[0]) + " |", "|---" * len(rows[0]) + "|"))
-        for row in rows:
-            lines.append("| " + " | ".join(map(_markdown, row.values())) + " |")
-    return "\n".join(lines) + "\n"
+def _table(lines, headers, rows):
+    def line(row):
+        return "| " + " | ".join(map(_markdown, row)) + " |"
+
+    lines.extend((line(headers), "|---" * len(headers) + "|"))
+    lines.extend(line(row) for row in rows)
+    lines.append("")
 
 
-def render_report(artifact: StudyArtifact) -> str:
-    views = build_views(artifact)
-    return render_views(views)
+def _series(rows, field, columns):
+    """Pivot run series so the first column is the month or year."""
+    multi = len(rows) > 1
+    keys = ["month" if field == "monthly_kwh" else "year"]
+    data = {}
+    for row in rows:
+        prefix = f"{row['candidate_id']}." if multi else ""
+        keys.extend(prefix + column for column in columns)
+        values = row.get(field) or ()
+        if field == "monthly_kwh":
+            require(len(values) in (0, 12), "expected twelve monthly energy values")
+            values = [dict(month=i, grid_kwh=value) for i, value in enumerate(values, 1)]
+        for item in values:
+            point = data.setdefault(item[keys[0]], {})
+            for column in columns:
+                point[prefix + column] = item.get(column)
+    return keys, [[key, *(data[key].get(column) for column in keys[1:])] for key in sorted(data)]
 
 
-def render_csv(views: ReportViews) -> bytes:
+def _summary(views, *, brief):
+    rows = views["runs"]
+    keys = list(_SUMMARY)
+    if brief:
+        keys = [key for key in keys if key in ("study_id", "name", "dc_kwp", "ac_kw", "grid_kwh", "specific_yield", "pr")
+                or key != "candidate_id" and any(row.get(key) is not None for row in rows)]
+    values = []
+    for row in rows:
+        data = {**row, "study_id": views["study_id"]}
+        if brief and row["pr"] is not None:
+            data["pr"] = f"{row['pr']:.2%}"
+        values.append([data.get(key) for key in keys])
+    return keys, values
+
+
+def _finding(finding):
+    if not isinstance(finding, dict):
+        return str(finding)
+    label = finding.get("code") or finding.get("message")
+    detail = " ".join(str(finding[key]) for key in ("value", "unit") if key in finding)
+    return f"{label} {detail}".strip()
+
+
+def _diagnostics(lines, views):
+    lines.extend(("## 待现场/资料核实清单", ""))
+    lines.extend(f"- {_markdown(item)}" for item in views["unverified_items"] or ["暂无待核实项"])
+    lines.extend(("", "## 工程警告与诊断", ""))
+    messages = list(views["warnings"])
+    for row in views["runs"]:
+        for finding in row["findings"] or ():
+            messages.append(f"{row['name']} · {_finding(finding)}")
+    lines.extend(f"- {_markdown(message)}" for message in messages or ["暂无工程警告"])
+    lines.append("")
+    if any(row[key] is not None for row in views["runs"] for key in _LOSSES):
+        _table(lines, ["方案", *(label + " (kWh)" for label in _LOSSES.values())],
+               ([row["name"], *(row[key] for key in _LOSSES)] for row in views["runs"]))
+
+
+def _comparison(lines, views):
+    comparison = dict(views["comparison"])
+    rows = views["runs"]
+    if len(rows) < 2:
+        return
+    lines.extend(("## 多方案横向对比", ""))
+    if comparison.get("tied"):
+        comparison["candidate_ids"] = comparison["tied"]
+        comparison.pop("selected_id", None)
+    labels = {"objective": "比较指标", "reference": "参考方案", "selected_id": "推荐方案", "margin": "领先幅度",
+              "candidate_ids": "容差内并列", "missing": "待验证方案", "required_evidence": "缺少依据"}
+    for key, label in labels.items():
+        value = comparison.get(key)
+        if value is not None:
+            if isinstance(value, (list, tuple)):
+                value = "、".join(value)
+            lines.append(f"- {label}　{_markdown(value)}")
+    lines.append("")
+    fields = ("grid_kwh", "specific_yield", "year1_revenue", "npv", "simple_payback_years",
+              "amount_minor", "incremental_npv_minor")
+    metrics = [[_SUMMARY[key], *(row[key] for row in rows)] for key in fields if any(row[key] is not None for row in rows)]
+    if comparison.get("objective") == "incremental_npv" and comparison.get("ranking"):
+        values = {item["run_id"]: item["value"] for item in comparison["ranking"]}
+        metrics.append(["增量 NPV", *(values.get(row["candidate_id"]) for row in rows)])
+    _table(lines, ["指标", *(row["name"] for row in rows)], metrics)
+
+
+def render_report(views: dict[str, object]) -> str:
+    lines = [f"# 光伏工程报告 · {_markdown(views['study_id'])}", "", "## 工程 KPI 汇总", ""]
+    keys, summary = _summary(views, brief=True)
+    _table(lines, [_SUMMARY[key] for key in keys], summary)
+    lines.extend(("## 输入依据分层台账", "", "资料事实取自列明的文件，工程假设由使用者提供，系统默认由计算程序补入。", ""))
+    columns = {"parameter": "参数", "value": "采用值", "kind": "来源类别", "source": "具体依据/说明"}
+    inputs = []
+    for item in views["provenance"]:
+        note = " · ".join(str(value) for value in (item["source"], item.get("note")) if value)
+        inputs.append((item["parameter"], item["value"], _KINDS[item["kind"]], note))
+    _table(lines, list(columns.values()), inputs)
+    if not inputs:
+        lines.extend(("未提供分层输入依据。", ""))
+    _diagnostics(lines, views)
+    _, months = _series(views["runs"], "monthly_kwh", ("grid_kwh",))
+    if months:
+        lines.extend(("## 月度发电量", ""))
+        _table(lines, ["月份", *(row["name"] + " (kWh)" for row in views["runs"])], months)
+    _comparison(lines, views)
+    return "\n".join(lines)
+
+
+def _cell(value):
+    if not isinstance(value, str):
+        return value
+    text = display_text(value)
+    return "'" + text if text.lstrip().startswith(("=", "+", "-", "@")) else text
+
+
+def render_csv(views: dict[str, object], *, table: str = "summary") -> bytes:
+    require(table in ("summary", "monthly", "cashflow"), "unknown CSV table")
+    if table == "summary":
+        keys, rows = _summary(views, brief=False)
+    elif table == "monthly":
+        keys, rows = _series(views["runs"], "monthly_kwh", ("grid_kwh",))
+    else:
+        keys, rows = _series(views["runs"], "cashflows", _CASH)
     output = StringIO(newline="")
     writer = csv.writer(output)
-    writer.writerow(("section", "record", "field", "value"))
-    for title, rows in (("Decision", [_summary(views)]), *_sections(views)):
-        for index, row in enumerate(rows, start=1):
-            for key, value in row.items():
-                text = _text(value)
-                if isinstance(value, (str, tuple)) and text.lstrip().startswith(("=", "+", "-", "@")):
-                    text = "'" + text
-                writer.writerow((title, index, key, text))
+    writer.writerow(map(_cell, keys))
+    writer.writerows(map(_cell, row) for row in rows)
     return output.getvalue().encode("utf-8")
