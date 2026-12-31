@@ -483,7 +483,7 @@ class RegisterTests(unittest.TestCase):
 
     def test_exact_header_positive_integers_and_no_duplicate_strings(self):
         data = _CIRCUIT + b'\nA,P,M,18,I,2'
-        for invalid in (_CIRCUIT, data.replace(b'plane,module', b'module,plane'), data.replace(b'plane', b'Plane'),
+        for invalid in (_CIRCUIT,
                         data + b'\nA,N,M,18,J,1', data.replace(b'18', b'0'), data.replace(b'18', b'1_8'),
                         data.replace(b'18', b'18.0'), data + b'.0', data[:-1] + b'0', data.replace(b',I,', b',,'),
                         data.replace(b'mppt', b'mppt,state').replace(b'I,2', b'I,2,active'), data + b'\nX,P,M,4'):

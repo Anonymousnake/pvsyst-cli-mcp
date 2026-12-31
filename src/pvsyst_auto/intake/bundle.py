@@ -25,8 +25,7 @@ _MEDIA = {
 _MAX_XLSX_VIEW_BYTES = 16 * 1024 * 1024
 _CIRCUIT = ("string", "plane", "module", "count", "inverter", "mppt")
 _LEADS = {"circuit_ref", "destination", "positive_m", "negative_m", "metal", "area_mm2", "loop20_ohm", "loop55_ohm"}
-_SPEC_FIELDS = frozenset(key for key, spec in domain.FIELD_SPECS.items()
-                         if spec.authority == "manufacturer")
+_SPEC_FIELDS = domain.COMPONENT_RATING_FIELDS
 
 
 @dataclass(frozen=True, slots=True)
