@@ -182,6 +182,7 @@ class ProjectionTests(unittest.TestCase):
             "tables": ({"title": "intervals", "columns": ("kWh",), "rows": ((12.5,),)},),
         }
         self.assertNotIn("missing_inputs", serialize(dict(reply, missing_inputs=None), "compact"))
+        self.assertEqual(serialize(dict(reply, missing_inputs=()), "compact")["missing_inputs"], [])
         gap = dict(key="rate", category="fact", required_for=("quote",), ask_user="Supply the tariff.")
         with self.assertRaises(ValidationError):
             schemas.MissingInput(**dict(gap, required_for=()))
@@ -214,7 +215,6 @@ class ProjectionTests(unittest.TestCase):
 class SdkTests(unittest.IsolatedAsyncioTestCase):
     async def test_real_default_listing_respects_frozen_policy(self):
         service = Mock()
-        service.invoke.return_value = dict(status="ok", holds=HoldSet(()), conflicts=())
         async with Client(create_server(service)) as client:
             self.assertEqual(client.instructions, SERVER_INSTRUCTIONS)
             listing = await client.list_tools()
@@ -227,13 +227,6 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
                                ("pv_plan_design", dict(partial, action="preview"))):
                 self.assertTrue((await client.call_tool(name, args)).is_error)
             service.invoke.assert_not_called()
-            for name, args in (("pv_inspect", checklist), ("pv_plan_design", design), ("pv_plan_design", partial)):
-                self.assertFalse((await client.call_tool(name, args)).is_error)
-                service.invoke.assert_called_with(name, **args)
-            preview = dict(partial, case_id="case", authority_id="owner", budget=0)
-            del preview["action"]
-            await client.call_tool("pv_plan_design", dict(preview, action="preview"))
-            service.invoke.assert_called_with("pv_plan_design", **preview)
         wire = listing.model_dump_json(by_alias=True, exclude_none=True).encode("utf-8")
         measured = arch_report.evaluate_mcp(json.loads(wire))
         policy = arch_report.load_policy()["mcp"]

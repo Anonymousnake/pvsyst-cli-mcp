@@ -1,6 +1,8 @@
 """The typed study orchestration boundary."""
 
+from calendar import isleap
 from dataclasses import fields, replace
+from datetime import datetime, timedelta
 from fractions import Fraction
 from hashlib import sha256
 from io import BytesIO
@@ -22,15 +24,11 @@ from .modeling import project
 from .modeling.project import _HardInfeasible, approval, placement, refresh_plan_with_review, solve
 from .native.session import NativeProvider, compile_native_plan, decode_component
 from .verify import (
-    approved_options, check_approval, check_budget, check_documents, check_grid_authority, combined_policy,
-    component_kind, component_matches, component_pair, document_holds as cited_restrictions, grid_energy, inspection_policy,
-    loss_terms, model_geometry, project_context, schedule_for,
+    approved_options, check_approval, check_budget, check_documents, check_grid_authority, check_launch_authority,
+    combined_policy, component_kind, component_matches, component_pair, document_holds as cited_restrictions,
+    grid_energy, inspection_policy, loss_terms, model_geometry, owner_grants, parent_charges, project_context, schedule_for,
     verify_study as audit_study,
 )
-
-
-def parent_charges(parent):
-    return sum(item.charged for item in parent.attempts) if parent else 0
 
 
 def evidence_policy(packet):
@@ -72,12 +70,43 @@ _USES = get_args(domain.Use)
 _COMMERCIAL = ("compare", "recommend", "quote")
 
 
+def _claim_hint(field):
+    if field in ("authorization", "candidate", "start_limit", "reference_candidate", "objective"):
+        name = {"authorization": "purpose, disposition, uses", "candidate": "candidates"}.get(field, field)
+        return f"kind=grant ({name})"
+    if field in ("approved_capacity", "export_limit", "controller_limit"):
+        return f"kind=grid (field={field}, meter, direction, value, unit)"
+    if field == "tariff":
+        return "kind=band (account, direction, currency, rate)"
+    return binding_hint(field)
+
+
+def _annual_weather(series, station):
+    """WeatherSeries already guarantees a contiguous axis. Check its local start and duration."""
+    cadence = series.cadence_seconds
+    if cadence not in (300, 600, 900, 1800, 3600) or station and station.cadence_seconds != cadence:
+        return False
+    try:
+        first = datetime(1970, 1, 1) + timedelta(seconds=series.timestamps_utc[0])
+        start = datetime(first.year + (first.month == 12), 1, 1)
+    except (OverflowError, ValueError):
+        return False
+    offset = (start - first).total_seconds() / 60
+    if not offset.is_integer() or not -720 <= offset <= 840 or station and station.offset != offset:
+        return False
+    leap = isleap(start.year)
+    if leap and station and station.calendar == "no_leap":
+        return False
+    return len(series.timestamps_utc) * cadence == (8784 if leap else 8760) * 3600
+
+
 class _InputChecklist:
     """Accumulate independent questions without changing the ledger or its holds."""
 
     def __init__(self, packet, purpose):
         self.packet = packet
-        self.purpose = purpose
+        self.requested_purpose = purpose
+        self.purpose = purpose or (packet.ledger.purpose if packet else "design")
         self.decoded = packet.decoded if packet else ()
         self.scope = packet.scope if packet else None
         self.rows = {}
@@ -93,7 +122,7 @@ class _InputChecklist:
         else:
             fields = bind or ((key,) if key in domain.FIELD_SPECS else ())
             if fields:
-                ask += " " + ", ".join(map(binding_hint, fields)) + "."
+                ask += " " + ", ".join(map(_claim_hint, fields)) + "."
             row = dict(key=key, category=category, ask_user=ask)
             if candidate:
                 row["candidate_id"] = candidate
@@ -135,8 +164,9 @@ class _InputChecklist:
             self.add("station", "Supply Station.json or bind the missing station fields.", "document", bind=missing)
         weather = [d.series for d in self.decoded if isinstance(d.series, domain.WeatherSeries)]
         loads = [d.series for d in self.decoded if isinstance(d.series, domain.LoadSeries)]
-        if len(weather) != 1:
-            self.add("weather", "Supply one weather series aligned with the station clock.", "document")
+        if len(weather) != 1 or not _annual_weather(weather[0], self.packet.station):
+            self.add("weather", "Supply a full year of weather at the station cadence from local January 1 midnight.",
+                     "document")
         if len(loads) > 1 or (loads and len(weather) == 1 and loads[0].timestamps_utc != weather[0].timestamps_utc):
             self.add("load", "Align a single load series with the weather timestamps.", "document")
 
@@ -156,27 +186,19 @@ class _InputChecklist:
                     self.add(key, f"Identify one matching {kind} model and digest for the {role}.",
                              "conflict" if ambiguous else "document", candidate=name, bind=("equipment",))
 
-    def signed_grants(self):
-        if not self.packet:
-            return ()
-        ledger = self.packet.ledger
-        issued = {i.instrument_id for i in ledger.instruments if i.role == "owner" and i.signed
-                  and i.state == "issued" and i.project_id == ledger.scope}
-        return tuple(g for g in ledger.active_grants if g.instrument_id in issued and g.disposition == "grant"
-                     and g.project_id == ledger.scope and g.purpose == self.purpose)
-
     def candidates(self, comparison, requested):
         names = {f.normalized for f in self.facts if f.field == "candidate"}
         if self.purpose == "as_built":
             names.clear()
         if comparison:
             requested = requested or ()
-            plans = not names and len(set(requested)) >= 2 and all(
-                len(key) == 64 and set(key) <= set("0123456789abcdef") for key in requested)
-            if not plans and (len(names) < 2 or requested and sorted(requested) != sorted(names)):
+            if not names and len(requested) == len(set(requested)) >= 2 and all(
+                    len(key) == 64 and set(key) <= set("0123456789abcdef") for key in requested):
+                return (None,), len(requested)
+            if len(names) < 2 or requested and sorted(requested) != sorted(names):
                 self.add("candidate", "Supply the complete signed comparison candidate set.", "authority",
                          uses=("compare",))
-        return tuple(sorted(names)) or (None,)
+        return tuple(sorted(names)) or (None,), max(1, len(names))
 
     def authority(self, names, authority_id, comparison, grants):
         owners = {f.fact_id for f in self.facts if f.field == "authorization" and f.condition == "approved"
@@ -200,7 +222,7 @@ class _InputChecklist:
                 self.add("owner_grant", "Obtain explicit owner approval for the requested uses.", "authority",
                          uses=missing, candidate=name, bind=("authorization",))
 
-    def start_allowance(self, budget, parent, comparison, names, grants):
+    def start_allowance(self, budget, parent, comparison, count, grants):
         limits = {g.start_limit for g in grants if g.start_limit is not None}
         prior = parent_charges(parent)
         if budget is not None and comparison:
@@ -212,15 +234,19 @@ class _InputChecklist:
             limits.add(budget)
             if budget <= prior:
                 self.add("start_budget", "Authorize a start budget beyond charged parent attempts.", "authority")
-        if comparison and limits and min(limits) < prior + len(names):
+        if comparison and limits and min(limits) < prior + count:
             self.add("start_budget", "Allow enough starts to verify the full candidate set.", "authority",
                      uses=("compare", "recommend"))
 
     def register_planes(self, name, parent):
         installed = self.purpose == "as_built"
-        if self.purpose == "revision" and parent and not any(
-                d.register and d.document.kind != "installed" for d in self.decoded):
+        registers = [d for d in self.decoded if d.register]
+        if self.purpose == "revision" and not any(d.document.kind != "installed" for d in registers):
+            if not parent:
+                return set()
             topology = parent.execution.model.spec.wiring.topology
+        elif self.requested_purpose is None and registers:
+            return {run.plane_id for d in registers for run in d.register[0].strings}
         elif self.packet:
             try:
                 topology, _ = self.packet.register(installed, candidate_id=name)
@@ -245,12 +271,12 @@ class _InputChecklist:
         if self.packet and (not planes or self.purpose != "revision"):
             planes.update(f.applicability for f in project._facts(self.packet.ledger, "geometry", name))
         surveys = {plane: self.fact("geometry", name, plane) for plane in sorted(planes) or (None,)}
-        if family is None:
-            families = {project._decode_geometry(f).family for f in surveys.values() if f}
-            if len(families) == 1:
-                family = families.pop()
         for plane, geometry in surveys.items():
-            self.survey(family, name, plane, geometry, len(planes) > 1)
+            actual = project._decode_geometry(geometry).family if geometry else None
+            if family and actual and family != actual:
+                self.add("geometry", f"Reconcile the {actual} survey with the requested {family} family.",
+                         "physical_fit", candidate=name, subject=plane)
+            self.survey(family or actual, name, plane, geometry, len(planes) > 1)
 
     def fact(self, field, name, subject, revision=None):
         if self.packet:
@@ -276,6 +302,17 @@ class _InputChecklist:
             if not section and not (study and study.fact_id in self.packet.ledger.authority_ids):
                 self.add("roof_authority", "Cite a section or study-only approval for this roof plane and revision.",
                          "authority", candidate=name, subject=plane, bind=("roof_section", "study_only_authority"))
+
+    def objectives(self, names, grants):
+        goals = {f.normalized for f in self.facts if f.field == "objective"}
+        goals.update(g.objective for g in grants if g.objective is not None)
+        if names != (None,) and (len(goals) != 1 or not goals <= {"E_Grid", "year1_revenue", "incremental_npv"}):
+            self.add("objective", "Bind one approved objective for the signed options: E_Grid, year1_revenue "
+                     "or incremental_npv.", uses=("compare", "recommend"))
+        if goals.intersection(("year1_revenue", "incremental_npv")):
+            currencies = self.settlement()
+            if "incremental_npv" in goals:
+                self.investment(names, currencies)
 
     def settlement(self):
         tariffs = self.packet.ledger.tariffs
@@ -386,9 +423,9 @@ def collect_missing_inputs(
     authority_id=None,
     budget=None,
     parent=None,
+    feasible_count: int | None = None,
 ) -> tuple[dict[str, object], ...]:
     """Report outstanding evidence by use without authorizing, solving or spending a start."""
-    purpose = purpose or (packet.ledger.purpose if packet else "design")
     check = _InputChecklist(packet, purpose)
     if packet:
         check.documents()
@@ -397,22 +434,18 @@ def collect_missing_inputs(
         if comparison:
             check.add("objective", "Choose E_Grid, year1_revenue or incremental_npv. For financial comparisons, "
                       "supply applicable tariffs and investment terms.", "authority", uses=("compare", "recommend"))
-    options = check.candidates(comparison, candidate_ids)
-    grants = check.signed_grants()
-    if not parent and (purpose == "revision" or any(g.loss_channel for g in grants)):
+    options, count = check.candidates(comparison, candidate_ids)
+    grants = owner_grants(packet.ledger, check.purpose) if packet else ()
+    if not parent and (check.purpose == "revision" or any(g.loss_channel for g in grants)):
         check.add("verified_parent", "Supply the verified parent run for the requested study.", "document")
     comparison = comparison or len(options) > 1
     check.authority(options, authority_id, comparison, grants)
-    check.start_allowance(budget, parent, comparison, options, grants)
+    check.start_allowance(budget, parent, comparison, count if feasible_count is None else feasible_count, grants)
     check.station_series()
     check.components(options)
     for name in options:
         check.physical(family, name, parent)
-    goals = {f.normalized for f in check.facts if f.field == "objective"}
-    if goals.intersection(("year1_revenue", "incremental_npv")):
-        currencies = check.settlement()
-        if "incremental_npv" in goals:
-            check.investment(options, currencies)
+    check.objectives(options, grants)
     return tuple(check.rows[key] for key in sorted(check.rows))
 
 
@@ -601,6 +634,8 @@ class StudyService:
                          for name, plan in zip(names, plans, strict=True))
         inclusive = base.policy.budget if budget is None else budget + parent_charges(selected_baseline)
         check_budget(packet, inclusive)
+        if inclusive > parent_charges(selected_baseline):
+            check_launch_authority(packet, base.policy.ledger.purpose, names, inclusive)
         policy = combined_policy(tuple(plan.policy for plan in plans), names, inclusive)
         policy = inspection_policy(policy, packet)
         physical = domain.fingerprint("comparison-request", tuple((item.candidate_id, item.model.model_id)
@@ -799,7 +834,10 @@ class StudyService:
                      basis, parent, authority_id, family, changes=None):
         check_documents(inspected)
         check_budget(inspected, budget)
-        domain.require(budget >= parent_charges(parent), "budget does not cover verified parent attempts")
+        prior = parent_charges(parent)
+        domain.require(budget >= prior, "budget does not cover verified parent attempts")
+        if budget > prior:
+            check_launch_authority(inspected, purpose, (name or "field" for name, _ in choices), budget)
         series = weather or inspected.weather()
         if weather is not None:
             domain.require(series == inspected.weather(), "weather differs from source packet")

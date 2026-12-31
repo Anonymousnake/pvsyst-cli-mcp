@@ -21,6 +21,10 @@ from .modeling.project import (
 from .native.session import compile_native_plan, decode_component
 
 
+def parent_charges(parent):
+    return sum(item.charged for item in parent.attempts) if parent else 0
+
+
 def approved_options(inspection, *, purpose=None):
     names = set()
     for fact in inspection.ledger.facts:
@@ -63,7 +67,24 @@ def validate_option_set(inspection, plan):
     return names
 
 
-def check_approval(inspection, plan):
+def owner_grants(ledger, purpose):
+    issued = {i.instrument_id for i in ledger.instruments if i.role == "owner" and i.signed
+              and i.state == "issued" and i.project_id == ledger.scope}
+    return tuple(g for g in ledger.active_grants if g.instrument_id in issued and g.disposition == "grant"
+                 and g.project_id == ledger.scope and g.purpose == purpose)
+
+
+def check_launch_authority(inspection, purpose, candidates, budget):
+    """Require an effective owner grant for the complete set, before conversion or dispatch."""
+    names = set(candidates)
+    allowed = any("launch" in grant.granted_uses and (not grant.candidates or set(grant.candidates) == names)
+                  and (grant.start_limit is None or budget <= grant.start_limit)
+                  for grant in owner_grants(inspection.ledger, purpose))
+    domain.require("launch" in inspection.granted_uses and allowed,
+                   "Obtain a signed owner grant for launch covering this project, purpose and candidate set.")
+
+
+def check_approval(inspection, plan, *, dispatch=True):
     policy = plan.policy
     domain.require(policy.ledger == inspection.ledger and policy.scope == inspection.scope,
                    "stale plan source binding")
@@ -71,6 +92,9 @@ def check_approval(inspection, plan):
     check_documents(inspection)
     check_budget(inspection, policy.budget)
     names = validate_option_set(inspection, plan)
+    if dispatch and policy.budget > parent_charges(plan.baseline):
+        domain.require("launch" in policy.granted_uses, "Plan has no launch authorization.")
+        check_launch_authority(inspection, policy.ledger.purpose, policy.allowed_candidates, policy.budget)
     required = evidence_holds(inspection.ledger, inspection.scope)
     if plan.baseline:
         required = required | plan.baseline.holds
@@ -315,7 +339,7 @@ def verify_study(artifact, *, assets=None, provider=None, sessions=None, replay=
     inspection = _inspection(artifact.adjudication.plan.policy.ledger, files, "evidence/",
                              trusted_reviews=trusted_reviews)
     domain.require(callable(getattr(provider, "validate", None)), "native evidence validator required")
-    native = _reconstruct(artifact.adjudication, files, inspection, provider, trusted_reviews)
+    native = _reconstruct(artifact.adjudication, files, inspection, provider, trusted_reviews, replay=replay)
     recomputed = _recompute(artifact, inspection, files)
     domain.require(recomputed == artifact.adjudication, "independent adjudication mismatch")
     replayed = _replay(artifact, native, provider, sessions) if replay else False
@@ -464,10 +488,10 @@ def _parent(receipt, files, provider, inspection, trusted_reviews):
     raise ValueError("cannot reconstruct verified parent from its signed evidence")
 
 
-def _reconstruct(adjudication, files, inspection, provider, trusted_reviews):
+def _reconstruct(adjudication, files, inspection, provider, trusted_reviews, *, replay):
     plan = adjudication.plan
     policy = plan.policy
-    names, loss = check_approval(inspection, plan)
+    names, loss = check_approval(inspection, plan, dispatch=replay)
     identifiers = tuple(item.candidate_id for item in plan.candidates)
     if not names:
         expected = ("field",) if len(identifiers) == 1 else tuple(

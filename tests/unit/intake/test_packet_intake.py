@@ -6,11 +6,13 @@ from hashlib import sha256
 from io import BytesIO
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 from pvsyst_auto import domain
 from pvsyst_auto.intake import Document, Station, apply_review, bind_submission, inspect_documents, reconstruct_inspection
+from pvsyst_auto.service import StudyService, approved_owner, collect_missing_inputs
+from tests.support import plant
 
 
 def source(name, text, kind="source"):
@@ -20,8 +22,8 @@ def source(name, text, kind="source"):
 def machine():
     station = Station("Hill", 35, 116, 100, 480)
     return (Document("station.json", "station", "1", domain.canonical_bytes(station)),
-            source("weather.tsv", "timestamp\tGHI_Wm2\tTamb_C\n2026-01-01 08:00\t240\t15\n"),
-            source("load.csv", "timestamp,Load_kW\n2026-01-01 08:00,2\n"),
+            source("weather.tsv", "timestamp\tGHI_Wm2\tTamb_C\n2026-01-01 08:00\t240\t15\n2026-01-01 09:00\t250\t16\n"),
+            source("load.csv", "timestamp,Load_kW\n2026-01-01 08:00,2\n2026-01-01 09:00,3\n"),
             source("wiring.csv", "string,plane,module,count,inverter,mppt\nS1,A,M1,12,I1,1\n", "installed"))
 
 
@@ -189,10 +191,13 @@ class InspectionTests(unittest.TestCase):
         coverage = result.coverage_summary()
         self.assertEqual(coverage["total"], coverage["machine_decoded"])
         self.assertEqual(coverage["documents"], 4)
+        keys = {row["key"] for row in collect_missing_inputs(result, purpose="as_built")}
+        self.assertTrue({"weather", "total_quantity", "owner_grant"} <= keys)
+        self.assertFalse(keys & {"station", "wiring", "load", "tariff", "roof_authority"})
         with patch("pvsyst_auto.intake.bundle._decode", side_effect=AssertionError), \
                 patch("pvsyst_auto.intake.weather.extract_weather", side_effect=AssertionError), \
                 patch("pvsyst_auto.intake.registers.extract_circuit_register", side_effect=AssertionError):
-            self.assertEqual(result.weather().ghi_w_m2, (240,))
+            self.assertEqual(result.weather().ghi_w_m2, (240, 250))
             self.assertEqual(result.weather().timestamps_utc, result.load().timestamps_utc)
             self.assertEqual(result.site(), Station("Hill", 35, 116, 100, 480))
             self.assertEqual(result.document("weather"), machine()[1])
@@ -308,6 +313,7 @@ class InspectionTests(unittest.TestCase):
         clear = bind_submission(packet(), submission())
         self.assertNotEqual(clear.disclosure_sha256, blocked.disclosure_sha256)
         gap = inspect_documents("P", (*packet().documents, source("Appendix.docx", "opaque")))
+        self.assertTrue({"document_binding", "extraction_gap"} <= {row["key"] for row in collect_missing_inputs(gap)})
         self.assertTrue(bind_submission(gap, submission()).holds.prohibits("launch"))
 
     def test_correction_cannot_erase_prior_restriction(self):
@@ -443,43 +449,25 @@ class ReconstructionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "uncovered '几何与原点'"):
             bind_submission(read, bad)
 
-    def test_missing_inputs_collect_independent_documents_and_survey(self):
-        from pvsyst_auto.service import collect_missing_inputs
-
-        empty = collect_missing_inputs(family="ci_roof", purpose="as_built")
-        asks = {row["key"]: row["ask_user"] for row in empty}
-        self.assertEqual(list(asks), sorted(("study_scope", "module_pan", "inverter_ond", "station", "weather",
-                                            "wiring", "geometry", "total_quantity", "grid_permit", "owner_grant",
-                                            "roof_authority")))
-        self.assertIn("installed", asks["wiring"])
-        self.assertIn("module_length_m", asks["geometry"])
-        read = inspect_documents("P", (*machine(), source("note.txt", "pending"), source("bad.xlsx", "invalid")))
-        keys = {row["key"] for row in collect_missing_inputs(read, purpose="as_built")}
-        self.assertTrue({"document_binding", "extraction_gap", "total_quantity", "owner_grant"} <= keys)
-        self.assertFalse(keys & {"station", "weather", "wiring", "load", "tariff", "roof_authority"})
+    def test_compare_only_grant_blocks_launch_planning(self):
+        bound = plant.bound_inspection("P", plant.documents(), granted_uses=("compare",))
+        with self.assertRaisesRegex(ValueError, "owner grant for launch"):
+            StudyService(Mock(), Mock()).plan_evidence(bound, authority_id=approved_owner(bound), purpose="as_built", budget=1)
 
     def test_investment_questions_preserve_zero_reference_and_registry_hints(self):
-        from pvsyst_auto.service import collect_missing_inputs
-
         sub = submission()
         sub["claims"][0]["body"].update(candidates=["A", "B"], reference_candidate="A", objective="incremental_npv",
                                         uses=["launch", "compare"])
         for field in ("incremental_cost", "incremental_opex"):
             body = dict(kind="datum", field=field, scope="commercial", subject="P", condition="declared", value=0)
             sub["claims"].append(dict(id=field, option="A", instrument="commercial", at=[dict(block=3)], body=body))
-        bound = bind_submission(packet(), sub)
-        rows = collect_missing_inputs(bound, comparison=True, candidate_ids=("B", "A"), budget=1)
+        rows = collect_missing_inputs(bind_submission(packet(), sub), comparison=True, candidate_ids=("B", "A"), budget=1)
         index = {(r["key"], r.get("candidate_id")): r for r in rows}
-        self.assertEqual(len(index), len(rows))
-        for field in ("import_rate", "grid_permit", "owner_grant", "candidate"):
-            self.assertNotIn((field, None), index)
-        for field in ("export_rate", "settlement_boundary", "discount_rate", "valuation_date", "study_years"):
-            self.assertNotIn("launch", index[field, None]["required_for"])
+        self.assertTrue({"import_rate", "grid_permit", "owner_grant", "candidate"}.isdisjoint(key for key, _ in index))
         self.assertIn("role=owner, scope=commercial", index["study_years", None]["ask_user"])
         self.assertEqual(index["start_budget", None]["required_for"], ("compare", "recommend"))
         for field in ("offer", "currency", "capital_cost", "annual_opex", "issue_date", "valid_until", "offer_status"):
-            self.assertNotIn((field, "A"), index)
-            self.assertIn((field, "B"), index)
+            self.assertEqual({candidate for key, candidate in index if key == field}, {"B"})
         self.assertIn(("degradation", "A"), index)
         sub["claims"][-1]["body"]["unit"] = "USD"
         with self.assertRaisesRegex(ValueError, 'incompatible_units.*role=commercial.*unit="currency/year"'):

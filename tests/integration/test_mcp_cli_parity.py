@@ -246,13 +246,15 @@ class SurfaceParityTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("evidence_id", initial)
             self.assertIn("study_scope", {row["key"] for row in initial["missing_inputs"]})
             (root / "survey.txt").write_text("Site: Mesa", encoding="utf-8")
-            design = dict(family="ci_roof", purpose="design", case_id="Mesa")
-            partial = await self.both(operations, "pv_plan_design", action="checklist", sources=["survey.txt"], **design)
+            read = await self.both(operations, "pv_inspect", project="Mesa", sources=["survey.txt"])
+            design = dict(family="ci_roof", purpose="design", evidence_id=read["evidence_id"])
+            partial = await self.both(operations, "pv_plan_design", action="checklist", **design)
+            self.assertEqual((partial["scope"], partial["evidence_id"]), ("Mesa", read["evidence_id"]))
             self.assertEqual(partial["required_starts"], 0)
             self.assertNotIn("plan_sha256", partial)
             keys = {row["key"] for row in partial["missing_inputs"]}
             self.assertTrue({"roof_authority", "document_binding"} <= keys)
-            blocked = await self.both(operations, "pv_plan_design", exit_code=3, evidence_id=partial["evidence_id"],
+            blocked = await self.both(operations, "pv_plan_design", exit_code=3, case_id="Mesa",
                                       authority_id="owner", budget=1, **design)
             self.assertEqual(blocked["status"], "blocked")
             self.assertEqual(blocked["missing_inputs"], partial["missing_inputs"])

@@ -112,7 +112,15 @@ def _documents(packet, *, review=None, problem=None, view=None, cursor=None, det
     return _reply(status, scope=packet.scope, evidence_id=packet.evidence_id, authority_id=approved_owner(packet),
                   candidate_ids=names, policy_id=policy, holds=holds, conflicts=packet.conflicts,
                   objective=next(iter(objectives)) if len(objectives) == 1 else None,
-                  remedy=remedy, missing_inputs=collect_missing_inputs(packet, **context) or None, **details)
+                  remedy=remedy, missing_inputs=collect_missing_inputs(packet, **context), **details)
+
+
+def _validation_error(error, packet=None, **request):
+    problem = str(error) or "Check the supplied evidence."
+    if packet is None:
+        return _reply("blocked", remedy=problem)
+    # Keep the original validation remedy separate from the packet's holds.
+    return dict(_documents(packet, problem=problem, **request), remedy=problem)
 
 
 def _preview_candidates(plan):
@@ -202,7 +210,7 @@ class StudyOperations:
             except (KeyError, TypeError, UnicodeError):
                 return _reply("blocked", remedy="Check the input format and required document fields.")
             except ValueError as error:
-                return _reply("blocked", remedy=str(error) or "Check the supplied evidence.")
+                return _validation_error(error)
 
     def pv_status(self, action="capabilities"):
         domain.require(action in ("capabilities", "license"), "Manage the license in the installed PVsyst application.")
@@ -326,7 +334,7 @@ class StudyOperations:
                       conflicts=policy.ledger.conflicts,
                       evidence_id=policy.ledger.evidence_id, ledger_id=policy.ledger.ledger_id,
                       required_evidence=policy.required_evidence,
-                      missing_inputs=collect_missing_inputs(packet, **context) or None)
+                      missing_inputs=collect_missing_inputs(packet, feasible_count=len(feasible), **context))
 
     def _prior_study(self, packet, authority_id, purpose, budget, parent=None, comparison=False,
                      family=None, changes=None):
@@ -363,7 +371,7 @@ class StudyOperations:
     def _design_checklist(self, family, purpose, case_id=None, sources=None, evidence_id=None):
         packet = None
         if sources is not None or evidence_id is not None:
-            packet = self.workspace.inspect(sources=sources, evidence_id=evidence_id, scope=case_id or "checklist")
+            packet = self.workspace.inspect(sources=sources, evidence_id=evidence_id, scope=case_id)
         return _reply(scope=packet.scope if packet else case_id, evidence_id=packet.evidence_id if packet else None,
                       required_starts=0, holds=cited_restrictions(packet) if packet else domain.HoldSet(()),
                       conflicts=packet.conflicts if packet else (),
@@ -377,10 +385,13 @@ class StudyOperations:
         request = dict(authority_id=binding["authority_id"], purpose=purpose, budget=budget, family=family)
         if stop := self._stop(packet, **request):
             return stop
-        domain.require(load_id is None, "apply demand to the physical receipt with price")
-        if weather_id:
-            domain.require(weather_id == domain.fingerprint("weather-series", packet.weather(), packet.site().offset),
-                           "weather differs from source packet")
+        try:
+            domain.require(load_id is None, "apply demand to the physical receipt with price")
+            if weather_id:
+                expected = domain.fingerprint("weather-series", packet.weather(), packet.site().offset)
+                domain.require(weather_id == expected, "weather differs from source packet")
+        except ValueError as error:
+            return _validation_error(error, packet, **request)
         return self._plan_evidence(packet, **request)
 
     def pv_plan_revision(self, project, variant, year, budget, changes=None, baseline_run_id=None, **binding):
@@ -390,12 +401,16 @@ class StudyOperations:
             return stop
         if not baseline_run_id:
             return _documents(packet, problem="supply a verified parent run ID", **request)
-        parent = self.workspace.parent(baseline_run_id)
-        domain.require(budget > parent_charges(parent), "supply an inclusive budget for parent and child")
-        domain.require((project, variant, year) == _variant(parent, self.service.station_offset(parent)),
-                       "project, variant or year differs from the receipt")
-        supplied = tuple(domain.AuthorizedChange(**item) for item in changes) if changes is not None else None
-        return self._plan_evidence(packet, parent=parent, changes=supplied, **request)
+        try:
+            parent = self.workspace.parent(baseline_run_id)
+            request["parent"] = parent
+            domain.require(budget > parent_charges(parent), "supply an inclusive budget for parent and child")
+            domain.require((project, variant, year) == _variant(parent, self.service.station_offset(parent)),
+                           "project, variant or year differs from the receipt")
+            supplied = tuple(domain.AuthorizedChange(**item) for item in changes) if changes is not None else None
+        except ValueError as error:
+            return _validation_error(error, packet, **request)
+        return self._plan_evidence(packet, changes=supplied, **request)
 
     def pv_plan_comparison(self, candidate_ids, policy_id, budget, baseline_run_id=None, **binding):
         packet = self._inputs(**binding)
@@ -412,12 +427,18 @@ class StudyOperations:
                 return _documents(packet, problem="compare the complete signed option set", **request)
             if signed_policy != policy_id:
                 return _documents(packet, problem="stale signed comparison policy", **request)
-            parent = self.workspace.parent(baseline_run_id) if baseline_run_id else None
+            try:
+                parent = self.workspace.parent(baseline_run_id) if baseline_run_id else None
+            except ValueError as error:
+                return _validation_error(error, packet, **request)
             return self._plan_evidence(packet, parent=parent, **request)
-        domain.require(plan_ids and len(candidate_ids) >= 2,
-                       "supply signed option names or distinct approved plan hashes, never a mixture")
-        plans = self._comparison_plans(packet, candidate_ids, policy_id, authority, baseline_run_id)
-        plan = self.service.plan_comparison(plans, budget=budget)
+        try:
+            domain.require(plan_ids and len(candidate_ids) >= 2,
+                           "supply signed option names or distinct approved plan hashes, never a mixture")
+            plans = self._comparison_plans(packet, candidate_ids, policy_id, authority, baseline_run_id)
+            plan = self.service.plan_comparison(plans, budget=budget)
+        except ValueError as error:
+            return _validation_error(error, packet, **request)
         request.update(purpose=plan.policy.ledger.purpose, parent=plan.baseline)
         return self._preview(plan, packet, **request)
 
