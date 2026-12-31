@@ -75,9 +75,8 @@ class PVsystCLI:
 
 class NativeBackend:
     def __init__(self, *, inputs: Mapping[str, bytes], workspace: Path, transport: Transport,
-                 case_sha256: str, budget: int, queue_timeout: float = 60):
+                 case_sha256: str, budget: int | None = None, queue_timeout: float = 60):
         require(type(case_sha256) is str and re.fullmatch("[0-9a-f]{64}", case_sha256), "stable case ID required")
-        require(type(budget) is int and 0 < budget < 2**63, "invalid launch budget")
         require(type(queue_timeout) in (int, float) and 0.001 <= queue_timeout <= 86400, "invalid queue timeout")
         require(workspace.is_absolute() and ".." not in workspace.parts, "isolated absolute workspace required")
         self.inputs = inputs
@@ -179,7 +178,7 @@ class WorkspaceRun:
             verify_profile(self.profile)
             self.transport.dispatch(self.simulation, self.launch.started)
             if not self.launch.resumed:
-                raise UncertainLaunch("transport did not confirm resume: reconcile before retry")
+                raise UncertainLaunch("transport did not confirm resume, retry after process exit")
         self.phase = "completed"
 
     def readback_and_verify(self) -> None:

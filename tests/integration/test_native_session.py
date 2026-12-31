@@ -130,23 +130,21 @@ def digest(data):
 def example_model(inputs):
     rows = (("site", "site", "field", "project", "scope"), ("size", "total_quantity", 20, "project", "scope"),
             ("panel", "equipment", "panel", "module", "panel"), ("unit", "equipment", "unit", "inverter", "unit"),
-            ("layout", "geometry", "survey", "plane", "east"),
-            ("approval", "authorization", "design", "project", "scope"))
+            ("layout", "geometry", "survey", "plane", "east"))
     facts = tuple(domain.CandidateFact(
         key, "sheet:" + key, "survey", "rev", field, str(raw), raw, domain.FIELD_SPECS[field].unit, field,
-        "approved" if key == "approval" else "declared", subject, scope,
+        "declared", subject, scope,
     ) for key, field, raw, scope, subject in rows)
     clear = domain.HoldSet(())
     ledger = domain.EvidenceLedger((domain.Source("survey", "rev", "a" * 64, "b" * 64),), facts, "design", "scope",
-                                   ("approval",), tuple(item.fact_id for item in facts), (), (), (), (),
-                                   ("survey",), clear)
+                                   tuple(item.fact_id for item in facts), clear)
     strings = tuple(domain.StringAssignment(f"feed-{mppt}", "east", "panel", 10, "box", mppt) for mppt in (1, 2))
     spec = domain.ProjectSpec(
         ledger, "fixed_ground", domain.PhysicalIntent("field", "site", digest(inputs["Weather.MET"]), 20, "size", True),
         (domain.Plane("east", 15, 0, 20, "layout"),),
         (domain.Equipment("module", "panel", digest(inputs["Module.PAN"]), "panel"),
          domain.Equipment("inverter", "unit", digest(inputs["Device.OND"]), "unit")),
-        domain.ProposedWiring(domain.Topology("array", strings), ("approval",), None), None, clear,
+        domain.ProposedWiring(domain.Topology("array", strings)), None, clear,
     )
     return domain.ModelPlan(spec, (domain.Inverter("box", "unit", 2),),
                             (domain.Loss("dc_wiring", 0.015), domain.Loss("mismatch", 0.0075)),
@@ -174,6 +172,7 @@ class FakeTransport:
         self.profile = profile
         self.mode = "success"
         self.calls = []
+        self.starts = 0
         self.entered = Event()
         self.release = Event()
         self.release.set()
@@ -192,10 +191,9 @@ class FakeTransport:
             raise ValueError("creation failed")
         if self.mode == "pre_timeout":
             raise TimeoutError("before process creation")
-        if self.mode == "unknown":
-            raise UncertainLaunch("process state unknown")
         if self.mode == "interrupted":
             resumed()
+            self.starts += 1
             raise KeyboardInterrupt()
         if self.mode == "silent":
             return
@@ -203,6 +201,7 @@ class FakeTransport:
         with subprocess.Popen(args, cwd=simulation.workspace, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
             resumed()
+            self.starts += 1
             try:
                 process.wait(timeout=0.2 if self.mode == "timeout" else 5)
             except subprocess.TimeoutExpired:
@@ -233,9 +232,9 @@ class NativeSessionTests(unittest.TestCase):
         self.plan = compile_example(self.inputs)
         self.backend = self.make_backend()
 
-    def make_backend(self, *, workspace="runs", budget=6, inputs=None, transport=None):
+    def make_backend(self, *, workspace="runs", inputs=None, transport=None):
         return NativeBackend(inputs=self.inputs if inputs is None else inputs, workspace=self.root / workspace,
-                             transport=transport or self.transport, case_sha256="d" * 64, budget=budget)
+                             transport=transport or self.transport, case_sha256="d" * 64)
 
     def execute(self, request="sample", *, backend=None, plan=None, effective="e" * 64):
         session = NativeWorkspaceSession(backend or self.backend)
@@ -285,24 +284,20 @@ class NativeSessionTests(unittest.TestCase):
         receipt = self.execute()
         self.assertEqual([attempt.status for attempt in receipt.attempts],
                          ["pre_start_failure", "pre_start_failure", "timeout", "post_start_failure", "success"])
-        self.assertEqual(sum(item.charged for item in receipt.attempts), 3)
+        self.assertEqual(self.transport.starts, 3)
         self.assertEqual(len({run.workspace for run in self.transport.calls}), 5)
 
-    def test_silent_dispatch_requires_evidence_before_free_retry(self):
+    def test_silent_dispatch_is_recovered_before_retry(self):
         self.transport.mode = "silent"
         with self.assertRaisesRegex(UncertainLaunch, "did not confirm"):
             self.execute()
-        launch, status = self.journal()[0]
-        self.assertEqual(status, "reserved")
-        with self.assertRaisesRegex(ValueError, "reconcile"):
-            self.execute()
-        self.assertEqual(len(self.transport.calls), 1)
-        self.backend.reconcile_launch(launch, resumed=False, evidence_sha256="1" * 64)
+        self.assertEqual(self.journal()[0][1], "reserved")
         self.transport.mode = "success"
-        self.assertEqual([item.charged for item in self.execute().attempts], [False, True])
+        with self.assertLogs("pvsyst_auto.native.receipt"):
+            self.assertEqual([item.status for item in self.execute().attempts], ["pre_start_failure", "success"])
 
-    def test_deleting_a_charged_attempt_cannot_restore_budget(self):
-        backend = self.make_backend(budget=1)
+    def test_deleted_attempt_breaks_journal(self):
+        backend = self.make_backend()
         self.transport.mode = "error"
         with self.assertRaisesRegex(ValueError, "process error"):
             self.execute(backend=backend)
@@ -360,42 +355,21 @@ class NativeSessionTests(unittest.TestCase):
         self.assertEqual(len(self.journal()), 1)
         self.assertEqual(self.profile.read_bytes(), self.original)
 
-    def test_uncertain_attempt_blocks_new_requests_until_reconciled(self):
-        self.transport.mode = "unknown"
-        with self.assertRaises(UncertainLaunch):
-            self.execute()
-        launch, status = self.journal()[0]
-        self.assertEqual(status, "reserved")
-        self.transport.mode = "success"
-        with self.assertRaisesRegex(ValueError, "reconcile"):
-            self.execute("renamed", backend=self.make_backend(workspace="other"))
-        self.backend.reconcile_launch(launch, resumed=True, evidence_sha256="9" * 64)
-        receipt = self.execute()
-        self.assertEqual([item.status for item in receipt.attempts], ["post_start_failure", "success"])
-        with self.assertRaisesRegex(ValueError, "no pending"):
-            self.backend.reconcile_launch(launch, resumed=False, evidence_sha256="8" * 64)
-
-    def test_spend_survives_rename_and_idempotency_prevents_payload_change(self):
-        backend = self.make_backend(budget=1)
-        self.execute(backend=backend)
+    def test_request_id_cannot_change_payload(self):
+        self.execute()
         with self.assertRaisesRegex(ValueError, "payload"):
-            self.execute(backend=backend, effective="1" * 64)
-        with self.assertRaisesRegex(ValueError, "exhausted"):
-            self.execute("renamed", backend=self.make_backend(workspace="renamed", budget=1))
-        with self.assertRaisesRegex(ValueError, "budget changed"):
-            self.execute("more")
+            self.execute(effective="1" * 64)
         self.assertEqual(len(self.transport.calls), 1)
 
-    def test_recorded_resume_cannot_be_reconciled_as_free(self):
+    def test_interrupted_after_resume_stays_charged_on_recovery(self):
         self.transport.mode = "interrupted"
         with self.assertRaises(KeyboardInterrupt):
             self.execute()
-        launch, status = self.journal()[0]
-        self.assertEqual(status, "started")
-        with self.assertRaisesRegex(ValueError, "cannot reverse"):
-            self.backend.reconcile_launch(launch, resumed=False, evidence_sha256="7" * 64)
-        self.backend.reconcile_launch(launch, resumed=True, evidence_sha256="7" * 64)
-        self.assertEqual(self.journal(), [(launch, "post_start_failure")])
+        self.assertEqual(self.journal()[0][1], "started")
+        self.transport.mode = "success"
+        with self.assertLogs("pvsyst_auto.native.receipt"):
+            receipt = self.execute()
+        self.assertEqual([item.status for item in receipt.attempts], ["post_start_failure", "success"])
 
     def test_invalid_materialization_runtime_and_request_do_not_dispatch(self):
         with self.assertRaisesRegex(ValueError, "materialization"):
