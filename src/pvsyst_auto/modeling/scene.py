@@ -78,12 +78,26 @@ def _height(mount, field, distance):
     return field.elevation_m
 
 
+def _outward(boundary):
+    area = math.fsum(a[0] * b[1] - b[0] * a[1] for a, b in zip(boundary, boundary[1:] + boundary[:1]))
+    return 1.0 if area >= 0 else -1.0
+
+
 def _perimeter(g, field, mount):
     boundary = _boundary(g, field)
     eave = min(y for _, y in boundary)
     frame = _frame(g.origin_m, field.azimuth_deg)
     points = tuple(frame.world(x, y, _height(mount, field, y - eave)) for x, y in boundary)
-    return tuple(zip(points, points[1:] + points[:1]))
+    return tuple(zip(points, points[1:] + points[:1])), _outward(boundary)
+
+
+def _offset_edge(a, b, sign, distance):
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    span = math.hypot(dx, dy)
+    if span <= 0:
+        return a, b
+    nx, ny = sign * dy / span * distance, -sign * dx / span * distance
+    return (a[0] + nx, a[1] + ny, a[2]), (b[0] + nx, b[1] + ny, b[2])
 
 
 def _overlap(start, end, edge):
@@ -119,13 +133,17 @@ def _obstacles(design, fields, mounts):
     if not any(m.parapet_height_m for m in mounts.values()):
         return
     walls = [(w.start_m, w.end_m) for w in objects if isinstance(w, domain.Wall)]
-    perimeters = {g.plane_id: _perimeter(g, f, mounts[g.plane_id])
-                  for g, f in zip(design.geometry, fields, strict=True)}
+    perimeters = {}
+    signs = {}
+    for g, f in zip(design.geometry, fields, strict=True):
+        perimeters[g.plane_id], signs[g.plane_id] = _perimeter(g, f, mounts[g.plane_id])
     for key, mount in mounts.items():
         if mount.parapet_height_m:
+            offset = mount.parapet_thickness_m / 2 + 0.05
             for index, (a, b) in enumerate(_outer_edges(perimeters, key), 1):
                 require(not any(_overlap(a, b, wall) for wall in walls), f"{key}: duplicate wall and parapet")
-                yield _obstacle(domain.Wall(f"{key}:parapet:{index}", a, b, mount.parapet_height_m,
+                start, end = _offset_edge(a, b, signs[key], offset)
+                yield _obstacle(domain.Wall(f"{key}:parapet:{index}", start, end, mount.parapet_height_m,
                                             mount.parapet_thickness_m))
 
 

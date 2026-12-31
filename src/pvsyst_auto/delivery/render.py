@@ -25,7 +25,11 @@ _LOSSES = {"clipping_kwh": "逆变器削峰", "current_limit_kwh": "逆变器限
            "ac_ohmic_loss_kwh": "AC 线损", "mv_transformer_loss_kwh": "MV 变压器损耗",
            "hv_transformer_loss_kwh": "HV 变压器损耗", "mv_ohmic_loss_kwh": "MV 电缆损耗",
            "hv_ohmic_loss_kwh": "HV 电缆损耗"}
-_LOSS_UNITS = {"shading_irradiance_kwh_m2": "kWh/m²", "soiling_loss_kwh_m2": "kWh/m²"}
+_LOSS_UNITS = {
+    "shading_irradiance_kwh_m2": "kWh/m²",
+    "soiling_loss_kwh_m2": "kWh/m²",
+    "bifacial_rear_kwh_m2": "kWh/m²",
+}
 _CASH = ("revenue", "opex", "net_cashflow", "discounted_cashflow")
 
 

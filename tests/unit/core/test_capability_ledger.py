@@ -12,7 +12,7 @@ DOCS = Path(__file__).resolve().parents[3] / "docs/v2"
 EVIDENCE_SECTIONS = ("capabilities", "v1_tools", "rust_exports", "rust_classes")
 CORE = """
 surface evidence components weather load fixed_ground ci_roof scene electrical physical_effects
-workspace native jobs authorized_revision comparison settlement diagnostics handover
+workspace native jobs authorized_revision comparison settlement diagnostics handover tracker ground_dome
 """.split()
 MAINTENANCE = ["bess", "basic_bom"]
 CORRECTIONS = ["D3", "D5", "mapped_wind"]
@@ -20,7 +20,7 @@ REMOVED = """
 house legacy_selector_iteration repower run_feasibility_study compatibility_shims excel_report
 preview_html sld_export display_reports monte_carlo spot_prices revenue_stacking advanced_storage
 mv_collection_network cable_tco_8760 civil_geotech dem_hydrology terrain_grading_and_piles
-site_roads_and_fence wind_stow_and_snow tmy_multiyear predesign_pareto tracker ground_dome
+site_roads_and_fence wind_stow_and_snow tmy_multiyear predesign_pareto
 standalone scada_diag tx_thermal mv_loadflow_and_sc surrogates rust_policy
 """.split()
 

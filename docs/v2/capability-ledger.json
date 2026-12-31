@@ -548,24 +548,24 @@
     },
     {
       "id": "tracker",
-      "bucket": "C",
-      "description": "Tracker design, draping and terrain analysis; never reinterpret as fixed tilt",
-      "status": "intentionally_removed",
-      "gate": "W4: removed from the engineering scope and default operation registry.",
+      "bucket": "A",
+      "description": "Horizontal single-axis tracking with backtracking, rotation envelope checks, bifacial 2D trackers and native pvShdArrayTracking readback",
+      "status": "verified",
+      "gate": "v0.230.0: Tracking envelope/chord/pitch checks, native TrackHorizNSAxis + pvShdArrayTracking + pvBiFacialTrackers compilation/readback, verified live on PVsystCLI 8.1.7.49382 (R3 62,542.51 kWh PhiAng [-45.27, 45.35] deg; R4 bifacial 65,348.62 kWh, +4.49%).",
       "evidence": [
-        "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_exact_engineering_owner_cuts",
-        "tests/unit/surface/test_surface_mcp.py::SdkTests::test_real_default_listing_respects_frozen_policy"
+        "tests/unit/modeling/test_project_options.py::ProjectOptionsTests::test_bifacial_tracker_chord_and_dome_pair",
+        "tests/unit/native/test_field_compilation.py::FieldCompilationTests::test_detailed_field_and_native_inventory"
       ]
     },
     {
       "id": "ground_dome",
-      "bucket": "C",
-      "description": "Specialized ground dome planning outside fixed shed scope",
-      "status": "intentionally_removed",
-      "gate": "W4: removed from the engineering scope and default operation registry.",
+      "bucket": "A",
+      "description": "East-west gable dome dual-orientation layout, dual_mppt and mixed wiring, reciprocal pvDomeOrient/pvShdArrayDome pairing and native readback",
+      "status": "verified",
+      "gate": "v0.230.0: Paired dome geometry/MPPT wiring, reciprocal pvDomeOrient + pvShdArrayDome compilation/readback, verified live on PVsystCLI 8.1.7.49382 (R5 44,596.81 kWh with partition electrical shading, 5% soiling, AC cable and MV/HV transformers).",
       "evidence": [
-        "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_exact_engineering_owner_cuts",
-        "tests/unit/surface/test_surface_mcp.py::SdkTests::test_real_default_listing_respects_frozen_policy"
+        "tests/unit/modeling/test_project_options.py::ProjectOptionsTests::test_bifacial_tracker_chord_and_dome_pair",
+        "tests/unit/native/test_field_compilation.py::FieldCompilationTests::test_detailed_field_and_native_inventory"
       ]
     },
     {

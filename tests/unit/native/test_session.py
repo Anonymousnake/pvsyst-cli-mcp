@@ -12,7 +12,7 @@ from pvsyst_auto.domain import (ACLossTarget, Dependency, Inverter, NativeCompon
                                 OutputContract, StringAssignment, Topology)
 from pvsyst_auto.modeling.effects import _ac_power, _equivalent_cable, _stc_power
 from pvsyst_auto.native.materialize import guard_path, materialization_digest, read_regular, relative
-from pvsyst_auto.native.effects import main_fields, project_albedo, verify_effects
+from pvsyst_auto.native.effects import main_fields, project_albedo, verify_effects, wrap_transformers
 from pvsyst_auto.native.outputs import emit_sfi, validate_readback
 from pvsyst_auto.native.readback import intervals
 from pvsyst_auto.native.receipt import Launch, journal
@@ -77,6 +77,16 @@ class ExportContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_effects(effects, project=project_albedo(effects), main=main.replace("UFactor=20.0", "UFactor=21.0"),
                            arrays={}, circuit=b"")
+        mv = domain.TransformerSpec(1, 20, 63, None, None, 0.0015, 0.01, False, None)
+        hv = domain.TransformerSpec(1, 110, 63, None, None, 0.001, 0.008, False, None)
+        combo = domain.ResolvedEffects(
+            domain.PhysicalLossSpec(soiling=0.05, transformers=domain.Transformers(mv, hv)),
+            (), (domain.ResolvedTransformer("mv", 63, 50, 48.6, 0.075, 0.00154, 0.00972, 0.0015, 0.01),
+                 domain.ResolvedTransformer("hv", 63, 48.6, 48.6, 0.0486, 0.001, 0.008, iron_loss_kw=0.0486, copper_loss_kw=0.65)))
+        combo_main = "\n".join(main_fields(combo, flags="$00100400", flags2="$082A"))
+        self.assertIn("Flags=$00580400", combo_main)
+        verify_effects(combo, project=project_albedo(combo), main=combo_main, arrays={},
+                       circuit="\n".join(wrap_transformers(combo, ())))
 
     def test_local_standard_time_and_observed_zero(self):
         result = self.parse(self.csv)

@@ -203,7 +203,10 @@ def verify_effects(expected, *, project, main, arrays, circuit) -> None:
     _require_row(_text(project), project_albedo(expected), "albedo readback mismatch")
     main_text = _text(main)
     for row in main_fields(expected, flags=_field(main_text, "Flags", "$"), flags2=_field(main_text, "Flags2", "$")):
-        _require_row(main_text, row, "physical effect readback mismatch")
+        if "=" in row:
+            _require_row(main_text, row, "physical effect readback mismatch")
+        else:
+            domain.require(row in main_text, "physical effect readback mismatch")
     array_ids = list(_array_ids(expected))
     if isinstance(arrays, dict):
         array_ids.extend(arrays)
@@ -225,18 +228,18 @@ def verify_effects(expected, *, project, main, arrays, circuit) -> None:
                     domain.require(row in circuit_text, "transformer readback mismatch")
 
 
-def _field(text, name, default):
-    fields = _fields(text)
-    return fields.get(name, default)
-
-
 def _fields(text):
     fields = {}
     for line in text.splitlines():
         name, separator, value = line.partition("=")
         if separator:
-            fields.setdefault(name.strip(), value.strip())
+            fields.setdefault(name.strip(), []).append(value.strip())
     return fields
+
+
+def _field(text, name, default):
+    values = _fields(text).get(name)
+    return values[0] if values else default
 
 
 def _effect_flags(effects, flags):
@@ -249,7 +252,9 @@ def _effect_flags(effects, flags):
     if effects.cables:
         combined |= 0x00200000
     if losses.transformers:
-        combined |= 0x00400000 | 0x00040000
+        combined |= 0x00400000
+        if losses.transformers.mv.iron_loss_kw is not None:
+            combined |= 0x00040000
         if losses.transformers.hv:
             combined |= 0x00080000
         if losses.transformers.mv.night_disconnect or (losses.transformers.hv and losses.transformers.hv.night_disconnect):
@@ -294,14 +299,17 @@ def _values_match(expected, actual):
 def _require_row(text, row, message):
     key, separator, expected = row.partition("=")
     domain.require(separator, message)
-    actual = _field(text, key, None)
-    domain.require(actual is not None, message)
+    actuals = _fields(text).get(key)
+    domain.require(bool(actuals), message)
     if key == "Flags":
-        expected_flags, actual_flags = _flag_value(expected), _flag_value(actual)
-        domain.require(expected_flags is not None and actual_flags is not None
-                       and actual_flags & _FLAG_MASK == expected_flags & _FLAG_MASK, message)
+        expected_flags = _flag_value(expected)
+        domain.require(expected_flags is not None and any(
+            (actual_flags := _flag_value(actual)) is not None
+            and actual_flags & _FLAG_MASK == expected_flags & _FLAG_MASK
+            for actual in actuals
+        ), message)
     else:
-        domain.require(_values_match(expected, actual), message)
+        domain.require(any(_values_match(expected, actual) for actual in actuals), message)
 
 
 def _array_ids(expected):
