@@ -1,21 +1,29 @@
 """Windows profile exclusion, recoverable selection changes and contained process launch."""
 
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, nullcontext
 import codecs
 import ctypes
 from ctypes import wintypes
 from hashlib import sha256
+import logging
 import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
+from threading import local
 import time
 from uuid import uuid4
 
 from ..domain import require
 from .materialize import guard_path, read_regular
-from .receipt import UncertainLaunch
+
+
+class UncertainLaunch(ValueError):
+    """Process resume or shutdown could not be confirmed."""
+
+
+_profile = local()
 
 
 def _api(dll, name, result, *arguments):
@@ -36,7 +44,7 @@ def profile_ini() -> Path:
 
 
 @contextmanager
-def profile_queue(path: Path, timeout: float):
+def _profile_lock(path: Path, timeout: float):
     guard_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     identity = os.path.normcase(str(path.parent.resolve(strict=True) / path.name))
@@ -73,15 +81,76 @@ def profile_queue(path: Path, timeout: float):
         close(handle)
 
 
+class _ProcessEntry(ctypes.Structure):
+    _fields_ = [("size", wintypes.DWORD), ("usage", wintypes.DWORD), ("pid", wintypes.DWORD),
+                ("heap", ctypes.c_size_t), ("module", wintypes.DWORD), ("threads", wintypes.DWORD),
+                ("parent", wintypes.DWORD), ("priority", wintypes.LONG), ("flags", wintypes.DWORD),
+                ("executable", wintypes.WCHAR * 260)]
+
+
+def _cli_running() -> bool:
+    if os.name != "nt":
+        return False
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    snapshot = _api(kernel, "CreateToolhelp32Snapshot", wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD)
+    first = _api(kernel, "Process32FirstW", wintypes.BOOL, wintypes.HANDLE, ctypes.POINTER(_ProcessEntry))
+    advance = _api(kernel, "Process32NextW", wintypes.BOOL, wintypes.HANDLE, ctypes.POINTER(_ProcessEntry))
+    close = _api(kernel, "CloseHandle", wintypes.BOOL, wintypes.HANDLE)
+    handle = snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+    require(handle and handle != ctypes.c_void_p(-1).value, "cannot check for running PVsystCLI.exe")
+    try:
+        entry = _ProcessEntry(size=ctypes.sizeof(_ProcessEntry))
+        require(first(handle, ctypes.byref(entry)), "cannot enumerate processes for PVsystCLI.exe")
+        while True:
+            if entry.executable.casefold() == "pvsystcli.exe":
+                return True
+            if not advance(handle, ctypes.byref(entry)):
+                require(ctypes.get_last_error() == 18, "incomplete process check for PVsystCLI.exe")
+                return False
+    finally:
+        close(handle)
+
+
+def _require_idle():
+    require(not _cli_running(), "PVsystCLI.exe is running. Close it before retrying")
+
+
+@contextmanager
+def profile_queue(path: Path, timeout: float):
+    require(not hasattr(_profile, "path"), "nested native profile queue")
+    with _profile_lock(path, timeout):
+        _require_idle()
+        _recover_profile(path)
+        _profile.path = path.resolve()
+        _profile.reservations = set()
+        try:
+            yield
+        finally:
+            del _profile.reservations, _profile.path
+
+
+def track_reservation(launch_id: str) -> None:
+    if hasattr(_profile, "reservations"):
+        _profile.reservations.add(launch_id)
+
+
+def check_recovery_lock(directory: Path, launch_id: str) -> None:
+    path = getattr(_profile, "path", None)
+    require(path is not None and path.name.casefold() == "pvsystcli.ini"
+            and path.parent / "native-session" == directory.resolve(), "pending launch requires the matching profile queue")
+    require(launch_id not in _profile.reservations, "active reservation in this profile queue")
+    _require_idle()
+
+
 _SELECTION = {"system": "datapath", "working": "project", "last used": "region", "database": "nb pvmodules|nb inverters",
               "recentworkspaces": r"workspace[0-9]+"}
 
 
-def _settings(data):
+def _settings(data, *, errors="surrogateescape"):
     formats = ((codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be"),
                (codecs.BOM_UTF8, "utf-8"), (b"", "utf-8"))
     bom, encoding = next(pair for pair in formats if data.startswith(pair[0]))
-    text = data[len(bom):].decode(encoding, errors="surrogateescape")
+    text = data[len(bom):].decode(encoding, errors=errors)
     require("\0" not in text, "unsupported profile encoding")
     rows = text.splitlines(keepends=True)
     selected = {}
@@ -145,6 +214,7 @@ def _replace(path, data, expected):
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
+        _require_idle()
         guard_path(path)
         require((read_regular(path) if path.exists() else None) == expected, "profile changed during restore")
         os.replace(temporary, path)
@@ -156,22 +226,90 @@ class ProcessNotStopped(UncertainLaunch):
     """Profile restoration must wait for proof of process-tree exit."""
 
 
+def _profile_backup(original):
+    if original is None:
+        return b"absent\n"
+    return b"present-sha256=" + sha256(original).hexdigest().encode("ascii") + b"\n" + original
+
+
 def verify_profile(path: Path) -> None:
     guard_path(path)
     saved = read_regular(path.with_suffix(".ini.pending"))
-    actual = b"present\n" + read_regular(path) if path.exists() else b"absent\n"
+    actual = _profile_backup(read_regular(path) if path.exists() else None)
     require(actual == saved, "profile changed before process resume")
+
+
+def _restore_profile(path, pending, backup, current, restored):
+    require(read_regular(pending) == backup, "profile backup changed during restore")
+    if restored != current:
+        if restored is None:
+            _require_idle()
+            require(read_regular(path) == current, "profile changed during restore")
+            path.unlink()
+        else:
+            _replace(path, restored, current)
+    require((read_regular(path) if path.exists() else None) == restored, "cannot verify restored profile")
+    _require_idle()
+    require(read_regular(pending) == backup, "profile backup changed during restore")
+    pending.unlink()
+
+
+def _backup_contents(backup):
+    if backup == b"absent\n":
+        return None
+    marker, separator, original = backup.partition(b"\n")
+    # Older releases wrote an unchecksummed "present" header.
+    require(separator and (marker == b"present" or _profile_backup(original) == backup),
+            "invalid profile backup marker or checksum")
+    _, rows, _ = _settings(original, errors="strict")
+    section = False
+    has_setting = False
+    for line in map(str.strip, rows):
+        if not line or line.startswith((";", "#")):
+            continue
+        if line.startswith("["):
+            require(line.endswith("]") and line[1:-1].strip() and "]" not in line[1:-1], "invalid profile section")
+            section = True
+        else:
+            key, equals, _ = line.partition("=")
+            require(section and equals and key.strip(), "invalid profile setting")
+            has_setting = True
+    require(has_setting, "empty profile backup")
+    return original
+
+
+def _recover_profile(path):
+    pending = path.with_suffix(".ini.pending")
+    guard_path(pending)
+    if not pending.exists():
+        return
+    try:
+        backup = read_regular(pending)
+        original = _backup_contents(backup)
+    except (OSError, ValueError) as error:
+        raise ValueError("unreadable or damaged pending profile backup preserved for review") from error
+    guard_path(path)
+    current = read_regular(path) if path.exists() else None
+    _restore_profile(path, pending, backup, current, original)
+    logging.getLogger(__name__).warning("Restored interrupted PVsystCLI profile backup")
 
 
 @contextmanager
 def protect_profile(path: Path, workspace: Path):
+    locked = getattr(_profile, "path", None) == path.resolve()
+    with nullcontext() if locked else profile_queue(path, 60):
+        with _protect_selection(path, workspace):
+            yield
+
+
+@contextmanager
+def _protect_selection(path, workspace):
     guard_path(path)
     pending = path.with_suffix(".ini.pending")
     guard_path(pending)
-    require(not pending.exists(), "pending profile backup: reconcile before retry")
     original = read_regular(path) if path.exists() else None
     _settings(original or b"")
-    backup = b"absent\n" if original is None else b"present\n" + original
+    backup = _profile_backup(original)
     _replace(pending, backup, None)
     stopped = True
     try:
@@ -182,17 +320,8 @@ def protect_profile(path: Path, workspace: Path):
     finally:
         if stopped:
             guard_path(path)
-            require(read_regular(pending) == backup, "profile backup changed: review pending recovery")
             current = read_regular(path) if path.exists() else None
-            restored = _restored(original, current, workspace)
-            if restored != current:
-                if restored is None:
-                    require(read_regular(path) == current, "profile changed during restore")
-                    path.unlink()
-                else:
-                    _replace(path, restored, current)
-            require((read_regular(path) if path.exists() else None) == restored, "cannot verify restored profile")
-            pending.unlink()
+            _restore_profile(path, pending, backup, current, _restored(original, current, workspace))
 
 
 def check_build(executable: Path, expected: str) -> None:
@@ -339,7 +468,7 @@ def run_contained(argv: list[str], directory: Path, timeout: float, resumed, *, 
             previous = resume(process.thread)
             require(previous != 0xFFFFFFFF, "cannot resume native process")
             if previous != 1:
-                raise UncertainLaunch("unexpected suspend count: reconcile before retry")
+                raise UncertainLaunch("unexpected suspend count. Retry after PVsystCLI.exe exits")
             resumed()
             result = wait(process.process, int(timeout * 1000))
             if result == 258:
