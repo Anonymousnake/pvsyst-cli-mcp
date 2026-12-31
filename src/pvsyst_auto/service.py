@@ -42,6 +42,33 @@ def _ledger(origins=(), unverified=()):
     return dict(provenance=groups, unverified_items=list(unverified))
 
 
+def _component_ledger(details, nameplate):
+    kind = details["kind"]
+    note = f"由铭牌参数自建的 .{kind}" if nameplate else None
+    model = details["model"] or Path(details["filename"]).stem
+    origins = [domain.InputProvenance("model", model, "document_fact", details["filename"], note)]
+    if not nameplate:
+        return _ledger(origins)
+    custom = nameplate.get("iam_profile") is not None
+    for key, value in nameplate.items():
+        if value is not None and key != "model" and not (custom and key == "iam_mode"):
+            origins.append(domain.InputProvenance(key, str(value), "user_assumption", "nameplate"))
+    if kind == "PAN":
+        origins.append(domain.InputProvenance("single_diode", "铭牌拟合", "system_default", "silicon_diode_fit"))
+        if custom:
+            estimate = "单二极管参数为拟合估算，入射角修正曲线（IAM）来自显式输入"
+        else:
+            mode = nameplate.get("iam_mode", "FresnelAR")
+            glass = "AR 镀膜玻璃" if mode == "FresnelAR" else "普通未镀膜玻璃"
+            origins.append(domain.InputProvenance("iam_profile", mode, "system_default", "PVsyst 8.1", glass))
+            estimate = f"单二极管参数为拟合估算，入射角修正曲线（IAM）采用{glass}默认曲线"
+    else:
+        origins.append(domain.InputProvenance("efficiency_curve", "默认估算", "system_default", "estimated_efficiency"))
+        estimate = "效率曲线为默认估算"
+    risk = f"该 .{kind} 由铭牌参数自建，{estimate}，正式设计建议核实厂家官方 .{kind} 文件。"
+    return _ledger(origins, [risk])
+
+
 def _error(message, stage, field, code="invalid_input", actual=None, limit=None, unit=None):
     return dict(code=code, stage=stage, field=field, message=message, actual=actual, limit=limit, unit=unit)
 
@@ -610,8 +637,12 @@ class StudyService:
                 source: str = "all", project: str | None = None, limit: int = 50, offset: int = 0) -> dict[str, object]:
         require(source in ("all", "workspace", "pvsyst_user", "pvsyst_builtin"), "unknown catalog source")
         entries = self.files.discover_catalog(workspace_root, kind, query=query, project=project, source=source)
-        return dict(status="ok", total=len(entries), entries=_page(entries, offset, limit),
-                    roots=[str(p) for p in self.files.roots(workspace_root)])
+        result = dict(status="ok", total=len(entries), entries=_page(entries, offset, limit),
+                      roots=[str(p) for p in self.files.roots(workspace_root)])
+        if not entries and kind in ("components", "modules", "inverters"):
+            result["hint"] = ('本机库未找到匹配设备。可联网查厂家官方规格书，提取铭牌参数后用 '
+                              'pv_component(action="create") 创建 .PAN 或 .OND，或向用户索取规格书、放宽关键词。')
+        return result
 
     @_operation
     def inspect_files(self, workspace_root: Path, paths: tuple[str, ...]) -> dict[str, object]:
@@ -639,8 +670,8 @@ class StudyService:
             require(details["model"] == nameplate["model"] and details["kind"] == kind, "component readback mismatch")
         if path.is_relative_to(workspace_root):
             details["path"] = path.relative_to(workspace_root).as_posix()
-        origin = domain.InputProvenance("model", details["model"] or path.stem, "document_fact", path.name)
-        return dict(status="ok", component=details, **details, **_ledger([origin]))
+        ledger = _component_ledger(details, nameplate if action == "create" else None)
+        return dict(status="ok", component=details, **details, **ledger)
 
     @_operation
     def design(self, workspace_root: Path, *, design: dict[str, object], study_id: str | None = None,

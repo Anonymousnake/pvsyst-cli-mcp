@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from pvsyst_auto.domain import NativeComponentSnapshot, NativeField
-from pvsyst_auto.native import catalog
+from pvsyst_auto.native import catalog, variant
 from pvsyst_auto.native.codecs import decode_component, decode_sfi_csv
 from pvsyst_auto.native.pvobject import PVField, PVObject, parse_pvobjects
 
@@ -185,7 +185,18 @@ class CatalogTests(unittest.TestCase):
             work, library = Path(tmp).resolve(), Path(other).resolve()
             panel, inverter, copy = work / "ComposPV/PVModules/a.pan", library / "b.OND", library / "copy.PAN"
             panel.parent.mkdir(parents=True)
-            pan = catalog.build_pan_text("LR-580", "Longi", 580, 51.5, 14.1, 43.3, 13.4, 2.278, 1.134)
+            plate = ("LR-580", "Longi", 580, 51.5, 14.1, 43.3, 13.4, 2.278, 1.134)
+            pan = catalog.build_pan_text(*plate)
+            iam = variant.single(variant.lines(pan.encode()), "pvIAM")
+            self.assertIn("IAMMode=FresnelAR", iam)
+            self.assertIn("Point_9=90.0,0.00000", iam)
+            plain = catalog.build_pan_text(*plate, iam_mode="Fresnel")
+            self.assertIn("IAMMode=FresnelSmooth", plain)
+            self.assertIn("Point_4=60.0,0.94763", plain)
+            self.assertRaises(ValueError, catalog.build_pan_text, *plate, iam_mode="unknown")
+            for points in ([[0, 1], [0, 0.8], [90, 0]], [[1, 1], [90, 0]], [[0, 1], [80, 0]],
+                           [[0, 1.1], [90, 0]], [[0, 1], [90, float("nan")]], [[0, 1], [90]]):
+                self.assertRaises(ValueError, catalog.build_pan_text, *plate, iam_profile=points)
             ond = catalog.build_ond_text("SG250", "Sun", 250, vmin_mppt_v=500, vmax_mppt_v=1200, vmax_abs_v=1500,
                                          imax_mppt_a=30, isc_max_mppt_a=45, mppt_count=12)
             values = dict(line.strip().split("=", 1) for line in pan.splitlines() if "=" in line)
@@ -199,6 +210,7 @@ class CatalogTests(unittest.TestCase):
             inverter.write_text(ond.replace("Model=", "End of series=0\n    Model="), encoding="utf-8")
             (work / "broken.OND").write_bytes(b"PVObject_=pvGInverter\nModel=SG250")
             pv, inv = (SimpleNamespace(**catalog.inspect_component_file(file)) for file in (panel, inverter))
+            self.assertEqual(pv.warnings, [])
             self.assertEqual((pv.length_m, pv.cells_series, pv.temp_coeff_voc_pct_per_c), (2.278, 72, -0.26))
             self.assertEqual((inv.imax_mppt_a, inv.imax_total_a, inv.terminals_per_mppt, inv.warnings), (30, 360, 2, []))
             module, = catalog.search_catalog(work, "components", query="LONGI 580", extra_roots=[library])

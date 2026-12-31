@@ -17,6 +17,10 @@ from .schemas import InvalidObject, decode_object
 
 SERVER_INSTRUCTIONS = (
     "先用 pv_catalog 查本机设备与气象（kind=sites），或用 pv_inspect 读取工作区文件。"
+    '未找到组件或逆变器型号时，若能联网，先搜索厂家官方规格书（datasheet），'
+    '提取铭牌电性能和尺寸，再用 pv_component(action="create") 创建 .PAN 或 .OND。'
+    "无法联网或找不到官方规格书时，向用户索取规格书或铭牌参数，或与用户改选本机相近型号。"
+    "向用户说明自建模型中的拟合值和默认值，以及它与厂家官方 .PAN 或 .OND 的区别。"
     "只补问计算仍缺少的物理参数。可采用明确的工程假设，直接调用 pv_design 或 pv_compare。"
     "必须向用户分清 provenance 中的资料事实 facts、工程假设 assumptions、系统默认 defaults，"
     "并单独说明 unverified_items 中的待核实风险。"

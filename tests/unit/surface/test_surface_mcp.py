@@ -39,7 +39,8 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(client.server_info.version, expected_version)
             self.assertEqual(client.instructions, SERVER_INSTRUCTIONS)
             for term in ("pv_catalog", "pv_inspect", "pv_design", "pv_compare", "provenance",
-                         "facts", "assumptions", "defaults", "unverified_items"):
+                         "facts", "assumptions", "defaults", "unverified_items", "厂家官方规格书",
+                         'pv_component(action="create")', "无法联网"):
                 self.assertIn(term, SERVER_INSTRUCTIONS)
             listing = await client.list_tools()
         wire = listing.model_dump_json(by_alias=True, exclude_none=True).encode("utf-8")

@@ -31,10 +31,12 @@ class Operation:
 OPERATIONS = (
     Operation("pv_status", "status", schemas.Status, "Check local runtime and native capabilities."),
     Operation("pv_catalog", "catalog", schemas.Catalog,
-              "Search local equipment, sites and weather, projects or variants. Use sites for weather."),
+              "Search local equipment, sites (weather), projects or variants. For missing models, "
+              'check the official datasheet and use pv_component(action="create").'),
     Operation("pv_inspect", "inspect_files", schemas.Inspect, "Read project files and identify physical inputs and gaps."),
     Operation("pv_component", "component", schemas.Component,
-              "Inspect a PAN or OND file, or create one from nameplate values."),
+              "Inspect a PAN or OND, or create an estimated model from nameplate values. "
+              "PAN accepts iam_mode (FresnelAR or Fresnel) or iam_profile (2-9 [degrees, factor] pairs)."),
     Operation("pv_design", "design", schemas.Design,
               "Simulate a ground or roof design. Supply base_run to revise a previous run, or preview_only to check inputs."),
     Operation("pv_compare", "compare", schemas.Compare,

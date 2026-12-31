@@ -582,12 +582,72 @@ def _silicon_parameters(cells_in_series, cells_in_parallel, bifaciality, voc_coe
             raise ValueError("Voc and Pmax temperature coefficients must be negative and finite")
 
 
+# PVsyst 8.1 calls the uncoated glass model FresnelSmooth.
+_IAM_ANGLES = (0, 30, 50, 60, 70, 75, 80, 85, 90)
+_IAM_FACTORS = {
+    "FresnelAR": (1, 0.99896, 0.98727, 0.96252, 0.89160, 0.81433, 0.67885, 0.43754, 0),
+    "Fresnel": (1, 0.99835, 0.98106, 0.94763, 0.86159, 0.77590, 0.63572, 0.40195, 0),
+}
+
+
+def _iam_points(profile):
+    """PVsyst reserves nine slots, with NPtsEff selecting the active points."""
+    if not isinstance(profile, (list, tuple)) or not 2 <= len(profile) <= 9:
+        raise ValueError("iam_profile requires 2 to 9 [angle_deg, factor] pairs")
+    points = []
+    previous = -1
+    for pair in profile:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            raise ValueError("expected an iam_profile [angle_deg, factor] pair")
+        angle, factor = pair
+        if type(angle) not in (int, float) or not 0 <= angle <= 90 or angle <= previous:
+            raise ValueError("iam_profile angles must increase strictly from 0 to 90 degrees")
+        if type(factor) not in (int, float) or not 0 <= factor <= 1:
+            raise ValueError("iam_profile factors must be in [0, 1]")
+        points.append(f"{angle},{factor}")
+        previous = angle
+    if profile[0][0] != 0 or previous != 90:
+        raise ValueError("iam_profile must include 0 and 90 degrees")
+    return points
+
+
+def _iam_block(mode, profile):
+    if type(mode) is not str or mode not in _IAM_FACTORS:
+        raise ValueError("iam_mode must be FresnelAR or Fresnel")
+    if profile is None:
+        points = [f"{angle:.1f},{factor:.5f}" for angle, factor in zip(_IAM_ANGLES, _IAM_FACTORS[mode])]
+        settings = f"""IAMMode={"FresnelSmooth" if mode == "Fresnel" else mode}
+    N_Glass=1.526
+    N_EVA=1.490
+    N_ARCoating=1.290
+    DGlass=4.00
+    DArCoating=0.100"""
+    else:
+        points = _iam_points(profile)
+        settings = "IAMMode=UserProfile"
+    slots = points + ["0,0"] * (9 - len(points))
+    rows = "\n".join(f"      Point_{i}={point}" for i, point in enumerate(slots, 1))
+    return f"""  PVObject_IAM=pvIAM
+    Flags=$00
+    {settings}
+    IAMProfile=TCubicProfile
+      NPtsMax=9
+      NPtsEff={len(points)}
+      LastCompile=$B18D
+      Mode=3
+{rows}
+    End of TCubicProfile
+  End of PVObject pvIAM"""
+
+
 def build_pan_text(model: str, manufacturer: str, pmax_w: float, voc_v: float, isc_a: float,
                    vmp_v: float, imp_a: float, length_m: float, width_m: float, *,
                    cells_in_series: int = 72, temp_coeff_voc_pct_per_c: float = -0.26,
                    temp_coeff_isc_pct_per_c: float = 0.045, temp_coeff_pmax_pct_per_c: float = -0.30,
-                   vmax_iec_v: float = 1500.0, bifaciality: float = 0.0, cells_in_parallel: int = 1) -> str:
-    """Generate a mono-silicon PAN. Resistances and temperature response are fitted estimates."""
+                   vmax_iec_v: float = 1500.0, bifaciality: float = 0.0, cells_in_parallel: int = 1,
+                   iam_mode: str = "FresnelAR", iam_profile: list[list[float] | tuple[float, float]] | None = None) -> str:
+    """Fit a mono-silicon PAN. Explicit IAM points override the selected glass curve."""
+    iam = _iam_block(iam_mode, iam_profile)
     _positive(pmax_w=pmax_w, voc_v=voc_v, isc_a=isc_a, vmp_v=vmp_v, imp_a=imp_a,
               length_m=length_m, width_m=width_m, vmax_iec_v=vmax_iec_v, mu_isc=temp_coeff_isc_pct_per_c)
     _silicon_parameters(cells_in_series, cells_in_parallel, bifaciality,
@@ -631,13 +691,13 @@ def build_pan_text(model: str, manufacturer: str, pmax_w: float, voc_v: float, i
   MuISC={mu_isc * 1000:.12g}
   muVocSpec={mu_voc:.12g}
   muPmpReq={temp_coeff_pmax_pct_per_c:.12g}
-  mPmpp={temp_coeff_pmax_pct_per_c:.12g}
   RShunt={shunt:.12g}
   Rp_0={4 * shunt:.12g}
   Rp_Exp=5.5
   RSerie={series:.12g}
   Gamma={gamma:.12g}
   muGamma={mu_gamma:.12g}
+{iam}
 End of PVObject pvModule
 """
 

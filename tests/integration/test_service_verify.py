@@ -9,6 +9,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from pvsyst_auto.bootstrap import OfflineProvider, build_service
+from pvsyst_auto.native.codecs import decode_component
 from tests.support import plant
 from tests.support.offline_engine import OfflineEngine
 
@@ -39,12 +40,27 @@ class OfflineServiceTests(unittest.TestCase):
                                       vmax_mppt_v=950, vmax_abs_v=1100, imax_mppt_a=40))
         created = service.component(root, **request)
         self.assertEqual(created["path"], "devices/Grid.OND")
+        self.assertIn("效率曲线", created["unverified_items"][0])
+        self.assertEqual(created["provenance"]["defaults"][0]["parameter"], "efficiency_curve")
         self.assertEqual(service.component(root, **request)["errors"][0]["code"], "already_exists")
         found = service.component(root, action="inspect", kind="PAN", source="Mono361")
         self.assertEqual(found["pmax_w"], 361)
         self.assertEqual(service.catalog(root, source="pvsyst_user", query="Mono")["total"], 1)
         page = service.catalog(root, limit=1, offset=1)
         self.assertEqual((page["total"], page["entries"][0]["model"]), (2, "Mono361"))
+        missing = service.catalog(root, kind="modules", query="NonExistentModel999")
+        self.assertEqual((missing["total"], missing["entries"]), (0, []))
+        self.assertIn('pv_component(action="create")', missing["hint"])
+        self.assertNotIn("hint", service.catalog(root, kind="sites"))
+        plate = dict(model="Custom580", manufacturer="Demo", pmax_w=580, voc_v=51.5, isc_a=14.1,
+                     vmp_v=43.3, imp_a=13.4, length_m=2.278, width_m=1.134, iam_profile=[[0, 1], [65, 0.91], [90, 0]])
+        panel = service.component(root, action="create", kind="PAN", nameplate=plate)
+        self.assertIn("显式输入", panel["unverified_items"][0])
+        self.assertIn("iam_profile", {p["parameter"] for p in panel["provenance"]["assumptions"]})
+        self.assertEqual([p["parameter"] for p in panel["provenance"]["defaults"]], ["single_diode"])
+        decoded = decode_component((root / panel["path"]).read_bytes(), kind="PAN")
+        fields = {f.key: f.raw for f in decoded.fields}
+        self.assertEqual((fields["IAMMode"], fields["NPtsEff"], fields["Point_2"]), ("UserProfile", "3", "65,0.91"))
         (root / "site.SIT").write_bytes(b"PVObject_=pvSite\nSite=Mesa\nTimeZone=-7\nEnd of PVObject pvSite\n")
         (root / "table.csv").write_text("name,value\nA,2\n")
         (root / "data.json").write_text(json.dumps({"note": "b" * 64}))
