@@ -8,7 +8,8 @@ from ..domain import EvidenceLedger, TariffBand, require
 from .settlement import RatePeriod, TariffSchedule
 
 
-_TERMS = ("tariff", "settlement_boundary", "settlement_deduction")
+SETTLEMENT_CLAUSES = (("settlement_boundary", "E_Grid"), ("settlement_deduction", "included"))
+_TERMS = ("tariff", *(field for field, _ in SETTLEMENT_CLAUSES))
 
 
 def resolved(ledger, fields):
@@ -52,21 +53,24 @@ def _hourly_rates(bands):
     return rates
 
 
-def _rates(tariffs: tuple[TariffBand, ...], account: str):
-    # Keep every citation on the ledger, but price each identical band once.
-    tariffs = tuple(dict.fromkeys(tariffs))
-    currencies = {band.currency for band in tariffs}
-    require(len(currencies) == 1, "missing or mixed tariff currency")
-    require(all(band.account.casefold() == account for band in tariffs), "tariff account mismatch")
+def directional_rates(tariffs: tuple[TariffBand, ...], direction: str):
+    """Validate the full settlement calendar independently for each direction."""
+    tariffs = tuple(dict.fromkeys(band for band in tariffs if band.direction == direction))
     rates = {}
     for month in range(1, 13):
         monthly = [band for band in tariffs if not band.months or month in band.months]
         for day in ("weekday", "weekend"):
-            daily = [band for band in monthly if band.day_type in ("all", day)]
-            buy = _hourly_rates(band for band in daily if band.direction == "import")
-            sell = _hourly_rates(band for band in daily if band.direction == "export")
-            rates[month, day] = tuple(zip(buy, sell, strict=True))
-    return currencies.pop(), rates
+            rates[month, day] = _hourly_rates(band for band in monthly if band.day_type in ("all", day))
+    return rates
+
+
+def _rates(tariffs: tuple[TariffBand, ...], account: str):
+    currencies = {band.currency for band in tariffs}
+    require(len(currencies) == 1, "missing or mixed tariff currency")
+    require(all(band.account.casefold() == account for band in tariffs), "tariff account mismatch")
+    buy = directional_rates(tariffs, "import")
+    sell = directional_rates(tariffs, "export")
+    return currencies.pop(), {key: tuple(zip(buy[key], sell[key], strict=True)) for key in buy}
 
 
 def _periods(rates, base):
@@ -88,7 +92,7 @@ def bound_schedule(ledger: EvidenceLedger, *, utc_offset_minutes: int) -> Tariff
         facts = resolved(ledger, _TERMS)
         axes = {fact.context[-1] for fact in facts if fact.field != "tariff"}
         clauses = {(fact.field, fact.normalized) for fact in facts if fact.field != "tariff"}
-        if len(axes) != 1 or clauses != {("settlement_boundary", "E_Grid"), ("settlement_deduction", "included")}:
+        if len(axes) != 1 or clauses != set(SETTLEMENT_CLAUSES):
             return None
         account, _ = axes.pop()
         currency, rates = _rates(ledger.tariffs, account)

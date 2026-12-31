@@ -26,19 +26,24 @@ def _date(value, field):
     return parsed
 
 
+def investment_column(fact, scope, candidates):
+    """Resolve a shared or option-specific investment term before merging offers."""
+    column = fact.model_column
+    if column.startswith("candidate="):
+        candidate = column.removeprefix("candidate=")
+        require(candidate in candidates and fact.field in _OFFER, f"unsupported {fact.field} scope: {column}")
+        return candidate
+    require(column in ("project", scope, fact.field), f"unsupported {fact.field} scope: {column}")
+    require(fact.field not in ("incremental_cost", "incremental_opex"), f"identify the option for {fact.field}")
+    return None
+
+
 def _terms(ledger, candidates):
     shared = {}
     offers = {key: {} for key in candidates}
     for fact in resolved(ledger, _SHARED + _OFFER):
-        column = fact.model_column
-        target = shared
-        if column.startswith("candidate="):
-            candidate = column.removeprefix("candidate=")
-            require(candidate in offers and fact.field in _OFFER, f"unsupported {fact.field} scope: {column}")
-            target = offers[candidate]
-        else:
-            require(column in ("project", ledger.scope, fact.field), f"unsupported {fact.field} scope: {column}")
-            require(fact.field not in ("incremental_cost", "incremental_opex"), f"identify the option for {fact.field}")
+        candidate = investment_column(fact, ledger.scope, offers)
+        target = shared if candidate is None else offers[candidate]
         require(target.setdefault(fact.field, fact.normalized) == fact.normalized, f"disputed {fact.field}")
     for field in _SHARED:
         require(field in shared, f"supply {field}")

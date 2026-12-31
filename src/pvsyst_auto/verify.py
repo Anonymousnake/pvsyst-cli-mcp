@@ -374,12 +374,16 @@ def _component_choice(inspection, option, role, purpose):
     return models.pop(), digests
 
 
+def component_matches(packet, inventory, option, kind, role, purpose):
+    model, digests = _component_choice(packet, option, role, purpose)
+    return {item.sha256: item for item in inventory if item.kind == kind and item.model == model
+            and (not digests or item.sha256 in digests)}
+
+
 def component_pair(packet, inventory, option, *, purpose):
     selected = []
     for kind, role in (("PAN", "module"), ("OND", "inverter")):
-        model, digests = _component_choice(packet, option, role, purpose)
-        matches = {item.sha256: item for item in inventory if item.kind == kind and item.model == model
-                   and (not digests or item.sha256 in digests)}
+        matches = component_matches(packet, inventory, option, kind, role, purpose)
         domain.require(len(matches) == 1,
                        f"{option or 'field'}: supply one unambiguous {kind} matching the cited {role} model")
         selected.append(next(iter(matches.values())))

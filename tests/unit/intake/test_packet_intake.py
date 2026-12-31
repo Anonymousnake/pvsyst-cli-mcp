@@ -442,3 +442,45 @@ class ReconstructionTests(unittest.TestCase):
         bad = dict(sub, claims=[dict(sub["claims"][0], at=[dict(block=by_name["勘测记录.txt"]["block"], quote="South")])])
         with self.assertRaisesRegex(ValueError, "uncovered '几何与原点'"):
             bind_submission(read, bad)
+
+    def test_missing_inputs_collect_independent_documents_and_survey(self):
+        from pvsyst_auto.service import collect_missing_inputs
+
+        empty = collect_missing_inputs(family="ci_roof", purpose="as_built")
+        asks = {row["key"]: row["ask_user"] for row in empty}
+        self.assertEqual(list(asks), sorted(("study_scope", "module_pan", "inverter_ond", "station", "weather",
+                                            "wiring", "geometry", "total_quantity", "grid_permit", "owner_grant",
+                                            "roof_authority")))
+        self.assertIn("installed", asks["wiring"])
+        self.assertIn("module_length_m", asks["geometry"])
+        read = inspect_documents("P", (*machine(), source("note.txt", "pending"), source("bad.xlsx", "invalid")))
+        keys = {row["key"] for row in collect_missing_inputs(read, purpose="as_built")}
+        self.assertTrue({"document_binding", "extraction_gap", "total_quantity", "owner_grant"} <= keys)
+        self.assertFalse(keys & {"station", "weather", "wiring", "load", "tariff", "roof_authority"})
+
+    def test_investment_questions_preserve_zero_reference_and_registry_hints(self):
+        from pvsyst_auto.service import collect_missing_inputs
+
+        sub = submission()
+        sub["claims"][0]["body"].update(candidates=["A", "B"], reference_candidate="A", objective="incremental_npv",
+                                        uses=["launch", "compare"])
+        for field in ("incremental_cost", "incremental_opex"):
+            body = dict(kind="datum", field=field, scope="commercial", subject="P", condition="declared", value=0)
+            sub["claims"].append(dict(id=field, option="A", instrument="commercial", at=[dict(block=3)], body=body))
+        bound = bind_submission(packet(), sub)
+        rows = collect_missing_inputs(bound, comparison=True, candidate_ids=("B", "A"), budget=1)
+        index = {(r["key"], r.get("candidate_id")): r for r in rows}
+        self.assertEqual(len(index), len(rows))
+        for field in ("import_rate", "grid_permit", "owner_grant", "candidate"):
+            self.assertNotIn((field, None), index)
+        for field in ("export_rate", "settlement_boundary", "discount_rate", "valuation_date", "study_years"):
+            self.assertNotIn("launch", index[field, None]["required_for"])
+        self.assertIn("role=owner, scope=commercial", index["study_years", None]["ask_user"])
+        self.assertEqual(index["start_budget", None]["required_for"], ("compare", "recommend"))
+        for field in ("offer", "currency", "capital_cost", "annual_opex", "issue_date", "valid_until", "offer_status"):
+            self.assertNotIn((field, "A"), index)
+            self.assertIn((field, "B"), index)
+        self.assertIn(("degradation", "A"), index)
+        sub["claims"][-1]["body"]["unit"] = "USD"
+        with self.assertRaisesRegex(ValueError, 'incompatible_units.*role=commercial.*unit="currency/year"'):
+            bind_submission(packet(), sub)
