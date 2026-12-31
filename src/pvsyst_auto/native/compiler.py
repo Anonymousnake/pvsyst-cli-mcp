@@ -1,16 +1,18 @@
-"""PVsyst 8.1 fixed planes, physical inverter circuits and explicit survey tables."""
+"""Compile bound PVsyst 8.1 field geometry, equipment and electrical circuits."""
 
-from collections import Counter, defaultdict
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
-from itertools import groupby
 import json
-import re
 
+from .. import domain
 from ..domain import Dependency, OutputContract, canonical_bytes, require
+from . import effects as native_effects
+from .circuit import render_circuit
 from .materialize import digest, materialization_digest
 from .outputs import emit_sfi
+from .scene import _angle, horizon_rows, orientation_map, render_scene, verify_detailed_scene
 from .variant import _check_limit, _orientations, blocks, count, lines, number, own_fields, single, value
 
 
@@ -22,15 +24,11 @@ def _nested(rows, indent):
     return [" " * indent + row for row in rows]
 
 
-def _angle(degrees):
-    exact = Decimal(str(degrees))
-    return f"{exact:.6f}" if exact == exact.quantize(Decimal("0.000001")) else f"{exact:f}"
-
-
-def _project(site):
+def _project(site, effects):
+    albedo = native_effects.project_albedo(effects)
     return _encoded(["PVObject_=pvProject", "  Comment=Fixed field", "  Version=8.1.7", "  Flags=$00080010",
                      "MeteoFileName=Station.MET", "PVObject_SitePrj=pvSite", *_nested(site, 2),
-                     "End of PVObject pvSite", "Albedo=" + "0.200," * 12, "DesignTempMin=-10", "TempOper=50",
+                     "End of PVObject pvSite", albedo, "DesignTempMin=-10", "TempOper=50",
                      "TempOperMin=20", "TempOperMax=60", "LimOverloadLoss=3.00", "DiscrOrientDiff=6.00",
                      "SpreadMaxDiff=3.00", "MaxSystem_ShdRatio=1.50", "RegionMeteo=1", "CorrAlttemp=-0.0055",
                      "SiteMeteoMaxDistForList=10", "TranspositionAlgorithm=CircSolSeparate", "ACLossesRef=STC",
@@ -53,139 +51,65 @@ def _meteo(met, station, weather):
             *_nested(site, 6), "    End of PVObject pvSite", "  End of PVObject pvMeteo"]
 
 
-def _layouts(model):
-    assignments = defaultdict(lambda: defaultdict(list))
-    for string in model.spec.wiring.topology.strings:
-        assignments[string.inverter_id][string.mppt].append(string)
-    for device in model.inverters:
-        ports = assignments[device.inverter_id]
-        require(sorted(ports) == list(range(1, len(ports) + 1)), "cannot renumber sparse physical MPPTs")
-        layout = []
-        for index in sorted(ports):
-            group = ports[index]
-            types = {(item.plane_id, item.module_model, item.module_count) for item in group}
-            require(len(types) == 1, "mixed parallel strings on a physical MPPT")
-            layout.append((types.pop(), len(group)))
-        yield device.mppt_count, tuple(layout)
+def _bifacial_rows(spec: domain.ResolvedBifacial):
+    child = "Tracker" if spec.model == "Trackers2D" else "Shed"
+    kind = f"pvBiFacial{child}s"
+    return ("PVObject_Bifacial=pvBiFacial", "  Flags=$00", f"  BifacialModel={spec.model}",
+            f"  ParamOrigin={spec.param_origin}", f"  GroundAlbedo={spec.ground_albedo:.3f}",
+            f"  BiFacialityFactor={spec.bifaciality_factor:.3f}", f"  RearShdFactor={spec.rear_shading_factor:.3f}",
+            f"  MismatchLossFactor={spec.mismatch_loss_factor:.3f}", f"  PVObject_BiFacial{child}Model={kind}",
+            "    Flags=$00", f"    HeightGr={spec.height_above_ground_m:.3f}", "    PitchUser=-1.000",
+            "    NShedsUser=-1", "    ShedPitchComesFromUser=False", f"  End of PVObject {kind}",
+            "End of PVObject pvBiFacial")
 
 
-def _branch(identifier, parallel, repeat, direct):
-    identity = [f"SubArrayId={identifier}", f"SubArrayName=Field {identifier}"]
-    leaf = ["StringNode Start;", f"  NElements={parallel}", *_nested(identity, 2), "StringNode End;"]
-    if direct:
-        return leaf
-    return ["MPPTNode Start;", f"  NElements={repeat}", *_nested(identity, 2), "  Children=Start",
-            *_nested(leaf, 4), "  Children=End", "MPPTNode End;"]
+def _orientation(index, field, orientation=None):
+    pair = orientation.pair if orientation else None
+    track = orientation.mount.tracking if orientation else None
+    rows = ["PVObject_=pvDomeOrient" if pair else "PVObject_=pvOrient", f"  Comment=Field {index}",
+            "  Version=8.1.7", "  Flags=$00", f"  NoOrient={index}"]
+    if track:
+        rows.extend(["  FieldType=TrackHorizNSAxis", f"  AxisAzim={_angle(track.axis_azimuth_deg)}",
+                     f"  MinPhi={_angle(track.min_phi_deg)}", f"  MaxPhi={_angle(track.max_phi_deg)}",
+                     f"  CentralGap={track.central_gap_m:.2f}", f"  PitchSlope={track.pitch_slope_deg:.1f}",
+                     f"  UsesBacktracking={track.backtracking}", "  PartialSystemNoRefField=-1",
+                     "  PartialSystemNoSubField=1", "  PartialSystemMode=psmUserAll", "  PartialSystemInclObj=True",
+                     "  UsesIrradOptimiz=False", "  UsesWindStow=False", "  WindStowSpeed=12.000",
+                     "  WindStowPosition=0.000", f"  Pitch={field.pitch_m:.3f}",
+                     f"  CollectorWidth={orientation.chord:.3f}", "  InactiveBandWidth1=0.000",
+                     "  InactiveBandWidth2=0.000"])
+    else:
+        back = pair is not None and index > pair
+        kind = ("DomeBackfaces" if back else "Dome") if pair else "FixedPlane"
+        azimuth = -field.azimuth_deg if back else field.azimuth_deg
+        rows.extend([f"  FieldType={kind}", f"  FieldTilt={_angle(field.tilt_deg)}",
+                     f"  FieldAzim={_angle(azimuth)}", "  BaseSlope=0.0"])
+    rows.extend(("  UsesTiltAver=False", "  UsesAzimAver=False", "  UsesSlopeAver=False", "  BTNoTrackers=-1,-1,"))
+    if pair:
+        rows.extend((f"  NoPairOrient={pair}", f"  IsMainOrient={index < pair}"))
+    if orientation and orientation.bifacial:
+        rows.extend(_nested(_bifacial_rows(orientation.bifacial), 2))
+    rows.append("End of TDomeOrientGroup" if pair else "End of TOrientGroup")
+    return rows
 
 
-def _circuit(nodes):
-    return ["  PVObject_SystemCircuit=pvCircuit", "    Version=8.1.7", "    Flags=$00", "    PaperOrient=poPortrait",
-            "    ShowLegend=True", "    BaseNode=Start", "      InjectionPointNode Start;", "        NElements=1",
-            "        Children=Start", *_nested(nodes, 10), "        Children=End",
-            "      InjectionPointNode End;", "    BaseNode=End",
-            "  End of PVObject pvCircuit"]
-
-
-def _array(model, rating, panel):
-    orientations = {plane.plane_id: index for index, plane in enumerate(model.spec.planes, 1)}
-    losses = {item.kind: Decimal(str(item.fraction)) for item in model.losses}
-    nodes, arrays = [], []
-    start = 1
-    iam = single(lines(panel), "pvIAM")
-    for (ports, layout), devices in groupby(_layouts(model)):
-        quantity = sum(1 for _ in devices)
-        trackers = Counter(key for key, parallel in layout)
-        identifiers = {key: index for index, key in enumerate(trackers, start)}
-        shared = len(identifiers) > 1
-        parent = 0 if shared else start
-        nodes.extend(["InverterNode Start;", f"  NElements={quantity}", f"  SubArrayId={parent}",
-                      f"  SubArrayName=Field {parent}", "  Children=Start"])
-        for (key, parallel), repeats in groupby(layout):
-            branch = _branch(identifiers[key], parallel, sum(1 for _ in repeats), ports == 1)
-            nodes.extend(_nested(branch, 4))
-        nodes.extend(["  Children=End", "InverterNode End;"])
-        for key, identifier in identifiers.items():
-            plane, module, series = key
-            orientation = orientations[plane]
-            strings = quantity * sum(size for kind, size in layout if kind == key)
-            channels = 1 if ports == 1 else quantity * trackers[key]
-            arrays.extend(_subarray(identifier, orientation, series, strings, quantity, channels,
-                                    start if shared else -1, rating / ports, losses, iam))
-        start += len(identifiers)
-    return ["  PVObject_PVMainArray=pvMainArray", "    Flags=$00100400", "  Flags2=$082A", "  UFactor=20.0",
-            "  Alpha=0.9", "  UFAverEffic=18.4", "  MVNbTransfos=1", "  UseSpectralCorr=False",
-            *_circuit(nodes), "  SubArrays=Start", *arrays, "  EndTags", "  End of PVObject pvMainArray"]
-
-
-def _subarray(identifier, orientation, series, strings, devices, channels, sharing, rating, losses, iam):
-    flags = "$001A0402" if sharing >= 0 else "$001A0002"
-    mismatch = losses["mismatch"] * 100
-    wiring = losses["dc_wiring"] * 100
-    return ["    PVObject_=pvSubArray", f"      Comment=Field {identifier}",
-            "      Version=8.1.7", f"      Flags={flags}", "      Flags2=$0020", f"      SubArrayId={identifier}",
-            "      PVModule=Panel.PAN", "      GInverter=Grid.OND", f"      NModSerie={series}",
-            f"      NStringCh={strings}", f"      NStrOrient1={strings}", f"      NoOrientation={orientation}",
-            f"      NInverter={devices}", f"      NInvMPPT={channels}", "      SEIsHeterogeneousString=False,",
-            f"      PowerSharingInverterId={sharing}", f"      PNomAC_InMPPT={rating:.6f}", "      PQualityModU=0.00",
-            "      PQualityModI=0.00", "      PQualityModP=0.00", f"      PMismMPP={mismatch:f}",
-            "      PMismUFixe=2.50", "      LIDLoss=0.00", "      LightSoaking=0.00", "      RSCablageCh=0.000",
-            f"      RSCablagePC={wiring:f}", "      VDiodeSerie=0.00", "      PVObject_IAM=pvIAM",
-            *_nested(iam, 8), "      End of PVObject pvIAM",
-            "      WiringResistance=TWiringResistance", "        TypeLayout=1", "        TypeMetal=1",
-            "        NGroupS=1", "        NGroupP=1", "        NChamp=1", "        Resistivity=18.800",
-            f"        TargetLoss={losses['dc_wiring']:f}", "        NoSect=1,1,1,", "      EndTags",
-            "      ACWireNoSect=0", "      ACWireLength=0.0", "    End of PVObject pvSubArray"]
-
-
-def _table(index, orientation, origin, field, panel):
-    point = ",".join(f"{coordinate:.6f}" for coordinate in origin)
-    return [f"      PVObject_{index}=pvShdArrayTable", "        Version=8.1.7", "        Flags=$02200024",
-            f"        NoObjCreated={index + 1}", "        NPElemRes=10", "        ColorTechn=$00FF0000",
-            "        ColorSurf=$00FF9999", "        ColorBord=$00505050", f"        DOrigine={point}",
-            f"        DInclin={_angle(field.tilt_deg)}", "        BaseSlope=0.000000", f"        DAzimut={_angle(field.azimuth_deg)}",
-            "        Source=osPVCollada", "      NElemChamps=1", f"      NoOrient={orientation}",
-            f"      PanneauPVName={panel};{field.module_width_m:.15g};{field.module_length_m:.15g}",
-            "      ModSpacingX=0.000", "      ModSpacingY=0.000", f"      NModInHeight={field.rows}",
-            f"      NModInWidth={field.columns}", "      ModuleOrient=moPortrait",
-            f"        LongShed={field.columns * field.module_width_m:.6f}",
-            f"        LargShed={field.rows * field.module_length_m:.6f}", "        Cadre=0.000000,0.000000,0.000000,0.000000,",
-            "      TypeOrigine=1", "      End of PVObject pvShdArrayTable"]
-
-
-def _scene(groups, fields, panel):
-    require(re.fullmatch(r"[\w. -]+", panel), "invalid scene component name")
-    tables, objects = [], []
-    for orientation, (origins, field) in enumerate(zip(groups, fields, strict=True), 1):
-        for origin in origins:
-            tables.extend(_table(len(objects) + 1, orientation, origin, field, panel))
-            objects.append(str(len(objects) + 2))
-    return ["  PVObject_Ombrage=pvShading", "    Comment=Survey", "    Flags=$20000100", "    Precision=1",
-            "    FracOmbreMod=1.000", "    FracOmbreThin=0.400", "    DisplayedRef=refGeographical",
-            f"    ListeObjets, list of={len(objects)} TShdObject", *tables, "    End of ListeObjets",
-            "    ObjectsGroups, list of=1 TGroupeObjetsOmbrage", "      ObjectsGroup=1",
-            "        PVObject_=pvShdObjectGroup", "          Comment=Survey", "          Version=8.1.7",
-            "          Flags=$00", f"          Objects={','.join(objects)},", "        End of PVObject pvShdObjectGroup",
-            "    End of List ObjectsGroups", "  End of PVObject pvShading"]
-
-
-def _orientation(index, field):
-    return ["    PVObject_=pvOrient", f"      Comment=Field {index}", "      Version=8.1.7", "      Flags=$00",
-            f"    NoOrient={index}", "    FieldType=FixedPlane", f"    FieldTilt={_angle(field.tilt_deg)}",
-            f"    FieldAzim={_angle(field.azimuth_deg)}", "    BaseSlope=0.0", "    UsesTiltAver=False",
-            "    UsesAzimAver=False", "    UsesSlopeAver=False", "    BTNoTrackers=-1,-1,", "    End of TOrientGroup"]
-
-
-def _variant(site, meteo, fields, array, scene, limit):
-    orientations = [row for index, field in enumerate(fields, 1) for row in _orientation(index, field)]
+def _variant(site, meteo, fields, array, scene, limit, plant):
+    if plant:
+        orientations = [_orientation(key, fields[orient.mount.plane_id], orient)
+                        for key, orient in orientation_map(plant).items()]
+    else:
+        orientations = [_orientation(i, field) for i, field in enumerate(fields.values(), 1)]
+    horizon = plant.horizon if plant else None
     control = ["    Flags=$00"] if limit is None else ["    Flags=$05000000", f"    PLimGrid={Decimal(str(limit)):f}"]
     return _encoded(["PVObject_=pvVCalcul", "  Comment=Fixed field", "  Version=8.1.7", "  Flags=$00100001",
-                     "  SystemKindCustom=False", "  PRCorrTemp=False", "  PVObject_SiteSimul=pvSite",
-                     *_nested(site, 4), "  End of PVObject pvSite", *meteo,
-                     f"  Orientations, list of={len(fields)} TOrientGroup", *orientations,
-                     "  End of Orientations", "  PerezUsedInSimul=True",
-                     "  TranspositionAlgorithm=CircSolSeparate", "  ACLossesRef=STC", *array,
-                     "  PVObject_System=pvSystem", *control, "    SystemType=Grid", "  End of PVObject pvSystem",
-                     *scene, "End of PVObject pvVCalcul"])
+                     "  SystemKindCustom=False", "  PRCorrTemp=False", "  PVObject_SiteSimul=pvSite", *_nested(site, 4),
+                     "  End of PVObject pvSite", *meteo, *horizon_rows(horizon),
+                     f"  Orientations, list of={len(orientations)} TOrientGroup",
+                     *(row for block in orientations for row in _nested(block, 2)), "  End of Orientations",
+                     "  PerezUsedInSimul=True",
+                     "  TranspositionAlgorithm=CircSolSeparate", "  ACLossesRef=STC", *_nested(array, 2),
+                     "  PVObject_System=pvSystem", *_nested(control, 2), "    SystemType=Grid", "  End of PVObject pvSystem",
+                     *_nested(scene, 2), "End of PVObject pvVCalcul"])
 
 
 def _verify_table(table, point, index, plane, survey, module):
@@ -209,6 +133,9 @@ def verify_scene(variant, scene, model, origins):
     _check_limit(own_fields(single(body, "pvSystem")), model.spec.intent.export_limit_kw)
     rows = single(body, "pvShading")
     require(rows == single(lines(scene), "pvShading"), "saved scene differs from bound SHD")
+    if isinstance(model.spec.intent, domain.DetailedIntent):
+        verify_detailed_scene(model, body, rows)
+        return
     tables = blocks(rows, "pvShdArrayTable")
     planes = model.spec.planes
     groups = (origins,) if len(planes) == 1 else origins
@@ -242,32 +169,81 @@ class Compilation:
         return materialization_digest(self.dependencies)
 
 
-def compile_field(model, field, origins, station, weather, met, sit, panel, inverter, *, parent_variant=None):
+def _component_inputs(model, panel, inverter, components):
+    entries = tuple(components)
+    if not entries:
+        require(panel and inverter, "component inputs required")
+        entries = (("PAN", value(lines(panel), "Model"), panel), ("OND", value(lines(inverter), "Model"), inverter))
+    require(all(type(item) is tuple and len(item) == 3 for item in entries), "invalid component input")
+    kinds = {"PAN": "module", "OND": "inverter"}
+    unique = {}
+    for kind, name, data in entries:
+        require(kind in kinds and type(data) is bytes and value(lines(data), "Model") == name,
+                "invalid component identity")
+        require(unique.setdefault((kind, name), data) == data, "component model identity conflict")
+    expected = {(item.kind, item.model): item.sha256 for item in model.spec.equipment}
+    actual = {(kinds[kind], name): digest(data) for (kind, name), data in unique.items()}
+    require(actual == expected, "component changed after solving")
+    return tuple((kind, name, unique[kind, name]) for kind, name in sorted(unique))
+
+
+def _compile_context(model, field, origins, station, weather, met, sit, panel, inverter, components, parent_variant):
     site = single(lines(sit), "pvSite")
     require(bool(parent_variant) == (model.spec.parent is not None), "missing or unexpected parent variant")
     require(digest(met) == model.spec.intent.weather_sha256, "weather changed after solving")
     require(value(site, "Site") == model.spec.intent.site == station.site, "unrelated site")
     require(len(weather.timestamps_utc) == 8760 and weather.cadence_seconds == 3600, "annual hourly inputs required")
+    components = _component_inputs(model, panel, inverter, components)
     output = OutputContract(digest(met), model.required_observations, "gregorian", weather.timestamps_utc[0],
                             weather.cadence_seconds, len(weather.timestamps_utc), weather.wind_m_s is not None)
-    rating = number(lines(inverter), "PNomConv")
-    require(rating > 0, "invalid nominal inverter power")
-    require({device.mppt_count for device in model.inverters} == {count(lines(inverter), "NbMPPT")},
-            "physical MPPT count differs from OND")
-    fields = (field,) if len(model.spec.planes) == 1 else field
-    groups = (origins,) if len(model.spec.planes) == 1 else origins
+    fields = (field,) if len(model.spec.planes) == 1 and not isinstance(field, tuple) else tuple(field)
+    groups = (origins,) if len(model.spec.planes) == 1 and (not origins or isinstance(origins[0], tuple) and origins[0]
+                                                            and isinstance(origins[0][0], (int, float))) else tuple(origins)
     for plane, survey in zip(model.spec.planes, fields, strict=True):
         citation = model.spec.ledger.cite(plane.geometry_fact_id, "geometry")
         require(canonical_bytes(survey).decode() == citation.normalized, "survey changed after solving")
-    require({item.kind: item.sha256 for item in model.spec.equipment} ==
-            {"module": digest(panel), "inverter": digest(inverter)}, "component changed after solving")
-    limit = model.spec.intent.export_limit_kw
-    scene = _scene(groups, fields, model.spec.wiring.topology.strings[0].module_model)
-    variant = _variant(site, _meteo(met, station, weather), fields, _array(model, rating, panel), scene, limit)
-    verify_scene(variant, _encoded(scene), model, origins)
-    assets = [("PRJ", "Field.PRJ", _project(site)), ("variant", "Field.VC1" if parent_variant else "Field.VC0", variant),
-              ("PAN", "Panel.PAN", panel), ("OND", "Grid.OND", inverter), ("MET", "Station.MET", met),
-              ("SIT", "Station.SIT", sit), ("scene", "Field.SHD", _encoded(scene)), ("SFI", "Field.SFI", emit_sfi(output))]
+    intent = model.spec.intent
+    plant = intent.plant if isinstance(intent, domain.DetailedIntent) else None
+    effects = plant.effects if plant is not None else domain.ResolvedEffects()
+    by_plane = {p.plane_id: f for p, f in zip(model.spec.planes, fields, strict=True)}
+    return site, components, output, by_plane, groups, plant, effects
+
+
+def _component_assets(components):
+    counts = Counter(kind for kind, _, _ in components)
+    indices = Counter()
+    assets, panels, inverters, sizes = [], {}, {}, {}
+    for kind, model, data in components:
+        indices[kind] += 1
+        prefix = "Panel" if kind == "PAN" else "Grid"
+        suffix = "" if counts[kind] == 1 else f"_{indices[kind]}"
+        name = f"{prefix}{suffix}.{kind}"
+        assets.append((kind, name, data))
+        rows = lines(data)
+        if kind == "PAN":
+            panels[model] = name, single(rows, "pvIAM")
+            sizes[model] = float(number(rows, "LargApp")), float(number(rows, "LongApp"))
+        else:
+            inverters[model] = name, count(rows, "NbMPPT"), number(rows, "PNomConv")
+    return assets, panels, inverters, sizes
+
+
+def compile_field(model, field, origins, station, weather, met, sit, panel=None, inverter=None, *,
+                  parent_variant=None, components=()):
+    site, components, output, fields, groups, plant, effects = _compile_context(
+        model, field, origins, station, weather, met, sit, panel, inverter, components, parent_variant)
+    equipment, panels, inverters, sizes = _component_assets(components)
+    module_name = model.spec.wiring.topology.strings[0].module_model
+    scene = render_scene(groups, fields, module_name, plant=plant, components=sizes)
+    array = render_circuit(model, panels, inverters, effects)
+    variant = _variant(site, _meteo(met, station, weather), fields, array, scene, model.spec.intent.export_limit_kw, plant)
+    shading = _encoded(scene)
+    verify_scene(variant, shading, model, origins)
+    assets = [("PRJ", "Field.PRJ", _project(site, effects)),
+              ("variant", "Field.VC1" if parent_variant else "Field.VC0", variant),
+              ("MET", "Station.MET", met), ("SIT", "Station.SIT", sit),
+              ("scene", "Field.SHD", shading), ("SFI", "Field.SFI", emit_sfi(output)),
+              *equipment]
     if parent_variant:
         assets.append(("parent_variant", "Field.VC0", parent_variant))
     dependencies = tuple(Dependency(role, name, digest(data), True) for role, name, data in assets)

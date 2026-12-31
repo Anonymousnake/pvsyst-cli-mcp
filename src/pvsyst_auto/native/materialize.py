@@ -69,6 +69,11 @@ def one(plan: NativeExecutionPlan, role: str) -> Dependency:
     return matches[0]
 
 
+def many(plan: NativeExecutionPlan, role: str) -> tuple[Dependency, ...]:
+    """Return all dependencies for a repeatable component role in stable order."""
+    return tuple(sorted((item for item in plan.dependencies if item.role == role), key=lambda item: item.name.casefold()))
+
+
 def native_text(data: bytes) -> str:
     try:
         return data.decode("utf-8-sig")
