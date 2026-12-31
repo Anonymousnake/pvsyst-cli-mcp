@@ -3,13 +3,10 @@
 from dataclasses import dataclass
 import math
 import sys
-from typing import Literal, get_args
+from typing import Literal
 
-from pvsyst_auto.domain import (
-    ConstraintPolicy, EvidenceLedger, Hold, HoldSet, InstalledWiring, ParentLineage, Plane, ProjectSpec,
-    fingerprint, require,
-)
-from pvsyst_auto.domain.values import HoldCode
+from pvsyst_auto.domain import Plane, require
+from .ground import _fits
 
 
 Polygon = tuple[tuple[float, float], ...]
@@ -113,6 +110,18 @@ def _exclusions(boundary, cutouts, clearance):
     return tuple(exclusions)
 
 
+def _reserve(occupied, across, uphill, step, pitch):
+    """Check a proposed grid cell against its neighbors, including partial overlaps."""
+    require(_finite(across) and _finite(uphill), "invalid roof position")
+    column, row = math.floor(across / step), math.floor(uphill / pitch)
+    for x in range(column - 1, column + 2):
+        for y in range(row - 1, row + 2):
+            for left, front in occupied.get((x, y), ()):
+                require(abs(left - across) >= step - 1e-7 or abs(front - uphill) >= pitch - 1e-7,
+                        "overlapping roof tables or insufficient spacing")
+    occupied.setdefault((column, row), []).append((across, uphill))
+
+
 def plan_roof_layout(
     boundary: Polygon, cutouts: tuple[Polygon, ...], *, plane: Plane, options: RoofOptions,
 ) -> tuple[Quad, ...]:
@@ -141,6 +150,7 @@ def plan_roof_layout(
         raise RoofFitError("no roof modules fit; review dimensions, setbacks and cutouts")
     eave = min(point[1] for point in local)
     quads = []
+    occupied = {}
     for across, uphill, rows, columns, count in blocks:
         require((rows, columns, count) == (1, 1, 1), "expected individual roof modules")
         low = options.eave_height_m + ((uphill - eave) * math.tan(tilt) if flush else 0.0)
@@ -150,6 +160,11 @@ def plan_roof_layout(
             raise RoofFitError("roof section high edge exceeded")
         right = across + options.module_width_m
         back = uphill + depth
+        bounds = ((across, right), (uphill, back))
+        require(_fits(bounds, local, inside=True, setback=options.setback_m),
+                "table crosses roof boundary or setback")
+        require(all(_fits(bounds, hole, inside=False) for hole in exclusions), "table overlaps roof cutout")
+        _reserve(occupied, across, uphill, options.module_width_m + options.column_spacing_m, pitch)
         quads.append((frame.world(across, uphill, low), frame.world(right, uphill, low),
                       frame.world(right, back, high), frame.world(across, back, high)))
     return tuple(quads)
@@ -178,7 +193,7 @@ def _occupied_area(plane, quad):
 def cluster_roof_orientations(
     layouts: tuple[tuple[Plane, tuple[Quad, ...]], ...], *, tolerance_deg: float,
 ) -> tuple[tuple[str, ...], ...]:
-    """Group occupied sections by area-weighted orientation, never by evidence authority."""
+    """Group occupied sections by area-weighted orientation."""
     require(type(layouts) is tuple and layouts, "supply occupied roof sections")
     require(_finite(tolerance_deg) and tolerance_deg >= 0, "provide a finite angular tolerance")
     planes, counts, areas = [], [], []
@@ -199,140 +214,3 @@ def cluster_roof_orientations(
         areas, [0.0] * len(planes), counts, areas, tolerance_deg,
     )
     return tuple(sorted(tuple(sorted(planes[index].plane_id for index in group[0])) for group in groups))
-
-
-def _typed_restriction_holds(ledger, plane_id):
-    holds = []
-    for claim in ledger.active_restrictions:
-        if claim.subject not in (plane_id, ledger.scope):
-            continue
-        if claim.scope not in ("plane", "project"):
-            continue
-        uses = tuple(use for use in claim.prohibited_uses if use in ("launch", "compare", "recommend", "construct", "quote"))
-        if uses:
-            code = claim.code if claim.code in get_args(HoldCode) else "unresolved_conflict"
-            try:
-                hold = Hold(code, plane_id, claim.scope, uses, (claim.claim_id,),
-                            "Resolve the active typed roof restriction.")
-            except ValueError:
-                hold = Hold("unresolved_conflict", plane_id, claim.scope, uses,
-                            (claim.claim_id,), "Resolve the active typed roof restriction.")
-            holds.append(hold)
-    return tuple(holds)
-
-
-def _section_holds(ledger, plane_id, geometry_id, citation):
-    geometry = ledger.cite(geometry_id, "geometry")
-    require(geometry.applicability == plane_id, "cite geometry for the exact roof plane")
-    fact = None
-    if citation in ledger.resolved_ids:
-        fact = ledger.cite(citation, "roof_section", "study_only_authority")
-    remedy = f"Document roof section {plane_id} at geometry revision {geometry.revision}"
-    valid = (fact is not None and fact.applicability == plane_id
-             and fact.revision == geometry.revision)
-    if fact is not None and fact.field == "study_only_authority":
-        valid = valid and fact.fact_id in ledger.authority_ids
-    if not valid:
-        evidence = (geometry.fact_id,) if fact is None else (geometry.fact_id, fact.fact_id)
-        return (Hold("roof_authority_missing", plane_id, "plane",
-                     ("launch", "compare", "recommend", "construct", "quote"), evidence,
-                     remedy + " or cite explicit study-only authority for that plane and revision"),)
-    if fact.field == "roof_section":
-        return _typed_restriction_holds(ledger, plane_id)
-    restrictions = (
-        ("sensitivity_only", ("recommend", "construct", "quote")),
-        ("recommendation_restricted", ("recommend",)),
-        ("construction_restricted", ("construct",)),
-        ("quotation_restricted", ("quote",)),
-    )
-    evidence = tuple(item.fact_id for item in ledger.facts
-                     if item.fact_id in ledger.resolved_ids
-                     and item.field == "geometry" and item.applicability == plane_id
-                     and item.revision == fact.revision
-                     and (not fact.model_column.startswith("candidate=")
-                          or item.model_column == fact.model_column
-                          or not item.model_column.startswith("candidate=")))
-    require(geometry_id in evidence, "study permission belongs to another candidate")
-    typed = tuple(Hold(code, plane_id, "plane", uses, (*evidence, fact.fact_id), remedy)
-                  for code, uses in restrictions)
-    return typed + _typed_restriction_holds(ledger, plane_id)
-
-
-def roof_holds(ledger: EvidenceLedger, planes: tuple[Plane, ...]) -> HoldSet:
-    """Resolve each plane separately and retain all existing restrictions."""
-    require(type(ledger) is EvidenceLedger, "provide the resolved roof ledger")
-    require(type(planes) is tuple and planes and all(type(plane) is Plane for plane in planes),
-            "select the roof planes")
-    require(len({plane.plane_id for plane in planes}) == len(planes), "duplicate roof plane")
-    sections = {(plane.plane_id, plane.geometry_fact_id, plane.roof_authority_id) for plane in planes}
-    resolved = [item for item in ledger.facts if item.fact_id in ledger.resolved_ids]
-    options = {item.model_column for item in resolved if item.field == "candidate"}
-    if options:
-        for study in resolved:
-            if study.field != "study_only_authority" or study.fact_id not in ledger.authority_ids:
-                continue
-            for geometry in resolved:
-                if geometry.field != "geometry" or geometry.applicability != study.applicability:
-                    continue
-                columns = {geometry.model_column, study.model_column}.intersection(options)
-                if len(columns) <= 1 and geometry.revision == study.revision:
-                    sections.add((geometry.applicability, geometry.fact_id, study.fact_id))
-    return ledger.holds | HoldSet(tuple(hold for section in sections for hold in _section_holds(ledger, *section)))
-
-
-def _revised_sections(parent, child):
-    previous = {plane.plane_id: plane for plane in parent.planes}
-    previous_ids = {citation for plane in parent.planes
-                    for citation in (plane.geometry_fact_id, plane.roof_authority_id) if citation}
-    for plane in child.planes:
-        original = previous.get(plane.plane_id)
-        if original == plane:
-            for citation in (plane.geometry_fact_id, plane.roof_authority_id):
-                prior = parent.ledger.cite(citation, "geometry", "roof_section", "study_only_authority")
-                require(child.ledger.cite(citation, prior.field) == prior,
-                        "do not rebind retained roof evidence to another fact or revision")
-            continue
-        require(previous_ids.isdisjoint((plane.geometry_fact_id, plane.roof_authority_id)),
-                "cite separate geometry and section authority for the changed plane")
-        if original is None:
-            continue
-        prior = parent.ledger.cite(original.geometry_fact_id, "geometry")
-        current = child.ledger.cite(plane.geometry_fact_id, "geometry")
-        require((prior.source_id, prior.revision) != (current.source_id, current.revision),
-                "cite a separately issued survey or revised geometry source")
-
-
-def validate_roof_revision(parent: ProjectSpec, child: ProjectSpec, *, policy: ConstraintPolicy) -> None:
-    """Check the exact child circuits and cited planes against the frozen change policy.
-
-    A roof geometry change digest is fingerprint('roof-geometry', child.planes).
-    """
-    require(type(parent) is ProjectSpec and type(child) is ProjectSpec and type(policy) is ConstraintPolicy,
-            "provide parent and child specifications and a revision policy")
-    require(parent.family == child.family == "ci_roof" and child.purpose == "revision",
-            "provide a roof parent and a separate revision")
-    require(child.parent == ParentLineage(parent.spec_id, parent.wiring.topology.topology_id),
-            "wrong roof revision parent")
-    require(policy.ledger == child.ledger and policy.scope == parent.ledger.scope
-            and child.intent.site == parent.intent.site,
-            "bind revision policy to the child ledger and parent scope")
-    holds = roof_holds(child.ledger, child.planes)
-    child.holds.includes(holds)
-    require(not (child.holds | policy.holds).prohibits("launch"), "resolve roof launch holds before revision")
-    _revision_authority(parent, child, policy)
-    _revised_sections(parent, child)
-
-
-def _revision_authority(parent, child, policy):
-    previous = (parent.wiring.supporting_fact_ids if type(parent.wiring) is InstalledWiring
-                else parent.wiring.authorization_ids)
-    eligible = set(child.wiring.authorization_ids).difference(previous)
-    changes = tuple(change for change in policy.changes
-                    if change.authorization_id in child.ledger.authority_ids)
-    require(any(change.key == "wiring" and change.authorization_id in eligible
-                and change.change_sha256 == child.wiring.topology.topology_id for change in changes),
-            "separately authorize the exact child topology")
-    if parent.planes != child.planes:
-        digest = fingerprint("roof-geometry", child.planes)
-        require(any(change.key == "geometry" and change.change_sha256 == digest for change in changes),
-                "authorize the exact revised roof geometry")

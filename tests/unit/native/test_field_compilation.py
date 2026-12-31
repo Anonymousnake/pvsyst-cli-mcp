@@ -5,13 +5,11 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from functools import lru_cache
 from hashlib import sha256
-import json
 from types import SimpleNamespace
 
 from pvsyst_auto import domain
-from pvsyst_auto.domain import DeltaOp, Socket
 from pvsyst_auto.intake import Station
-from pvsyst_auto.modeling.project import Field, approval, field_geometry, placement, solve
+from pvsyst_auto.modeling import placement, solve
 from pvsyst_auto.native.compiler import compile_field, verify_scene
 from pvsyst_auto.native.conversion import _label_site, _validate_site
 from pvsyst_auto.native.materialize import check_inventory
@@ -38,106 +36,39 @@ class FieldCompilationTests(SurveyCase):
         super().setUp()
         self.panel = panel_sample("Larch-36")
         self.inverter = inverter_sample("DeltaPort")
-        self.fields = {"Yard": Field("fixed_ground", 24, 0, 12.1, 10, 0.6, 6, 1, 1.8, 12, 2, 0.014, 0.008)}
-        self.starts = {}
-        self.runs = [(f"line-{index}", "Yard", 12, "K1" if index < 2 else "K2", 1) for index in range(4)]
-        self.limit = 31.625
-        self.permit = 60
-        self.sensitivity = set()
-        self.option = None
+        self.geometry = (domain.GeometrySpec("Yard", 12.1, 10, 24, pitch_m=6, elevation_m=0.6,
+                                             table_columns=12, module_rows=2),)
+        self.limit = None
+        self.runs = [(f"line-{i}", "Yard", 12, "K1" if i < 2 else "K2", 1) for i in range(4)]
 
     def roof(self):
         self.inverter = inverter_sample("DeltaPort", roof=True)
-        self.fields = {"Loft": Field("ci_roof", 11, 93, 14.1, 5.5, 8, 0, 1, 1.8, 14, 3, 0.012, 0.008),
-                       "Canal": Field("ci_roof", 13, -77, 12.1, 8.9, 7, 0, 1, 1.8, 12, 5, 0.012, 0.008)}
-        self.starts = {"Canal": (12, 5), "Loft": (40, 13)}
+        self.geometry = (
+            domain.GeometrySpec("Canal", 12.1, 8.9, 13, -77, elevation_m=7, module_rows=5,
+                                table_columns=12, origin_m=(12, 5)),
+            domain.GeometrySpec("Loft", 14.1, 5.5, 11, 93, elevation_m=8, module_rows=3,
+                                table_columns=14, origin_m=(40, 13)),
+        )
         self.runs = []
         for tag in ("K1", "K2"):
             self.runs.extend([(tag + "-a", "Canal", 12, tag, 1), (tag + "-b", "Canal", 12, tag, 2),
                               (tag + "-c", "Loft", 14, tag, 3)])
         self.runs.extend([("K3-a", "Loft", 14, "K3", 1), ("K3-b", "Canal", 12, "K3", 2)])
 
-    def evidence(self, purpose):
-        revision = "R5" if purpose == "revision" else "R4"
+    def compile(self, parent=None, previous=None):
+        site = domain.SiteSpec(self.station.site, 51.7, -2.2, 19, 0, "GB")
+        family = "ci_roof" if len(self.geometry) > 1 else "fixed_ground"
         components = self.panel.snapshot, self.inverter.snapshot
         strings = tuple(domain.StringAssignment(run, plane, components[0].model, quantity, device, tracker)
                         for run, plane, quantity, device, tracker in self.runs)
         topology = domain.Topology("Harbor bus", strings)
-        facts = []
-
-        def add(key, data, role="project", subject="wharf", condition="declared", column="project"):
-            # A wiring-only revision retains the same survey citation.
-            identity = domain.fingerprint("survey", subject, data) if key == "geometry" else f"{revision}-{len(facts)}"
-            facts.append(domain.CandidateFact(identity, "schedule:" + identity, "works", revision,
-                                              key, str(data), data, domain.FIELD_SPECS[key].unit, column,
-                                              condition, subject, role))
-
-        add("site", self.station.site)
-        if self.permit is not None:
-            add("approved_capacity", self.permit, condition="approved")
-        if self.limit is not None:
-            add("export_limit", self.limit, condition="approved")
-        add("authorization", purpose, condition="approved")
-        if self.option:
-            add("candidate", self.option, condition="approved", column="candidate=" + self.option)
-        add("total_quantity", sum(item.module_count for item in strings))
-        add("equipment", components[0].model, "module")
-        add("equipment", components[1].model, "inverter")
-        for plane, field in self.fields.items():
-            add("geometry", domain.canonical_bytes(field).decode(), "plane", plane)
-            if plane in self.starts:
-                add("plane_origin", json.dumps(self.starts[plane]), "plane", plane)
-            if plane in self.sensitivity:
-                add("study_only_authority", "study-" + plane, "plane", plane, "study_only")
-            elif field.family == "ci_roof":
-                add("roof_section", "bracing-" + plane, "plane", plane)
-        if purpose == "as_built":
-            add("installed_wiring", topology.topology_id, condition="installed")
-            terminals = {}
-            for item in strings:
-                port = item.inverter_id, item.mppt
-                terminals[port] = terminals.get(port, 0) + 1
-                endpoint = [item.string_id, item.inverter_id, str(item.mppt), str(terminals[port])]
-                add("installed_wiring", json.dumps(endpoint), condition="installed")
-        return tuple(facts), topology, components
-
-    def ledger(self, facts, topology, purpose, parent, operations, *, base=None, state="issued",
-               project="wharf", authority="grant"):
-        revision = facts[0].revision
-        candidate = self.option or "field"
-        if base is None:
-            base = ("run", parent.run_id) if parent else ("survey", "works")
-        objective = "incremental_npv" if self.option else None
-        schedule = domain.canonical_bytes((facts, topology, purpose, project, state, candidate, objective,
-                                           base, authority, operations))
-        digest = sha256(schedule).hexdigest()
-        source = domain.Source("works", revision, digest, "9" * 64)
-        document = domain.SourceDocument("works", "Works.json", "schedule", revision, digest, "application/json")
-        block = domain.SourceBlock(1, "works", revision, digest, "schedule", 0, len(schedule), digest)
-        anchors = (domain.Anchor(1, "works", 0, len(schedule), digest, True),)
-        owner = domain.Instrument("order", project, "owner", "Harbor Mill", revision, state, state != "unsigned", anchors)
-        grant = domain.GrantClaim("grant", "order", project, purpose, "grant", ("launch", "compare", "recommend"),
-                                  anchors, start_limit=2, candidates=(candidate,), objective=objective)
-        deltas = ()
-        if operations:
-            deltas = (domain.OptionDeltaSpec("change", candidate, authority, *base, operations, (), anchors),)
-        references = (grant.claim_id, *(d.delta_id for d in deltas))
-        disposition = domain.BlockDisposition(1, "claimed", 0, len(schedule), references)
-        owners = tuple(f.fact_id for f in facts if f.field in ("authorization", "study_only_authority"))
-        return domain.EvidenceLedger((source,), facts, purpose, "wharf", owners, tuple(f.fact_id for f in facts),
-                                     (), (), (), (), (), domain.HoldSet(()), assurance_level="operator_interpreted",
-                                     documents=(document,), blocks=(block,), instruments=(owner,), grants=(grant,),
-                                     deltas=deltas, dispositions=(disposition,))
-
-    def compile(self, parent=None, previous=None, operations=(), **terms):
-        purpose = "revision" if parent else "design" if self.option else "as_built"
-        facts, topology, components = self.evidence(purpose)
-        ledger = self.ledger(facts, topology, purpose, parent, operations, **terms)
-        policy, model, field, owner = solve(ledger, scope="wharf", purpose=purpose, candidate_id=self.option,
-                                            components=components, topology=topology, budget=2, parent=parent,
-                                            weather_digest=sha256(self.met).hexdigest(), mapped_wind=False)
-        self.assertEqual(policy.ledger, ledger)
-        self.assertEqual(field_geometry(ledger, model=model), field)
+        design = domain.DirectDesignSpec("wharf", family, "revision" if parent else "design", site,
+                                         self.geometry, domain.WiringSpec(topology=topology),
+                                         export_limit_kw=self.limit, wiring_loss=0.012, mismatch=0.008)
+        prepared = self.prepare(design, weather=self.weather)
+        model, fields = solve(prepared.design, ledger=prepared.ledger, components=components, topology=topology,
+                              weather_digest=sha256(self.met).hexdigest(), mapped_wind=False, parent=parent)
+        field = fields[0] if len(fields) == 1 else fields
         origins = placement(model, field)
         compiled = compile_field(model, field, origins, self.station, self.weather, self.met, self.sit,
                                  self.panel.data, self.inverter.data, parent_variant=previous)
@@ -152,8 +83,7 @@ class FieldCompilationTests(SurveyCase):
         self.assertEqual(observed.losses, model.losses)
         self.assertEqual(observed.saved_sha256, sha256(variant).hexdigest())
         verify_scene(variant, inputs["Field.SHD"], model, origins)
-        study = approval(model, policy, owner, plan, parent)
-        return SimpleNamespace(study=study, plan=plan, inputs=inputs, variant=variant, observed=observed, origins=origins)
+        return SimpleNamespace(plan=plan, inputs=inputs, variant=variant, observed=observed, origins=origins)
 
     @classmethod
     @lru_cache(maxsize=4)
@@ -169,11 +99,11 @@ class FieldCompilationTests(SurveyCase):
         proofs = (domain.VerificationFinding("saved_model", compiled.observed.saved_sha256, "verified"),
                   domain.VerificationFinding("dependencies", domain.fingerprint("native-inventory", compiled.plan.dependencies), "verified"),
                   domain.VerificationFinding("intervals", domain.fingerprint("native-intervals", "6" * 64, readback), "verified"))
-        return domain.NativeReceipt(compiled.plan, compiled.study.physical_request_sha256, "7" * 64,
+        return domain.NativeReceipt(compiled.plan, "3" * 64, "7" * 64,
                                     (domain.Attempt("dispatch", "success", "4" * 64),), "6" * 64, compiled.observed,
                                     readback, proofs, compiled.plan.model.holds)
 
-    def test_single_plane_permit_and_injection_are_independent_including_explicit_zero(self):
+    def test_native_grid_control_distinguishes_missing_zero_and_positive(self):
         for limit in (None, 0., 31.625):
             with self.subTest(limit=limit):
                 self.limit = limit
@@ -185,13 +115,10 @@ class FieldCompilationTests(SurveyCase):
                 else:
                     self.assertEqual(float(value(system, "PLimGrid")), limit)
                     intent = result.plan.model.spec.intent
-                    self.assertEqual(result.study.policy.ledger.cite(intent.export_fact_id, "export_limit").normalized, limit)
+                    self.assertEqual(result.plan.model.spec.ledger.cite(intent.export_fact_id, "export_limit").normalized, limit)
                 self.assertEqual(len(result.origins), 2)
                 self.assertAlmostEqual(result.origins[0][1] - result.origins[1][1], 6)
                 self.assertNotIn(b"MPPTNode Start;", result.variant)
-        self.permit = 39
-        with self.assertRaisesRegex(ValueError, "grid_authority"):
-            self.compile()
 
     def test_saved_limit_and_signed_interval_exceedance_on_reuse(self):
         self.limit = 3.5
@@ -209,110 +136,15 @@ class FieldCompilationTests(SurveyCase):
                                                     original_request_sha256=receipt.original_request_sha256,
                                                     effective_request_sha256=receipt.effective_request_sha256)
 
-    def test_export_only_permit_below_nameplate_and_zero_round_trip(self):
-        self.permit = None
-        for limit in (7.25, 0.0):
-            with self.subTest(limit=limit):
-                self.limit = limit
-                result = self.compile()
-                self.assertEqual(len(result.observed.inverters), 2)
-                system = single(lines(result.inputs["Field.VC0"]), "pvSystem")
-                self.assertEqual(value(system, "Flags"), "$05000000")
-                self.assertEqual(value(system, "PLimGrid"), str(limit))
-                self.assertFalse(any(item.field == "approved_capacity" for item in result.study.policy.ledger.facts))
-                self.assertEqual(result.plan.model.spec.intent.export_limit_kw, limit)
-                altered = result.variant.replace(b"Flags=$05000000", b"Flags=$00")
-                with self.assertRaisesRegex(ValueError, "grid limit mismatch"):
-                    saved_model(result.plan, {**result.inputs, "Field.VC0": altered})
-
-    def test_parent_permit_presence_and_value_are_both_frozen(self):
-        for permit, limit, changed in ((None, 15., ((40, 15.), (None, 0.), (None, None))),
-                                       (60, None, ((None, None), (50, None), (60, 0.))),
-                                       (60, 0., ((None, 0.), (60, None), (60, 15.)))):
-            self.permit, self.limit = permit, limit
-            self.fields["Yard"] = replace(self.fields["Yard"], tilt_deg=24)
-            original = self.compile()
-            parent = self.receipt(original, grid=0.)
-            self.fields["Yard"] = replace(self.fields["Yard"], tilt_deg=22)
-            changes = (DeltaOp("adjust", "Yard", "tilt_deg", 24, 22, "deg"), DeltaOp("keep", "wiring"))
-            child = self.compile(parent, original.variant, changes)
-            self.assertEqual(child.plan.model.spec.intent.export_limit_kw, limit)
-            for new_permit, new_limit in changed:
-                self.permit, self.limit = new_permit, new_limit
-                with self.subTest(before=(permit, limit), after=(new_permit, new_limit)), self.assertRaisesRegex(
-                        ValueError, "unapproved AC permit change|unapproved change: export_limit_kw"):
-                    self.compile(parent, original.variant, changes)
-
-    def test_scoped_owner_revision_checks_run_survey_and_grant_references(self):
-        original = self.compile()
-        parent = self.receipt(original)
-        prior = parent.execution.model.spec
-        self.fields["Yard"] = replace(self.fields["Yard"], tilt_deg=22)
-        changes = (DeltaOp("adjust", "Yard", "tilt_deg", 24, 22, "deg"), DeltaOp("keep", "wiring"))
-        for base in (("run", parent.run_id), ("survey", "works"), ("survey", "Yard")):
-            with self.subTest(base=base):
-                child = self.compile(parent, original.variant, changes, base=base)
-                self.assertEqual(child.plan.model.spec.parent.spec_id, prior.spec_id)
-                self.assertEqual(child.observed.topology.strings, prior.wiring.topology.strings)
-                self.assertEqual(child.study.policy.ledger.deltas[0].base_ref, base[1])
-        for terms, error in ((dict(project="other"), "missing applicable signed issued grant"),
-                             (dict(authority="other"), "wrong option authority"),
-                             (dict(base=("run", prior.spec_id)), "wrong delta parent"),
-                             (dict(base=("survey", parent.run_id)), "unknown base survey"),
-                             (dict(base=("option", "other")), "unknown base option")):
-            with self.subTest(terms=terms), self.assertRaisesRegex(ValueError, error):
-                self.compile(parent, original.variant, changes, **terms)
-        with self.assertRaisesRegex(ValueError, "retained input changed"):
-            self.compile(parent, original.variant, (*changes, DeltaOp("keep", "tilt_deg")))
-
-    def test_replacement_panel_dimensions_require_signed_swap_pan_match_and_unchanged_site(self):
-        original = self.compile()
-        parent = self.receipt(original)
-        swap = DeltaOp("replace", "module", component_model="Cedar-41")
-        changes = (swap, DeltaOp("adjust", "Yard", "module_width_m", 1, 1.005, "m"),
-                   DeltaOp("adjust", "Yard", "module_length_m", 1.8, 1.79, "m"))
-        updated = replace(self.fields["Yard"], module_width_m=1.005, module_length_m=1.79)
-        self.fields["Yard"] = updated
-        with self.assertRaisesRegex(ValueError, "unauthorized change: module_width_m"):
-            self.compile(parent, original.variant, (swap,))
-        with self.assertRaisesRegex(ValueError, "wrong model: module"):
-            self.compile(parent, original.variant, changes)
-        self.panel = panel_sample("Cedar-41")
-        with self.assertRaisesRegex(ValueError, "PAN dimensions disagree"):
-            self.compile(parent, original.variant, changes)
-        self.panel = panel_sample("Cedar-41", "1.005", "1.790")
-        child = self.compile(parent, original.variant, changes)
-        self.assertEqual({item.key for item in child.study.policy.changes}, {"equipment", "geometry", "wiring"})
-        self.assertIn(b"PanneauPVName=Cedar-41;1.005;1.79", child.inputs["Field.SHD"])
-        self.assertIn(b"LongShed=12.060000", child.variant)
-        panel = self.panel
-        self.panel = panel_sample("Cedar-41", "1.005", "1.790", omit_length=True)
-        with self.assertRaisesRegex(ValueError, "PAN dimensions disagree"):
-            self.compile(parent, original.variant, changes)
-        self.panel = panel
-        for attribute in ("width_m", "depth_m", "elevation_m", "columns", "rows"):
-            self.fields["Yard"] = replace(updated, **{attribute: getattr(updated, attribute) + 1})
-            with self.subTest(attribute=attribute), self.assertRaisesRegex(ValueError, "unauthorized change: " + attribute):
-                self.compile(parent, original.variant, changes)
-        self.fields["Yard"] = updated
-        with self.assertRaisesRegex(ValueError, "locked physical input changed"):
-            self.compile(parent, original.variant, (*changes, DeltaOp("lock", "Yard", "geometry")))
-
-    def test_replacement_table_repacking_needs_explicit_row_and_column_targets(self):
-        original = self.compile()
-        parent = self.receipt(original)
-        self.panel = panel_sample("Dune-42", "1.500", "1.400")
-        self.fields["Yard"] = replace(self.fields["Yard"], module_width_m=1.5, module_length_m=1.4, columns=8, rows=3)
-        changes = (DeltaOp("replace", "module", component_model="Dune-42", component_sha256=self.panel.snapshot.sha256),
-                   DeltaOp("adjust", "Yard", "module_width_m", 1, 1.5, "m"),
-                   DeltaOp("adjust", "Yard", "module_length_m", 1.8, 1.4, "m"),
-                   DeltaOp("resize", "Yard", "columns", 12, 8, "count"),
-                   DeltaOp("resize", "Yard", "rows", 2, 3, "count"))
-        child = self.compile(parent, original.variant, changes)
-        self.assertIn(b"NModInWidth=8", child.variant)
-        self.assertIn(b"NModInHeight=3", child.variant)
-        with self.assertRaisesRegex(ValueError, "wrong delta target or unit: rows"):
-            self.compile(parent, original.variant, (*changes[:-1], replace(changes[-1], after_value=4)))
+    def test_revision_binds_parent_and_compiles_new_geometry(self):
+        base = self.compile()
+        parent = self.receipt(base)
+        self.geometry = (replace(self.geometry[0], tilt_deg=25),)
+        self.limit = 0
+        child = self.compile(parent, base.variant)
+        self.assertEqual(child.plan.model.spec.parent.spec_id, base.plan.model.spec.spec_id)
+        self.assertEqual(child.plan.model.spec.intent.export_limit_kw, 0)
+        self.assertNotEqual(child.plan.model.model_id, base.plan.model.model_id)
 
     def test_unicode_station_identifier_and_rounded_coordinates(self):
         name = "上海屋顶"
@@ -330,11 +162,8 @@ class FieldCompilationTests(SurveyCase):
 
     def test_multiple_groups_sharing_physical_inverters_and_non_south_roof(self):
         self.roof()
-        self.sensitivity.add("Loft")
         result = self.compile()
         self.assertEqual(result.origins, (((12., 5., 7.),), ((40., 13., 8.),)))
-        self.assertTrue(result.study.policy.holds.prohibits("recommend"))
-        self.assertFalse(result.study.policy.holds.prohibits("launch"))
         rows = lines(result.variant)
         self.assertEqual(value(rows, "Orientations, list of"), "2 TOrientGroup")
         self.assertEqual([value(item, "FieldAzim") for item in blocks(rows, "pvOrient")], ["-77.000000", "93.000000"])
@@ -372,189 +201,3 @@ class FieldCompilationTests(SurveyCase):
             changed = scene.replace(initial, replacement)
             with self.subTest(initial=initial), self.assertRaises(ValueError):
                 verify_scene(result.variant.replace(scene[3:], changed[3:]), changed, result.plan.model, result.origins)
-
-    def test_authorized_roof_child_retains_circuits_and_rebinds_equipment_and_losses(self):
-        self.roof()
-        original = self.compile()
-        parent = self.receipt(original)
-        prior = parent.execution.model.spec
-        changes = (DeltaOp("replace", "module", component_model="Spruce-36"),
-                   DeltaOp("replace", "inverter", component_model="Annex3"),
-                   DeltaOp("adjust", "Canal", "tilt_deg", 13, 15, "deg"),
-                   DeltaOp("adjust", "losses", "wiring_loss", 0.012, 0.009, "fraction"))
-        self.panel = panel_sample("Spruce-36")
-        self.inverter = inverter_sample("Annex3", roof=True)
-        self.fields = {key: replace(field, wiring_loss=0.009) for key, field in self.fields.items()}
-        self.fields["Canal"] = replace(self.fields["Canal"], tilt_deg=15)
-        revised = self.compile(parent, original.variant, changes)
-        self.assertEqual(revised.inputs["Field.VC0"], original.variant)
-        self.assertIn(b"RSCablagePC=0.900", revised.variant)
-        self.assertEqual({item.key for item in revised.study.policy.changes}, {"wiring", "equipment", "losses", "geometry"})
-        child = revised.plan.model.spec
-        self.assertEqual(child.parent, domain.ParentLineage(prior.spec_id, prior.wiring.topology.topology_id))
-        self.assertEqual(child.wiring.parent_topology_id, prior.wiring.topology.topology_id)
-        self.assertEqual(child.wiring.topology.strings, tuple(replace(item, module_model="Spruce-36")
-                                                             for item in prior.wiring.topology.strings))
-        self.assertEqual(prior.planes[0].tilt_deg, 13)
-        self.assertEqual(child.planes[0].tilt_deg, 15)
-        self.assertEqual(child.planes[1].tilt_deg, 11)
-        self.assertEqual(revised.observed.inverters[0].model, "Annex3")
-        self.assertEqual(revised.observed.losses[0].fraction, 0.009)
-
-    def test_ground_tilt_pitch_azimuth_and_conductor_revision(self):
-        original = self.compile()
-        parent = self.receipt(original)
-        tilt = DeltaOp("adjust", "Yard", "tilt_deg", 24, 22, "deg")
-        self.fields["Yard"] = replace(self.fields["Yard"], tilt_deg=22)
-        tilted = self.compile(parent, original.variant, (tilt, DeltaOp("keep", "wiring")))
-        self.assertEqual({item.key for item in tilted.study.policy.changes}, {"geometry", "wiring"})
-        self.assertEqual(tilted.observed.topology.strings, original.observed.topology.strings)
-        self.assertNotEqual(tilted.observed.topology.topology_id, original.observed.topology.topology_id)
-        changes = (DeltaOp("adjust", "Yard", "azimuth_deg", 0, -90, "deg"),
-                   DeltaOp("adjust", "Yard", "pitch_m", 6, 6.4, "m"),
-                   DeltaOp("adjust", "Yard", "wiring_loss", 0.014, 0.011, "fraction"),
-                   DeltaOp("keep", "wiring"), DeltaOp("lock", "Yard", "tilt_deg"))
-        self.fields["Yard"] = replace(self.fields["Yard"], tilt_deg=24, azimuth_deg=-90, pitch_m=6.4, wiring_loss=0.011)
-        child = self.compile(parent, original.variant, changes)
-        self.assertAlmostEqual(child.origins[1][0] - child.origins[0][0], 6.4)
-        self.assertAlmostEqual(child.origins[1][1], child.origins[0][1])
-        self.assertIn("equipment", child.study.policy.locked_fields)
-        self.assertEqual(child.observed.losses[0].fraction, 0.011)
-
-    def test_parent_and_signed_change_boundaries_fail_closed(self):
-        original = self.compile()
-        parent = self.receipt(original)
-        self.fields["Yard"] = replace(self.fields["Yard"], tilt_deg=22)
-        tilt = DeltaOp("adjust", "Yard", "tilt_deg", 24, 22, "deg")
-        changes = (tilt, DeltaOp("keep", "wiring"))
-        for ops, error in (((replace(tilt, after_value=21),), "wrong delta target or unit"),
-                           ((replace(tilt, before_value=23),), "wrong delta base"),
-                           ((replace(tilt, unit="m"),), "wrong delta target or unit"),
-                           ((tilt, DeltaOp("lock", "Yard", "tilt_deg")), "change to locked field"),
-                           ((DeltaOp("keep", "equipment"),), "unauthorized change: tilt_deg")):
-            with self.subTest(ops=ops), self.assertRaisesRegex(ValueError, error):
-                self.compile(parent, original.variant, ops)
-        for state in ("revoked", "unsigned", "draft"):
-            with self.subTest(state=state), self.assertRaisesRegex(ValueError, "missing applicable signed issued grant"):
-                self.compile(parent, original.variant, changes, state=state)
-        with self.assertRaisesRegex(ValueError, "wrong delta parent"):
-            self.compile(parent, original.variant, changes, base=("run", "1" * 64))
-        with self.assertRaisesRegex(ValueError, "baseline project or variant mismatch"):
-            self.compile(parent, original.variant + b"\n", changes)
-        self.runs[0] = ("line-0", "Yard", 12, "K2", 1)
-        transfer = DeltaOp("transfer", "line-0", source_socket=Socket("K1", 1, "1"),
-                           destination_socket=Socket("K2", 1, "3"))
-        with self.assertRaisesRegex(ValueError, "retained input changed"):
-            self.compile(parent, original.variant, (*changes, transfer))
-
-    def test_named_approval_preserves_case_and_economic_requirements(self):
-        self.option = "CrossWing-B"
-        result = self.compile(operations=(DeltaOp("keep", "Yard"),))
-        self.assertEqual(result.study.candidates[0].candidate_id, self.option)
-        policy = result.study.policy
-        self.assertEqual(policy.allowed_candidates, (self.option,))
-        self.assertEqual(policy.required_evidence, ("native_readback", "settlement", "incremental_npv"))
-        with self.assertRaisesRegex(ValueError, "objective evidence"):
-            approval(result.plan.model, replace(policy, required_evidence=("native_readback",)),
-                     result.study.authority_id, result.plan, None)
-
-    def test_repeated_raised_roof_tables_use_approved_pitch_and_world_origins(self):
-        self.fields["Yard"] = replace(self.fields["Yard"], family="ci_roof", azimuth_deg=90, elevation_m=9)
-        self.starts["Yard"] = (24, 6)
-        initial = self.compile()
-        parent = self.receipt(initial)
-        self.assertAlmostEqual(initial.origins[1][0], 30)
-        self.assertAlmostEqual(initial.origins[1][1], 6)
-        pitch = DeltaOp("adjust", "Yard", "pitch_m", 6, 6.2, "m")
-        retained = DeltaOp("keep", "wiring"), DeltaOp("keep", "module")
-        self.fields["Yard"] = replace(self.fields["Yard"], pitch_m=6.2)
-        child = self.compile(parent, initial.variant, (pitch, *retained))
-        self.assertAlmostEqual(child.origins[1][0], 30.2)
-        self.assertIn(b"DOrigine=30.200000,6.000000,9.000000", child.variant)
-        self.fields["Yard"] = replace(self.fields["Yard"], pitch_m=2)
-        with self.assertRaisesRegex(ValueError, "roof pitch"):
-            self.compile(parent, initial.variant, (replace(pitch, after_value=2), *retained))
-
-    def test_multiplane_requires_datum_separate_ports_and_plane_specific_authority(self):
-        self.roof()
-        original = self.compile()
-        parent = self.receipt(original)
-        self.starts.pop("Canal")
-        with self.assertRaisesRegex(ValueError, "missing plane_origin"):
-            self.compile()
-        self.starts["Canal"] = (12, 5)
-        self.runs[2] = ("K1-c", "Loft", 14, "K1", 2)
-        with self.assertRaisesRegex(ValueError, "independent MPPTs"):
-            self.compile()
-        self.runs[2] = ("K1-c", "Loft", 14, "K1", 3)
-        self.fields["Canal"] = replace(self.fields["Canal"], tilt_deg=16)
-        tilt = DeltaOp("adjust", "Canal", "tilt_deg", 13, 16, "deg")
-        with self.assertRaisesRegex(ValueError, "unauthorized change: tilt_deg"):
-            self.compile(parent, original.variant, (replace(tilt, target="Loft", before_value=11),))
-        self.starts["Canal"] = (12, 6)
-        with self.assertRaisesRegex(ValueError, "relocation"):
-            self.compile(parent, original.variant, (tilt,))
-
-    def test_no_implicit_component_swap_loss_change_or_downgraded_parent_proof(self):
-        original = self.compile()
-        parent = self.receipt(original)
-        self.inverter = inverter_sample("Seabird")
-        swap = DeltaOp("replace", "inverter", component_model="Seabird", component_sha256=self.inverter.snapshot.sha256)
-        for ops, error in (((swap, DeltaOp("keep", "equipment")), "retained input changed"),
-                           ((replace(swap, component_model="Seabird-L"),), "wrong model: inverter"),
-                           ((DeltaOp("lock", "Yard", "inverter"),), "locked physical input changed"),
-                           ((replace(swap, component_model="DeltaPort"),), "wrong model: inverter"),
-                           ((replace(swap, component_sha256="f" * 64),), "wrong or missing component digest"),
-                           ((), "unauthorized component: inverter")):
-            with self.subTest(ops=ops), self.assertRaisesRegex(ValueError, error):
-                self.compile(parent, original.variant, ops)
-        retained = DeltaOp("keep", "wiring")
-        self.fields["Yard"] = replace(self.fields["Yard"], wiring_loss=0.01)
-        with self.assertRaisesRegex(ValueError, "unauthorized change: wiring_loss"):
-            self.compile(parent, original.variant, (swap, retained))
-        loss = DeltaOp("adjust", "Yard", "wiring_loss", 0.014, 0.01, "fraction")
-        with self.assertRaisesRegex(ValueError, "wrong delta target or unit: wiring_loss"):
-            self.compile(parent, original.variant, (swap, retained, replace(loss, after_value=0.011)))
-        for proof in (replace(parent.findings[0], status="review"), replace(parent.findings[0], evidence_sha256="f" * 64)):
-            altered = replace(parent, findings=(proof, *parent.findings[1:]))
-            with self.assertRaisesRegex(ValueError, "verified parent receipt"):
-                self.compile(altered, original.variant, (swap, retained, loss))
-        self.limit = 30
-        with self.assertRaisesRegex(ValueError, "unapproved change: export_limit_kw"):
-            self.compile(parent, original.variant, (swap, retained, loss))
-
-    def test_exact_register_reassignment_needs_separate_authority_and_preserves_parent(self):
-        original = self.compile()
-        parent = self.receipt(original)
-        prior = parent.execution.model.spec
-        self.runs[0] = ("line-0", "Yard", 12, "K2", 1)
-        _, register, _ = self.evidence("revision")
-        wiring = DeltaOp("register", "wiring", register_source_id="works")
-        move = DeltaOp("transfer", "line-0", source_socket=Socket("K1", 1, "1"),
-                       destination_socket=Socket("K2", 1, "3"))
-        with self.assertRaisesRegex(ValueError, "uncited register source"):
-            self.compile(parent, original.variant, (replace(wiring, register_source_id="other"), move))
-        with self.assertRaisesRegex(ValueError, "unsigned terminal transfer"):
-            self.compile(parent, original.variant, (wiring, replace(move, source_socket=Socket("K1", 1, "2"))))
-        revised = self.compile(parent, original.variant, (wiring, move))
-        change, = revised.study.policy.changes
-        self.assertEqual((change.key, change.change_sha256), ("wiring", register.topology_id))
-        self.assertEqual(prior.wiring.topology.strings[0].inverter_id, "K1")
-        self.assertEqual(revised.observed.topology.strings[0].inverter_id, "K2")
-        self.assertEqual(revised.variant.count(b"InverterNode Start;"), 2)
-        self.assertIn(b"NStringCh=3", revised.variant)
-        with self.assertRaisesRegex(ValueError, "retained input changed"):
-            self.compile(parent, original.variant, (wiring, move, DeltaOp("keep", "wiring")))
-
-    def test_disconnect_requires_the_original_socket_before_replacing_a_string(self):
-        original = self.compile()
-        parent = self.receipt(original)
-        self.runs[0] = ("new-line", "Yard", 12, "K1", 1)
-        add = DeltaOp("add", "new-line", component_model=self.panel.snapshot.model)
-        remove = DeltaOp("disconnect", "line-0", source_socket=Socket("K1", 1, "1"))
-        for ops in ((add,), (add, replace(remove, source_socket=Socket("K1", 1, "2")))):
-            with self.subTest(ops=ops), self.assertRaisesRegex(ValueError, "unauthorized disconnect"):
-                self.compile(parent, original.variant, ops)
-        revised = self.compile(parent, original.variant, (remove, add))
-        self.assertEqual(revised.observed.topology.strings[0].string_id, "new-line")
-        self.assertEqual(parent.saved_model.topology.strings[0].string_id, "line-0")

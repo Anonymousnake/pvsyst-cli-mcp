@@ -41,11 +41,14 @@ class KernelCase(unittest.TestCase):
 
 
 def ground_rows(parcel, cutouts, azimuth, pitch, width, spacing, setback, depth, slope, rise, limit):
-    """One table across the synthetic yard or bay, including the undersized bay."""
-    columns, rows = {(12.1, 10): (limit, 2), (12.1, 2.8): (12, 1),
-                     (16.1, 2.8): (16, 1), (8.2, 2.8): (8, 1)}[parcel[2]]
+    """Axis-aligned rectangular bays used by the offline compiler checks."""
+    x, y = zip(*parcel)
+    columns = math.floor((max(x) - min(x) - 2 * setback + 1e-7) / width)
+    rows = 1 + math.floor((max(y) - min(y) - 2 * setback - depth + 1e-7) / pitch)
+    columns = min(columns, limit or columns)
     span = columns * width
-    return [(index + 1, 1, columns, span, span / 2, depth + index * pitch) for index in range(rows)]
+    return [(i + 1, 1, columns, span, min(x) + setback + span / 2, min(y) + setback + depth + i * pitch)
+            for i in range(rows) if columns > 0]
 
 
 def table_corners(specs):
@@ -59,8 +62,11 @@ def table_corners(specs):
 
 
 def roof_grid(parcel, exclusions, setback, width, depth, spacing, pitch, rotated, grouping, capacity):
-    columns, rows = {2: (1, 2), 12: (12, 1), 16: (16, 1), 42: (14, 3), 60: (12, 5)}[capacity]
-    return [(column * width, row * pitch, 1, 1, 1) for row in range(rows) for column in range(columns)]
+    x, y = zip(*parcel)
+    columns = math.floor((max(x) - min(x) - 2 * setback + 1e-7) / width)
+    rows = 1 + math.floor((max(y) - min(y) - 2 * setback - depth + 1e-7) / pitch)
+    return [(min(x) + setback + col * width, min(y) + setback + row * pitch, 1, 1, 1)
+            for row in range(rows) for col in range(columns)][:capacity]
 
 
 class SurveyCase(KernelCase):
@@ -70,3 +76,10 @@ class SurveyCase(KernelCase):
             self.fixture.plan_ground_polygon_layout_rs = ground_rows
             self.fixture.batch_table_corners_3d_rs = table_corners
             self.fixture.pack_roof_grid_rs = roof_grid
+
+    def prepare(self, design, *, documents=(), weather=None):
+        from pvsyst_auto import domain, intake
+
+        weather = weather or domain.WeatherSeries("8" * 64, (0, 3600), 3600, (0, 75), (10, 11))
+        return intake.prepare_design(design, documents=documents, weather_series=weather,
+                                     module_snapshot=self.panel.snapshot, inverter_snapshot=self.inverter.snapshot)

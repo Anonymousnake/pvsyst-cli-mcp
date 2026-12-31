@@ -1,23 +1,19 @@
 """Source checks use known kernel responses; the compiled lane exercises the same cases."""
 
-from dataclasses import FrozenInstanceError, replace
+from dataclasses import replace
 import math
 import sys
-import unittest
 from unittest.mock import Mock, patch
 
 from pvsyst_auto import domain
 from pvsyst_auto.modeling.electrical import validate_electrical
-from pvsyst_auto.modeling.roof import (
-    RoofOptions, cluster_roof_orientations, plan_roof_layout, roof_holds, validate_roof_revision,
-)
-from pvsyst_auto.modeling.wiring import propose_wiring
+from pvsyst_auto.modeling.roof import RoofOptions, cluster_roof_orientations, plan_roof_layout
 from pvsyst_auto.native.codecs import decode_component
 from tests.support.electrical import KernelCase, known_kernel
 
 
-DECK = domain.Plane("deck", 10, 0, 48, "survey", "section")
-ANNEX = domain.Plane("annex", 15, 90, 24, "annex-survey", "study")
+DECK = domain.Plane("deck", 10, 0, 48, "survey")
+ANNEX = domain.Plane("annex", 15, 90, 24, "annex-survey")
 CLEAR = domain.HoldSet(())
 INVERTERS = (domain.Inverter("unit", "Inverter", 2),)
 OPTIONS = RoofOptions(1, 2, 0, 0, 0, 0, 8, "flush")
@@ -37,25 +33,17 @@ def ledger(circuits, *, purpose="as_built", revision="A", planes=(DECK,)):
          "project", "campus", "declared"),
         ("pan", "equipment", "Module", "module", "Module", "declared"),
         ("ond", "equipment", "Inverter", "inverter", "Inverter", "declared"),
-        ("permit", "authorization", "change", "project", "campus", "approved"),
         ("wires", "installed_wiring", circuits.topology_id, "project", "campus", "installed"),
     ]
-    authority = ["permit"]
     for plane in planes:
         rows.append((plane.geometry_fact_id, "geometry", f"tilt={plane.tilt_deg}",
                      "plane", plane.plane_id, "declared"))
-        if plane.roof_authority_id == "study":
-            rows.append(("study", "study_only_authority", "sensitivity", "plane", plane.plane_id, "study_only"))
-            authority.append("study")
-        elif plane.roof_authority_id:
-            rows.append((plane.roof_authority_id, "roof_section", "drawing", "plane", plane.plane_id, "declared"))
     facts = tuple(domain.CandidateFact(
         key, f"line:{index}", "register", revision, field, str(value), value,
         domain.FIELD_SPECS[field].unit, field, condition, subject, scope,
     ) for index, (key, field, value, scope, subject, condition) in enumerate(rows))
     source = domain.Source("register", revision, domain.fingerprint("synthetic", facts), "e" * 64)
-    return domain.EvidenceLedger((source,), facts, purpose, "campus", tuple(authority),
-                                 tuple(item.fact_id for item in facts), (), (), (), (), (), CLEAR)
+    return domain.EvidenceLedger((source,), facts, purpose, "campus", tuple(item.fact_id for item in facts), CLEAR)
 
 
 def project(circuits, planes=(DECK,)):
@@ -65,7 +53,7 @@ def project(circuits, planes=(DECK,)):
     equipment = (domain.Equipment("module", "Module", "a" * 64, "pan"),
                  domain.Equipment("inverter", "Inverter", "b" * 64, "ond"))
     return domain.ProjectSpec(register, "ci_roof", intent, planes, equipment,
-                              domain.InstalledWiring(circuits, ("wires",)), None, roof_holds(register, planes))
+                              domain.InstalledWiring(circuits, ("wires",)), None, CLEAR)
 
 
 def components():
@@ -96,10 +84,12 @@ class LayoutTests(KernelCase):
         with self.assertRaisesRegex(ValueError, "high edge"):
             plan_roof_layout(shape, (), plane=plane, options=replace(OPTIONS, max_high_edge_m=8.99))
 
-    def test_cluster_sections_without_merging_authorities(self):
+    def test_cluster_sections_by_orientation(self):
         planes = (replace(DECK, module_capacity=1), replace(DECK, plane_id="next", module_capacity=1),
                   replace(ANNEX, module_capacity=1))
-        layouts = tuple((plane, plan_roof_layout(BOUNDARY, (), plane=plane, options=OPTIONS)) for plane in planes)
+        shapes = (BOUNDARY, BOUNDARY, tuple((y, -x) for x, y in BOUNDARY))
+        layouts = tuple((p, plan_roof_layout(ring, (), plane=p, options=OPTIONS))
+                        for p, ring in zip(planes, shapes, strict=True))
         self.assertEqual(cluster_roof_orientations(layouts, tolerance_deg=0.1), (("annex",), ("deck", "next")))
 
     def test_clustering_rejects_reused_or_malformed_geometry(self):
@@ -164,239 +154,17 @@ class LayoutTests(KernelCase):
         with patch.dict(sys.modules, {"pvsyst_auto.native.kernel": kernel}), self.assertRaisesRegex(ValueError, "fit"):
             plan_roof_layout(BOUNDARY, (), plane=DECK, options=OPTIONS)
 
+    def test_partial_roof_overlap_is_not_extra_capacity(self):
+        kernel = known_kernel()
+        kernel.pack_roof_grid_rs.return_value = [(0, 0, 1, 1, 1), (0.9, 0, 1, 1, 1)]
+        with patch.dict(sys.modules, {"pvsyst_auto.native.kernel": kernel}), self.assertRaisesRegex(ValueError, "overlap"):
+            plan_roof_layout(BOUNDARY, (), plane=DECK, options=OPTIONS)
+
     def test_invalid_roof_options(self):
         for key, value in (("module_width_m", 0), ("row_spacing_m", -1), ("setback_m", math.inf),
                            ("cutout_clearance_m", True), ("mounting", "unselected")):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 replace(OPTIONS, **{key: value})
-
-
-class AuthorityTests(unittest.TestCase):
-    def setUp(self):
-        self.register = ledger(topology(), planes=(DECK, ANNEX))
-
-    def test_documented_plane_does_not_release_study_neighbor(self):
-        self.assertEqual(roof_holds(self.register, (DECK,)), CLEAR)
-        holds = roof_holds(self.register, (DECK, ANNEX))
-        self.assertEqual({item.code for item in holds.holds}, {
-            "sensitivity_only", "recommendation_restricted", "construction_restricted", "quotation_restricted",
-        })
-        for hold in holds.holds:
-            self.assertEqual(hold.subject, ANNEX.plane_id)
-            self.assertIn("study", hold.evidence_ids)
-        self.assertFalse(holds.prohibits("launch"))
-        self.assertFalse(holds.prohibits("compare"))
-        for use in ("recommend", "construct", "quote"):
-            self.assertTrue(holds.prohibits(use))
-        retained = replace(self.register, holds=holds)
-        self.assertEqual(roof_holds(retained, (DECK,)), holds)
-
-    def test_absent_cross_plane_and_unapproved_authority_block(self):
-        for citation in (None, "missing", "section", "study"):
-            with self.subTest(citation=citation):
-                register = replace(self.register, authority_ids=("permit",))
-                holds = roof_holds(register, (replace(ANNEX, roof_authority_id=citation),))
-                self.assertTrue(holds.prohibits("launch"))
-                hold, = holds.holds
-                self.assertEqual(hold.code, "roof_authority_missing")
-                self.assertIn("annex", hold.remedy)
-                self.assertIn("study-only", hold.remedy)
-
-    def test_selected_sectionless_plane_blocks_a_mixed_project(self):
-        missing = replace(DECK, roof_authority_id=None)
-        spec = project(topology(), (missing, ANNEX))
-        holds = spec.holds
-        self.assertTrue(holds.prohibits("launch"))
-        self.assertEqual(len(holds.holds), 5)
-        self.assertEqual({item.subject for item in holds.holds if "launch" in item.prohibited_uses}, {"deck"})
-        self.assertEqual({item.subject for item in holds.holds if item.code == "sensitivity_only"}, {"annex"})
-
-    def test_neither_study_nor_documented_authority_can_cross_planes(self):
-        for plane in (replace(DECK, roof_authority_id="study"), replace(ANNEX, roof_authority_id="section")):
-            holds = roof_holds(self.register, (plane,))
-            self.assertTrue(holds.prohibits("launch"))
-            self.assertEqual(holds.holds[0].subject, plane.plane_id)
-
-    def test_unresolved_section_cannot_cover_a_plane(self):
-        resolved = tuple(key for key in self.register.resolved_ids if key != "section")
-        register = replace(self.register, resolved_ids=resolved)
-        self.assertTrue(roof_holds(register, (DECK,)).prohibits("launch"))
-
-    def test_restriction_holds_retain_uses_for_documented_and_study_planes(self):
-        block = domain.SourceBlock(1, "register", "A", "a" * 64, "section", 0, 2, "b" * 64)
-        anchors = (domain.Anchor(1, "register", 0, 2, block.content_sha256, True),)
-        for plane in (DECK, ANNEX):
-            for code, expected in (("roof_authority_missing", "roof_authority_missing"),
-                                   ("local_stop", "unresolved_conflict"), ("safety", "unresolved_conflict")):
-                with self.subTest(plane=plane.plane_id, code=code):
-                    claim = domain.RestrictionClaim("halt", "order", plane.plane_id, "plane", code,
-                                                    ("launch",), anchors)
-                    stop = domain.Hold("unresolved_conflict", "campus", "project", ("launch",),
-                                       ("register",), "Obtain clearance.")
-                    register = replace(self.register, blocks=(block,), restrictions=(claim,),
-                                       holds=domain.HoldSet((stop,)))
-                    holds = roof_holds(register, (plane,))
-                    derived, = (h for h in holds.holds if h.evidence_ids == ("halt",))
-                    self.assertEqual((derived.code, derived.prohibited_uses), (expected, ("launch",)))
-                    self.assertEqual(derived.subject, plane.plane_id)
-                    holds.includes(register.holds)
-
-    def test_explicit_study_authority_is_independent_of_display_text(self):
-        facts = tuple(replace(item, raw="display only") if item.fact_id == "study" else item
-                      for item in self.register.facts)
-        holds = roof_holds(replace(self.register, facts=facts), (ANNEX,))
-        self.assertFalse(holds.prohibits("launch"))
-        self.assertTrue(holds.prohibits("construct"))
-
-    def test_stale_revision_cannot_cover_selected_geometry(self):
-        for plane in (DECK, ANNEX):
-            facts = tuple(replace(item, revision="B") if item.fact_id == plane.geometry_fact_id else item
-                          for item in self.register.facts)
-            sources = self.register.sources + (replace(self.register.sources[0], revision="B"),)
-            register = replace(self.register, facts=facts, sources=sources)
-            holds = roof_holds(register, (plane,))
-            self.assertTrue(holds.prohibits("launch"))
-            self.assertIn("revision B", holds.holds[0].remedy)
-
-    def test_ambiguous_or_unrelated_geometry_rejected(self):
-        for planes in ((), (DECK, DECK), (replace(ANNEX, geometry_fact_id="survey"),)):
-            with self.subTest(planes=planes), self.assertRaises(ValueError):
-                roof_holds(self.register, planes)
-
-
-class RevisionTests(unittest.TestCase):
-    def setUp(self):
-        self.parent = project(topology())
-        self.circuits = topology(name="revision")
-        self.proposal = propose_wiring(self.circuits, authorization_ids=("permit",), parent=self.parent.wiring)
-        self.plane = replace(DECK, tilt_deg=DECK.tilt_deg + 2, geometry_fact_id="new-survey",
-                             roof_authority_id="new-section")
-
-    def child(self, plane, revision="B"):
-        register = ledger(self.circuits, purpose="revision", revision=revision, planes=(plane,))
-        lineage = domain.ParentLineage(self.parent.spec_id, self.parent.wiring.topology.topology_id)
-        child = replace(self.parent, planes=(plane,), ledger=register, parent=lineage, wiring=self.proposal,
-                        holds=roof_holds(register, (plane,)))
-        changes = (domain.AuthorizedChange("wiring", "permit", self.circuits.topology_id),
-                   domain.AuthorizedChange("geometry", "permit", domain.fingerprint("roof-geometry", (plane,))))
-        policy = domain.ConstraintPolicy(register, (), changes, ("native_readback",), 1, ("child",), None, child.holds)
-        return child, policy
-
-    def test_separately_cited_two_degree_revision_preserves_installed_parent(self):
-        original = domain.encode_record(self.parent)
-        child, policy = self.child(self.plane)
-        validate_roof_revision(self.parent, child, policy=policy)
-        self.assertEqual(child.planes[0].tilt_deg, self.parent.planes[0].tilt_deg + 2)
-        self.assertNotEqual(child.spec_id, self.parent.spec_id)
-        self.assertEqual(child.parent.topology_id, self.proposal.parent_topology_id)
-        self.assertEqual(domain.encode_record(self.parent), original)
-        with self.assertRaises(FrozenInstanceError):
-            self.parent.wiring.topology = self.circuits
-
-    def test_wrong_geometry_or_circuit_authorization_rejected(self):
-        child, policy = self.child(self.plane)
-        for change in policy.changes:
-            changed = replace(policy, changes=(change,))
-            with self.subTest(change=change.key), self.assertRaisesRegex(ValueError, "authorize"):
-                validate_roof_revision(self.parent, child, policy=changed)
-        altered = replace(child, planes=(replace(self.plane, tilt_deg=13),))
-        with self.assertRaisesRegex(ValueError, "geometry"):
-            validate_roof_revision(self.parent, altered, policy=policy)
-        altered = replace(child, wiring=replace(self.proposal, topology=topology(count=11, name="other")))
-        with self.assertRaisesRegex(ValueError, "topology"):
-            validate_roof_revision(self.parent, altered, policy=policy)
-
-    def test_reusing_parent_section_or_geometry_id_is_not_new_evidence(self):
-        for plane in (replace(self.plane, geometry_fact_id="survey"), replace(self.plane, roof_authority_id="section")):
-            child, policy = self.child(plane)
-            with self.assertRaisesRegex(ValueError, "separate"):
-                validate_roof_revision(self.parent, child, policy=policy)
-
-    def test_relabeling_the_parent_survey_is_not_a_revision(self):
-        child, policy = self.child(self.plane, revision="A")
-        with self.assertRaisesRegex(ValueError, "separately issued"):
-            validate_roof_revision(self.parent, child, policy=policy)
-
-    def test_circuit_only_revision_requires_identical_retained_evidence(self):
-        child, policy = self.child(DECK, revision="A")
-        policy = replace(policy, changes=policy.changes[:1], locked_fields=("geometry",))
-        validate_roof_revision(self.parent, child, policy=policy)
-        rebound, changed = self.child(DECK, revision="B")
-        with self.assertRaisesRegex(ValueError, "rebind"):
-            validate_roof_revision(self.parent, rebound, policy=changed)
-
-    def test_wrong_parent_blocked_policy_and_revoked_permit(self):
-        child, policy = self.child(self.plane)
-        wrong = replace(child, parent=replace(child.parent, spec_id="f" * 64))
-        with self.assertRaisesRegex(ValueError, "parent"):
-            validate_roof_revision(self.parent, wrong, policy=policy)
-        stop = domain.Hold("safety", "deck", "plane", ("launch", "recommend"), ("new-survey",), "review")
-        with self.assertRaisesRegex(ValueError, "launch"):
-            validate_roof_revision(self.parent, child, policy=replace(policy, holds=domain.HoldSet((stop,))))
-
-    def test_withdrawn_grant_and_active_launch_restriction_block_revision(self):
-        child, policy = self.child(self.plane)
-        block = domain.SourceBlock(1, "register", "B", "a" * 64, "order", 0, 2, "b" * 64)
-        anchors = (domain.Anchor(1, "register", 0, 2, block.content_sha256, True),)
-        owner = domain.Instrument("owner", "campus", "owner", "client", "B", "issued", True, anchors)
-        grant = domain.GrantClaim("order", "owner", "campus", "revision", "grant", ("launch",), anchors)
-        issued = replace(child.ledger, blocks=(block,), instruments=(owner,), grants=(grant,))
-        approved = replace(policy, ledger=issued, granted_uses=("launch",))
-        validate_roof_revision(self.parent, replace(child, ledger=issued), policy=approved)
-        denied = replace(grant, claim_id="withdrawal", supersedes="order", disposition="deny", granted_uses=())
-        restriction = domain.RestrictionClaim("stop", "owner", "deck", "plane", "owner_stop", ("launch",), anchors)
-        stop = domain.Hold("unresolved_conflict", "deck", "plane", ("launch",), ("stop",), "Resolve withdrawal.")
-        register = replace(issued, grants=(grant, denied), restrictions=(restriction,), holds=domain.HoldSet((stop,)))
-        holds = roof_holds(register, child.planes)
-        with self.assertRaisesRegex(ValueError, "positive grant"):
-            replace(approved, ledger=register, holds=holds)
-        with self.assertRaisesRegex(ValueError, "launch"):
-            validate_roof_revision(self.parent, replace(child, ledger=register, holds=holds),
-                                   policy=replace(policy, ledger=register, holds=holds))
-
-    def test_direct_proposal_cannot_recycle_proposed_parent_authority(self):
-        original = self.parent
-        self.parent = replace(original, ledger=replace(original.ledger, purpose="design"),
-                              wiring=propose_wiring(original.wiring.topology, authorization_ids=("permit",), parent=None))
-        child, policy = self.child(self.plane)
-        with self.assertRaisesRegex(ValueError, "separately authorize"):
-            validate_roof_revision(self.parent, child, policy=policy)
-
-    def test_installed_citation_cannot_be_reinterpreted_as_an_altered_circuit(self):
-        original = self.parent.wiring.topology
-        first, second = original.strings
-        moved = replace(original, strings=(replace(first, mppt=2), second))
-        with self.assertRaisesRegex(ValueError, "installed topology changed"):
-            replace(self.parent, wiring=domain.InstalledWiring(moved, ("wires",)))
-        proposed = propose_wiring(moved, authorization_ids=("permit",), parent=self.parent.wiring)
-        self.assertEqual(proposed.topology.strings[0].mppt, 2)
-        self.assertEqual(original.strings[0].mppt, 1)
-        self.assertEqual(proposed.parent_topology_id, original.topology_id)
-
-    def test_study_only_revision_keeps_restrictions(self):
-        child, policy = self.child(replace(self.plane, roof_authority_id="study"))
-        validate_roof_revision(self.parent, child, policy=policy)
-        self.assertTrue(child.holds.prohibits("recommend"))
-        self.assertEqual(len(child.holds.holds), 4)
-        sensitivity = tuple(item for item in child.holds.holds if item.code == "sensitivity_only")
-        weakened = replace(child, holds=domain.HoldSet(sensitivity))
-        with self.assertRaisesRegex(ValueError, "discarded hold"):
-            validate_roof_revision(self.parent, weakened, policy=policy)
-
-    def test_new_design_and_proposed_parent_lineage(self):
-        first = propose_wiring(topology(), authorization_ids=("initial",), parent=None)
-        self.assertIsNone(first.parent_topology_id)
-        child = propose_wiring(self.circuits, authorization_ids=("child",), parent=first)
-        self.assertEqual(child.parent_topology_id, first.topology.topology_id)
-        with self.assertRaisesRegex(ValueError, "separate"):
-            propose_wiring(self.circuits, authorization_ids=("initial",), parent=first)
-
-    def test_no_implicit_authority_or_identity_revision(self):
-        for citations in ((), ("",), ("wires",), ("permit", "permit"), (" permit",)):
-            with self.subTest(citations=citations), self.assertRaises(ValueError):
-                propose_wiring(self.circuits, authorization_ids=citations, parent=self.parent.wiring)
-        with self.assertRaisesRegex(ValueError, "distinct"):
-            propose_wiring(topology(), authorization_ids=("permit",), parent=self.parent.wiring)
 
 
 class ElectricalTests(KernelCase):
@@ -417,6 +185,33 @@ class ElectricalTests(KernelCase):
         ledger = replace(ledger, facts=ledger.facts + tuple(facts),
                          resolved_ids=ledger.resolved_ids + tuple(item.fact_id for item in facts))
         return replace(design, ledger=ledger)
+
+    def test_certificate_in_subject_and_column_merge_before_current_order_check(self):
+        spec = self.certified(self.spec, short_circuit_current=19, operating_current=19.5)
+        facts = tuple(replace(f, applicability="Inverter", model_column=f.field)
+                      if f.field == "short_circuit_current" else f for f in spec.ledger.facts)
+        spec = replace(spec, ledger=replace(spec.ledger, facts=facts))
+        with self.assertRaisesRegex(ValueError, "merged short-circuit"):
+            validate_electrical(spec, INVERTERS, components=components())
+
+    def test_converter_total_samples_union_of_disjoint_module_temperatures(self):
+        first, second = topology().strings
+        circuits = domain.Topology("mixed", (first, replace(second, module_model="Other", mppt=2)))
+        spec = self.certified(project(circuits), cell_min_temperature=0)
+        ledger = spec.ledger
+        other = replace(ledger.cite("pan", "equipment"), fact_id="other", normalized="Other", applicability="Other")
+        hot = replace(ledger.cite("cert-cell_min_temperature", "cell_min_temperature"), fact_id="hot",
+                      field="cell_max_temperature", normalized=70, model_column="Other")
+        ledger = replace(ledger, facts=ledger.facts + (other, hot), resolved_ids=ledger.resolved_ids + ("other", "hot"))
+        extra = replace(spec.equipment[0], model="Other", fact_id="other", sha256="d" * 64)
+        spec = replace(spec, ledger=ledger, equipment=(*spec.equipment, extra))
+        fields = tuple(replace(f, raw="19.1") if f.key == "IDCMax" else f for f in self.ond.fields)
+        parts = (self.pan, replace(self.pan, model="Other", sha256=extra.sha256), replace(self.ond, fields=fields))
+        results = validate_electrical(spec, INVERTERS, components=parts)
+        failure, = [f for f in results if f.status == "hard_infeasible"]
+        self.assertIn("70 degC", failure.detail)
+        self.assertIn("converter total", failure.detail)
+        self.assertTrue({"hot", "cert-cell_min_temperature"} <= set(failure.evidence_ids))
 
     def test_per_terminal_and_concurrent_limits_are_not_interchangeable(self):
         for terminal, tracker, excluded in ((11, 22, False), (9, 22, True), (11, 18, True)):
@@ -636,7 +431,6 @@ class ElectricalTests(KernelCase):
         results = validate_electrical(spec, physical, components=components())
         trackers = {item.subject for item in results if item.status == "pass"}
         self.assertEqual(trackers, {"unit:MPPT:1", "unit:MPPT:2", "second:MPPT:1"})
-        self.assertTrue(spec.holds.prohibits("quote"))
 
     def test_converter_total_is_not_a_per_tracker_rating(self):
         first, second = topology().strings

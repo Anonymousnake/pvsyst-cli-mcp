@@ -12,6 +12,10 @@ Polygon = tuple[tuple[float, float], ...]
 _TOLERANCE_M = 1e-7
 
 
+class GroundFitError(ValueError):
+    """No complete table fits in the usable ground area."""
+
+
 @dataclass(frozen=True, slots=True)
 class GroundOptions(Value):
     """Pitch is horizontal; clearance is measured at the lowest table corner."""
@@ -112,8 +116,8 @@ def _check_grid(boundary, options):
     width = max(across) - min(across) - 2 * options.setback_m
     length = max(along) - min(along) - 2 * options.setback_m
     cell = options.cell_width_m * math.cos(math.radians(options.base_slope_deg))
-    require(width >= cell - _TOLERANCE_M and length >= options.projected_depth_m - _TOLERANCE_M,
-            "no tables fit: check dimensions and setback")
+    if width < cell - _TOLERANCE_M or length < options.projected_depth_m - _TOLERANCE_M:
+        raise GroundFitError("no tables fit: check dimensions and setback")
     rows = 1 + (length - options.projected_depth_m) / options.pitch_m
     require(rows * (1 + width / cell) <= 10_000_000, "layout too large: subdivide the parcel")
 
@@ -239,7 +243,9 @@ def plan_ground_layout(boundary: Polygon, exclusions: tuple[Polygon, ...], *, op
         parcel, cutouts, options.azimuth_deg, options.pitch_m, options.cell_width_m, options.spacing_x_m,
         options.setback_m, options.projected_depth_m, options.base_slope_deg, rise, options.max_table_columns,
     )
-    require(type(rows) in (list, tuple) and rows, "no tables fit: check exclusions, pitch and setback")
+    require(type(rows) in (list, tuple), "invalid ground layout")
+    if not rows:
+        raise GroundFitError("no tables fit: check exclusions, pitch and setback")
     specs = tuple(_table_spec(row, options) for row in rows)
     corners = batch_table_corners_3d_rs(specs)
     return _validated_layout(corners, specs, options, local_boundary, local_cutouts)

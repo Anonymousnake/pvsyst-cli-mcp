@@ -6,6 +6,7 @@ from decimal import Decimal
 import math
 import re
 
+from pvsyst_auto import domain
 from pvsyst_auto.domain import (
     FIELD_SPECS, Finding, InstalledWiring, Inverter, NativeComponentSnapshot, ProjectSpec, require,
 )
@@ -154,36 +155,43 @@ class _Module:
     matrix: tuple[tuple[float, ...], ...]
     extremes: tuple[tuple[float, tuple[float, ...]], ...]
     mu_voc_mv: float | None
+    concurrent: tuple[tuple[float, tuple[float, ...]], ...]
 
 
 def _certificates(ledger, snapshots):
     certificates = defaultdict(dict)
+    ranges = {}
     citations = defaultdict(set)
     resolved = set(ledger.resolved_ids)
     for fact in ledger.facts:
         spec = FIELD_SPECS[fact.field]
-        if spec.authority != "manufacturer" or fact.field == "equipment" or fact.fact_id not in resolved:
+        if fact.field not in domain.COMPONENT_RATING_FIELDS or fact.field == "equipment" or fact.fact_id not in resolved:
             continue
         if fact.scope == "module" and fact.condition == "operating":
             continue
         field = "total_terminals" if fact.scope == "inverter" and fact.field == "terminal_count" else fact.field
         for key in _certificate_targets(fact, ledger.scope, snapshots):
-            previous = certificates[key].setdefault(field, fact.normalized)
-            require(abs(previous - fact.normalized) <= spec.tolerance, f"conflicting certificate {field} for {key[1]}")
+            value = fact.normalized
+            low, high = ranges.get((key, field), (value, value))
+            low, high = min(low, value), max(high, value)
+            require(Decimal(str(high)) - Decimal(str(low)) <= Decimal(str(spec.tolerance)),
+                    f"conflicting certificate {field} for {key[1]}")
+            ranges[key, field] = low, high
+            certificates[key][field] = low
             citations[key].add(fact.fact_id)
     return certificates, citations
 
 
 def _certificate_targets(fact, scope, snapshots):
-    if fact.field in ("cell_min_temperature", "cell_max_temperature"):
-        for kind, model in snapshots:
-            columns = ("project", "survey", fact.field, scope, model)
-            if kind == "PAN" and fact.applicability in (scope, model) and fact.model_column in columns:
-                yield kind, model
-        return
-    key = ("PAN" if fact.scope == "module" else "OND", fact.model_column)
-    if key in snapshots and fact.applicability in (scope, fact.model_column):
-        yield key
+    kind = "PAN" if fact.scope == "module" else "OND"
+    targets = {(kind, model) for model in (fact.applicability, fact.model_column)
+               if (kind, model) in snapshots}
+    require(len(targets) <= 1, "ambiguous component certificate model")
+    if targets:
+        yield from targets
+    elif (fact.field in ("cell_min_temperature", "cell_max_temperature") and fact.applicability == scope
+          and fact.model_column in ("project", "survey", fact.field, scope)):
+        yield from (key for key in snapshots if key[0] == "PAN")
 
 
 def _temperature_points(certificate):
@@ -206,13 +214,14 @@ def _temperature_coverage(modules, certificates):
     return coverage
 
 
-def _module(pan, certificate):
+def _module(pan, certificate, concurrent=()):
     fields = _fields(pan)
     params = _parameters(pan, fields)
     limits = [_number(fields, name) for name in ("VMaxIEC", "VMaxUL") if name.casefold() in fields]
     require(all(limit > 0 for limit in limits), "invalid module system voltage rating")
     extremes = _temperature_points(certificate)
-    points = _REFERENCE_POINTS + tuple(point for point in extremes if point not in _REFERENCE_POINTS)
+    samples = tuple(dict.fromkeys((*extremes, *concurrent)))
+    points = _REFERENCE_POINTS + tuple(point for point in samples if point not in _REFERENCE_POINTS)
     matrix = _solve(params, points)
     power, voltage, current, voc, isc = matrix[0]
     require(math.isclose(params.voc, voc, rel_tol=1e-5) and math.isclose(params.isc, isc, rel_tol=1e-5),
@@ -228,7 +237,8 @@ def _module(pan, certificate):
     return _Module(min(params.vmp, voltage), max(params.vmp, voltage), params.voc,
                    max(params.imp, current), params.isc, min(limits, default=None), tuple(matrix[:len(_REFERENCE_POINTS)]),
                    tuple((point[1], matrix[points.index(point)]) for point in extremes),
-                   _number(fields, "muVocSpec", optional=True))
+                   _number(fields, "muVocSpec", optional=True),
+                   tuple((point[1], matrix[points.index(point)]) for point in samples))
 
 
 @dataclass(frozen=True, slots=True)
@@ -317,6 +327,10 @@ def _limits(ond, certificate):
     require(minimum < min(maximum, absolute), "no common certified voltage window")
     operating = min(operating, certificate.get("operating_current", operating))
     short = min(short, certificate.get("short_circuit_current", short))
+    require(short >= operating, "merged short-circuit rating must cover the operating rating")
+    if "terminal_current" in certificate and "terminal_short_circuit" in certificate:
+        require(certificate["terminal_short_circuit"] >= certificate["terminal_current"],
+                "terminal short-circuit rating must cover the operating rating")
     return _Limits(terminals, operating, short, minimum, maximum, absolute, total or alternate,
                    certificate.get("terminal_current"), certificate.get("terminal_short_circuit"))
 
@@ -423,9 +437,24 @@ def _terminal_findings(subject, strings, modules, limits, evidence):
                 yield Finding("hard_infeasible", subject, evidence, detail)
 
 
+def _qualified_modules(snapshots, certificates, groups):
+    """Evaluate each PAN once, including every other endpoint on its physical inverter."""
+    connected = defaultdict(set)
+    for (inverter, _), strings in groups.items():
+        connected[inverter].update(item.module_model for item in strings)
+    samples = defaultdict(set)
+    for models in connected.values():
+        points = {point for model in models for point in _temperature_points(certificates["PAN", model])}
+        for model in models:
+            samples[model].update(points)
+    return {model: _module(item, certificates[kind, model], sorted(samples[model]))
+            for (kind, model), item in snapshots.items() if kind == "PAN"}
+
+
 def _concurrent_currents(strings, modules):
-    points = [dict(modules[string.module_model].extremes) for string in strings]
-    for temperature in sorted(set.intersection(*(set(rows) for rows in points))):
+    connected = [modules[string.module_model] for string in strings]
+    points = [dict(module.concurrent) for module in connected]
+    for temperature in sorted({t for module in connected for t, _ in module.extremes}):
         operating = math.fsum(rows[temperature][2] for rows in points)
         short = math.fsum(rows[temperature][4] for rows in points)
         yield temperature, operating, short
@@ -476,16 +505,16 @@ def validate_electrical(
     physical, groups = _allocation(spec, inverters, snapshots)
     certificates, proof = _certificates(spec.ledger, snapshots)
     limits = {model: _limits(item, certificates[kind, model]) for (kind, model), item in snapshots.items() if kind == "OND"}
-    modules = {model: _module(item, certificates[kind, model]) for (kind, model), item in snapshots.items() if kind == "PAN"}
+    modules = _qualified_modules(snapshots, certificates, groups)
     planes = {plane.plane_id: plane for plane in spec.planes}
     wiring = spec.wiring
-    authority = wiring.supporting_fact_ids if type(wiring) is InstalledWiring else wiring.authorization_ids
+    register = wiring.supporting_fact_ids if type(wiring) is InstalledWiring else ()
     totals = defaultdict(list)
     evidence = defaultdict(set)
     findings = []
     for (inverter_id, mppt), strings in sorted(groups.items()):
         model = physical[inverter_id].model
-        refs = {citations["OND", model], *authority, *proof["OND", model]}
+        refs = {citations["OND", model], *register, *proof["OND", model]}
         refs.update(citations["PAN", item.module_model] for item in strings)
         for item in strings:
             refs.update(proof["PAN", item.module_model])
