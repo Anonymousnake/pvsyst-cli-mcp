@@ -120,7 +120,7 @@ class WeatherExtractionTests(unittest.TestCase):
             return extract_documents("P", (site, Document("met.csv", "source", "A", raw)))[0]
 
         self.assertEqual(decode(data).series.ghi_w_m2, (1, 2))
-        for bad in (data.replace(b"125", b"126"), data.replace(b"35.01", b"35.011")):
+        for bad in (data.replace(b"125", b"126").replace(b",", b"|"), data.replace(b"35.01", b"35.011")):
             gap, = decode(bad).gaps
             self.assertTrue(gap.blocks_launch)
             self.assertRegex(gap.detail, "met.csv.*CSV line.*station coordinate mismatch")

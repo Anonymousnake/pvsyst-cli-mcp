@@ -60,10 +60,23 @@ def _number(cell: str, ratio=(1, 1)) -> float:
     return value
 
 
-def header_line(text):
-    """Use the same first nonblank, non-metadata line for dispatch and delimiter selection."""
-    return next((line for line in StringIO(text, newline="")
+def _header_format(text):
+    line = next((line for line in StringIO(text, newline="")
                  if line.strip() and not line.lstrip().startswith("#")), "")
+    separators = [mark for mark in (",", ";", "\t", "|") if mark in line]
+    if len(separators) != 1:
+        raise ValueError("expected one CSV delimiter")
+    return line, separators[0]
+
+
+def interval_header(text):
+    """Probe just the header with the same delimiter rules as the interval reader."""
+    try:
+        line, delimiter = _header_format(text)
+        row, = csv.reader([line], delimiter=delimiter, strict=True)
+    except (ValueError, csv.Error):
+        return ()
+    return tuple(cell.strip() for cell in row)
 
 
 def _nonempty_rows(reader):
@@ -83,11 +96,8 @@ def _reader(data, offset, cadence):
         text = data.decode("utf-8-sig")
     except UnicodeError:
         raise ValueError("expected UTF-8 CSV") from None
-    header = header_line(text)
-    separators = [mark for mark in (",", ";", "\t", "|") if mark in header]
-    if len(separators) != 1:
-        raise ValueError("expected one CSV delimiter")
-    return csv.reader(StringIO(text, newline=""), delimiter=separators[0], strict=True)
+    _, delimiter = _header_format(text)
+    return csv.reader(StringIO(text, newline=""), delimiter=delimiter, strict=True)
 
 
 def _metadata_rows(reader, cadence):

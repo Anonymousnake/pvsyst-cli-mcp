@@ -366,11 +366,11 @@ class EmailTests(unittest.TestCase):
                 b'Content-Transfer-Encoding: quoted-printable\n\nOffer\n--x\nContent-Type: text/html\n\n<p>HTML</p>'
                 b'\n--x\nContent-Type: text/csv\nContent-Disposition: attachment\n\nA,B\n--x--\n')
         result = _decode('offer.eml', mail)
-        self.assertTrue(result.view.endswith('Offer'))
-        self.assertEqual([g.blocks_launch for g in result.gaps], [False, False])
-        gap, = _decode('offer.eml', mail.replace(b'Offer', b'Offer=00')).gaps
-        self.assertTrue(gap.blocks_launch)
-        self.assertRegex(gap.detail, 'offer.eml.*NUL')
+        self.assertEqual((result.view.splitlines()[-1], [g.blocks_launch for g in result.gaps]), ('Offer', [False, False]))
+        for bad in (mail.replace(b'Offer', b'Offer=00'), b'Subject: =?utf-8?q?A=00B?=\n' + mail):
+            gap, = _decode('offer.eml', bad).gaps
+            self.assertTrue(gap.blocks_launch)
+            self.assertRegex(gap.detail, 'offer.eml.*NUL')
 
 
 class TableTests(unittest.TestCase):

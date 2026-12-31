@@ -224,11 +224,12 @@ def _email(doc):
             continue
         data = part.get_payload(decode=True)
         body = data.decode(part.get_content_charset() or "utf-8")
-        require("\0" not in body, "NUL in email body")
         require(not part.defects, "invalid MIME encoding")
         parts.append(body)
     headers = [f"{key}: {value}" for key, value in message.items()]
-    return _plain(doc, "\n".join(headers + parts), gaps=tuple(gaps))
+    text = "\n".join(headers + parts)
+    require("\0" not in text, "NUL in email text")
+    return _plain(doc, text, gaps=tuple(gaps))
 
 
 def _machine(doc, name, **kwargs):
@@ -358,15 +359,7 @@ def _register(doc, book):
 
 
 def _interval_format(doc, text):
-    # Inspect only the header. Never materialize a TableCell per hourly measurement.
-    line = weather.header_line(text)
-    if not line:
-        return None
-    try:
-        header = tuple(cell.raw.strip() for cell in tables.extract_table_rows(line)[0])
-    except ValueError:
-        # A quoted multiline header belongs to the full table reader.
-        return None
+    header = weather.interval_header(text)
     if weather.weather_header(header):
         return "weather"
     if doc.kind == "load":
