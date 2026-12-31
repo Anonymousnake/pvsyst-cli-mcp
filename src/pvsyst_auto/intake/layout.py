@@ -10,6 +10,8 @@ from unicodedata import category
 from ..domain import require
 
 
+_ANNOTATIONS = frozenset({'TEXT', 'MTEXT', 'DIMENSION', 'LINE', 'CIRCLE', 'LEADER', 'MULTILEADER'})
+IGNORED_ENTITY = 'ignored_dxf_entity'
 METRES = {1: 0.0254, 2: 0.3048, 3: 1609.344, 4: 0.001, 5: 0.01, 6: 1.0, 7: 1000.0,
           8: 1e-6, 9: 0.0000254, 10: 0.9144, 14: 0.1}
 
@@ -61,20 +63,25 @@ def groups(lines):
 
 
 def sections(items):
+    require(items and items[-1].code == 0 and items[-1].value == 'EOF', 'missing_dxf_eof')
     active = None
     body = {}
     for index, item in enumerate(items):
         if item.code == 0 and item.value == 'SECTION':
             require(not active and index + 1 < len(items), 'invalid_dxf_section')
             name = items[index + 1]
-            require(name.code == 2 and name.value not in body, 'ambiguous_dxf_section')
+            require(name.code == 2 and name.value and name.value not in body, 'ambiguous_dxf_section')
             active = name.value
             body[active] = []
         elif item.code == 0 and item.value == 'ENDSEC':
             require(active, 'invalid_dxf_endsec')
             active = None
+        elif item.code == 0 and item.value == 'EOF':
+            require(index == len(items) - 1, 'invalid_dxf_eof')
         elif active:
             body[active].append(item)
+        else:
+            require(item.code == 999, 'invalid_dxf_section')
     require(not active and 'ENTITIES' in body, 'missing_or_incomplete_entities')
     return body
 
@@ -175,7 +182,7 @@ def _ring(entity, scale, locator):
     require(entity[0].value in ('LWPOLYLINE', 'POLYLINE'), 'unsupported_dxf_entity')
     stop = next((index for index, item in enumerate(entity[1:], 1) if item.code == 0), len(entity))
     layer = single(entity[:stop], 8)
-    require(layer.strip() and layer.strip() != '0', 'missing_plane_layer')
+    require(layer.strip(), 'missing_plane_layer')
     for group in entity:
         if group.code == 8:
             require(all(category(ch) not in {'Cc', 'Cf', 'Zl', 'Zp'} for ch in group.value), 'invalid_dxf_layer')
@@ -183,6 +190,8 @@ def _ring(entity, scale, locator):
     require(_digits(flags) and int(flags) in (1, 129), 'open_or_nonplanar_dxf')
     points = list(vertices(entity, scale))
     area = validate_ring(points)
+    if layer.strip() == '0':
+        return None
     return DxfRing(layer, tuple(points), area, locator)
 
 
@@ -205,7 +214,11 @@ def _drawing(text):
         locator = f'line:{first.line}-{end}:{first.value}'
         citations[locator] = ''.join(lines[first.line - 1:end]).rstrip('\r\n')
         try:
-            rings.append(_ring(entity, scale, locator))
+            ring = None if first.value in _ANNOTATIONS else _ring(entity, scale, locator)
+            if ring is None:
+                issues.append((IGNORED_ENTITY, locator))
+            else:
+                rings.append(ring)
         except ValueError as error:
             issues.append((str(error), locator))
     return DxfExtraction(scale, tuple(rings), tuple(issues)), unit, citations

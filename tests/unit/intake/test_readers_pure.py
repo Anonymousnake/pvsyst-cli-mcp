@@ -10,7 +10,8 @@ import os
 from pathlib import Path
 import sys
 import unittest
-from zipfile import ZipFile
+from unittest.mock import MagicMock, call
+from zipfile import ZIP_BZIP2, ZIP_DEFLATED, ZipFile
 import zlib
 
 # Direct isolated unittest discovery otherwise finds a system wheel before this checkout.
@@ -18,7 +19,11 @@ if not __package__ and sys.flags.isolated and os.environ.get('PVSYST_TEST_INSTAL
     sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'src'))
 
 from pvsyst_auto import domain
-from pvsyst_auto.intake import layout, pdf, registers, tables, tokens, weather
+from pvsyst_auto.intake import bundle, layout, pdf, registers, tables, tokens, weather
+
+
+def _decode(name, data):
+    return bundle.extract_documents('P', (bundle.Document(name, 'source', 'A', data),))[0]
 
 
 class DependencyTests(unittest.TestCase):
@@ -182,6 +187,9 @@ class PdfTests(unittest.TestCase):
         self.assertEqual(pdf.text_layer(data), (pdf.PositionedCell(1, 20, 20, text),))
         self.assertEqual(reports[0].cells[0].text.encode(), text.encode())
         self.assertTrue(all(p.cells == () for p in reports[1:]))
+        decoded = _decode('report.pdf', data)
+        self.assertEqual(decoded.view, text)
+        self.assertEqual([g.blocks_launch for g in decoded.gaps], [False] * 3)
 
     def test_unicode_font_map_ranges_and_text_array_spacing(self):
         cmap = (b'2 beginbfchar <01> <4E2D> <02> <6587> endbfchar\n'
@@ -335,11 +343,34 @@ class LayoutTests(unittest.TestCase):
                           'invalid_coordinate', 'unsupported_dxf_entity'])
         self.assertEqual(len({locator for _, locator in result.issues}), 5)
 
+    def test_dxf_annotations_require_a_valid_boundary(self):
+        ring = _polyline('Roof', [(0, 0), (2, 0), (0, 2)])
+        notes = ''.join(f'0\n{kind}\n8\n0\n' for kind in ('TEXT', 'MTEXT', 'DIMENSION', 'LINE', 'CIRCLE'))
+        notes += ring.replace('Roof', '0')
+        result = _decode('plan.dxf', _drawing(notes, ring).encode())
+        self.assertEqual((len(result.facts), [g.blocks_launch for g in result.gaps]), (1, [False] * 6))
+        cross = _polyline('Bad', [(0, 0), (2, 2), (0, 2), (2, 0)])
+        for text in (_drawing(notes), _drawing(ring, cross)):
+            self.assertTrue(any(g.blocks_launch for g in _decode('plan.dxf', text.encode()).gaps))
+
     def test_unbound_scale_and_malformed_drawing_are_not_assumed(self):
         for text in (_drawing(unit=0), _drawing().replace('$INSUNITS', '$OTHER'), _drawing() + '0\n',
                      _drawing().replace('HEADER', '头'), _drawing().replace('ENDSEC', '')):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 layout.extract_dxf(text)
+
+
+class EmailTests(unittest.TestCase):
+    def test_plain_body_with_other_parts_and_decoded_nul(self):
+        mail = (b'Content-Type: multipart/mixed; boundary=x\n\n--x\nContent-Type: text/plain\n'
+                b'Content-Transfer-Encoding: quoted-printable\n\nOffer\n--x\nContent-Type: text/html\n\n<p>HTML</p>'
+                b'\n--x\nContent-Type: text/csv\nContent-Disposition: attachment\n\nA,B\n--x--\n')
+        result = _decode('offer.eml', mail)
+        self.assertTrue(result.view.endswith('Offer'))
+        self.assertEqual([g.blocks_launch for g in result.gaps], [False, False])
+        gap, = _decode('offer.eml', mail.replace(b'Offer', b'Offer=00')).gaps
+        self.assertTrue(gap.blocks_launch)
+        self.assertRegex(gap.detail, 'offer.eml.*NUL')
 
 
 class TableTests(unittest.TestCase):
@@ -362,43 +393,65 @@ class TableTests(unittest.TestCase):
                 tables.extract_table_rows(invalid)
 
     def test_xlsx_cells_hidden_sheets_formulas_and_unsafe_xml(self):
-        def build(extra=(), *, doctype=False):
+        hidden = ('<worksheet><sheetData><row r="7"><c r="C7"><v>12</v></c>'
+                  '<c><v>8</v></c></row></sheetData></worksheet>')
+
+        def build(sheet=hidden, compression=0):
             buf = BytesIO()
-            wb = ('<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
-                  'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>'
+            wb = ('<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>'
                   '<sheet name="报价单" sheetId="1" r:id="r1"/>'
-                  '<sheet name="Secret" sheetId="2" state="hidden" r:id="r2"/>'
-                  '</sheets></workbook>')
-            rels = ('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-                    '<Relationship Id="r1" Target="worksheets/sheet1.xml"/>'
+                  '<sheet name="Secret" sheetId="2" state="hidden" r:id="r2"/></sheets></workbook>')
+            rels = ('<Relationships><Relationship Id="r1" Target="worksheets/sheet1.xml"/>'
                     '<Relationship Id="r2" Target="worksheets/sheet2.xml"/></Relationships>')
-            shared = '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>组件</t></si></sst>'
+            shared = '<sst><si><r><t>组件</t></r><rPh><t>phonetic</t></rPh></si></sst>'
             sheet1 = ('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
-                      '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="inlineStr"><is><t>Mono361</t></is></c>'
+                      '<row r="1"><c r="A1" t="s"><v>0</v></c>'
+                      '<c r="B1" t="inlineStr"><is><t>Mono361</t><rPh><t>abc</t></rPh></is></c>'
                       '<c r="C1" t="b"><v>1</v></c><c r="D1"><v>108</v></c><c r="E1"><f>SUM(D1:D1)</f></c></row>'
                       '</sheetData></worksheet>')
-            if doctype:
-                sheet1 = '<!DOCTYPE x>' + sheet1
-            with ZipFile(buf, 'w') as zf:
+            with ZipFile(buf, 'w', compression) as zf:
                 zf.writestr('xl/workbook.xml', wb)
                 zf.writestr('xl/_rels/workbook.xml.rels', rels)
                 zf.writestr('xl/sharedStrings.xml', shared)
                 zf.writestr('xl/worksheets/sheet1.xml', sheet1)
-                zf.writestr('xl/worksheets/sheet2.xml', '<worksheet><sheetData/></worksheet>')
-                for name, body in extra:
-                    zf.writestr(name, body)
+                zf.writestr('xl/worksheets/sheet2.xml', sheet)
+                zf.writestr('xl/comments1.xml', '<comments/>')
+                zf.writestr('xl/charts/chart1.xml', '<c/>')
             return buf.getvalue()
 
-        extracted = tables.extract_xlsx(build((('xl/comments1.xml', '<comments/>'), ('xl/charts/chart1.xml', '<c/>'))))
-        self.assertEqual([sheet.name for sheet in extracted.sheets], ['报价单'])
+        extracted = tables.extract_xlsx(build())
+        self.assertEqual([sheet.name for sheet in extracted.sheets], ['报价单', 'Secret'])
         self.assertEqual([(c.locator, c.raw) for c in extracted.sheets[0].rows[0]],
                          [('sheet:报价单!A1', '组件'), ('sheet:报价单!B1', 'Mono361'),
                           ('sheet:报价单!C1', 'TRUE'), ('sheet:报价单!D1', '108')])
-        codes = {(code, loc) for code, loc, _ in extracted.issues}
-        self.assertEqual(codes, {('extraction_gap', 'sheet:报价单!E1'), ('extraction_gap', 'sheet:Secret'),
-                                 ('extraction_gap', 'xl/comments1.xml'), ('unsupported_format', 'xl/charts/chart1.xml')})
-        with self.assertRaisesRegex(ValueError, 'unsafe_xlsx_xml'):
-            tables.extract_xlsx(build(doctype=True))
+        decoded = _decode('quote.xlsx', build(compression=ZIP_DEFLATED))
+        self.assertEqual({(g.code, g.locator) for g in decoded.gaps},
+                         {('extraction_gap', 'sheet:报价单!E1'), ('extraction_gap', 'sheet:Secret'),
+                          ('extraction_gap', 'xl/comments1.xml'), ('unsupported_format', 'xl/charts/chart1.xml')})
+        self.assertEqual(decoded.view, '组件\tMono361\tTRUE\t108\n\t\t12\t8')
+        self.assertEqual(decoded.spans[-1][0], 'sheet:Secret:row:7')
+        self.assertEqual([g.blocks_launch for g in decoded.gaps], [False] * 4)
+        for encoding in ('utf-8', 'utf-16'):
+            xml = ' ' * 5000 + '<!DOCTYPE worksheet [<!ENTITY x "v">]>' + hidden
+            with self.assertRaisesRegex(ValueError, 'unsafe_xlsx_xml'):
+                tables.extract_xlsx(build(xml.encode(encoding)))
+        for bad in (build('<broken>'), build().replace(b'<worksheet>', b'<worksheez>')):
+            with self.assertRaisesRegex(ValueError, '^invalid_xlsx_archive$'):
+                tables.extract_xlsx(bad)
+        for ref in ('A0', 'XFE7'):
+            with self.assertRaisesRegex(ValueError, 'invalid_cell_ref'):
+                tables.extract_xlsx(build(hidden.replace('C7', ref)))
+        with self.assertRaisesRegex(ValueError, 'compression'):
+            tables.extract_xlsx(build(compression=ZIP_BZIP2))
+
+    def test_xlsx_reads_at_most_one_byte_over_budget_even_if_size_is_understated(self):
+        archive = MagicMock()
+        archive.getinfo.return_value.file_size = 1
+        read = archive.open.return_value.__enter__.return_value.read
+        read.side_effect = [b' ' * 65536, b' ']
+        with self.assertRaisesRegex(ValueError, 'xml_limit'):
+            tables._xml_part(archive, 'xl/workbook.xml', [65536])
+        self.assertEqual(read.call_args_list, [call(65536), call(1)])
 
 
 _CIRCUIT = b'string,plane,module,count,inverter,mppt'
