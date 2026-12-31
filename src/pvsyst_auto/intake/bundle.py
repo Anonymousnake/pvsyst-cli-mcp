@@ -22,6 +22,7 @@ _MEDIA = {
     "json": "application/json", "pan": "text/plain", "ond": "text/plain",
     "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 }
+_MAX_XLSX_VIEW_BYTES = 16 * 1024 * 1024
 _CIRCUIT = ("string", "plane", "module", "count", "inverter", "mppt")
 _LEADS = {"circuit_ref", "destination", "positive_m", "negative_m", "metal", "area_mm2", "loop20_ohm", "loop55_ohm"}
 _SPEC_FIELDS = frozenset(key for key, spec in domain.FIELD_SPECS.items()
@@ -136,8 +137,22 @@ def json_object(data: bytes) -> dict:
     return value
 
 
-def _gap(doc, code, locator, detail):
-    return domain.ExtractionGap(doc.logical_id, code, locator, detail)
+def _gap(doc, code, locator, detail, *, blocks_launch=True):
+    return domain.ExtractionGap(doc.logical_id, code, locator, detail, blocks_launch)
+
+
+def _decode_failure(doc, error):
+    summary = f"Cannot decode {doc.name} ({type(error).__name__})."
+    if isinstance(error, ImportError):
+        summary += " Install the matching component codec and engineering kernel to decode this source."
+    reason = str(error)
+    if error.__cause__:
+        reason += f" ({error.__cause__})"
+    try:
+        return _gap(doc, "extraction_gap", "document", f"{summary} {reason[:512]}")
+    except ValueError:
+        # An exception can contain a machine path forbidden in evidence records.
+        return _gap(doc, "extraction_gap", "document", summary)
 
 
 def _text(doc):
@@ -176,32 +191,45 @@ def _pdf(doc):
     offset = 0
     for page in pdf.extract_pdf_pages(doc.data):
         if not page.has_text_layer:
-            gaps.append(_gap(doc, "missing_text_layer", f"page:{page.page}", "Provide a text layer for this page."))
+            gaps.append(_gap(doc, "missing_text_layer", f"page:{page.page}",
+                             "Page has no extractable text.", blocks_launch=False))
         for row in pdf.page_rows(page.cells):
             text = "\t".join(cell.text for cell in row)
             rows.append(text)
             end = offset + len(text.encode())
             spans.append((row[0].locator, offset, end))
             offset = end + 1
-    if not rows and not gaps:
+    if not rows:
         gaps.append(_gap(doc, "missing_text_layer", "document", "No PDF pages with text."))
     return Decoded(doc, "pdf", "\n".join(rows), tuple(spans), gaps=tuple(gaps))
+
+
+def _mime_parts(message):
+    """Never promote the body of an attached message to the enclosing message."""
+    yield message
+    if message.is_multipart() and not message.is_attachment():
+        for part in message.iter_parts():
+            yield from _mime_parts(part)
 
 
 def _email(doc):
     message = BytesParser(policy=policy.default).parsebytes(doc.data)
     parts, gaps = [], []
-    for index, part in enumerate(message.walk(), 1):
-        if part.is_multipart():
+    for index, part in enumerate(_mime_parts(message), 1):
+        if part.is_multipart() and not part.is_attachment():
             continue
         if part.get_content_type() != "text/plain" or part.is_attachment():
-            gaps.append(_gap(doc, "unsupported_format", f"part:{index}", "Supply this MIME part separately."))
-        else:
-            data = part.get_payload(decode=True)
-            parts.append(data.decode(part.get_content_charset() or "utf-8"))
-            require(not part.defects, "invalid MIME encoding")
+            gaps.append(_gap(doc, "unsupported_format", f"part:{index}",
+                             f"Skipped MIME part ({part.get_content_type()}).", blocks_launch=False))
+            continue
+        data = part.get_payload(decode=True)
+        body = data.decode(part.get_content_charset() or "utf-8")
+        require(not part.defects, "invalid MIME encoding")
+        parts.append(body)
     headers = [f"{key}: {value}" for key, value in message.items()]
-    return _plain(doc, "\n".join(headers + parts), gaps=tuple(gaps))
+    text = "\n".join(headers + parts)
+    require("\0" not in text, "NUL in email text")
+    return _plain(doc, text, gaps=tuple(gaps))
 
 
 def _machine(doc, name, **kwargs):
@@ -273,7 +301,10 @@ def _component(doc, book):
 
 def _drawing(doc, book):
     drawing = layout.extract_dxf(_text(doc))
-    gaps = tuple(_gap(doc, "extraction_gap", locator, code) for code, locator in drawing.issues)
+    gaps = tuple(_gap(doc, "extraction_gap", locator, f"{doc.name} ({code})",
+                      blocks_launch=code != layout.IGNORED_ENTITY) for code, locator in drawing.issues)
+    if not drawing.rings and not any(gap.blocks_launch for gap in gaps):
+        gaps += (_gap(doc, "extraction_gap", "document", f"No closed DXF polygons in {doc.name}."),)
     rows, spans = [], []
     offset = 0
     for ring in drawing.rings:
@@ -286,9 +317,19 @@ def _drawing(doc, book):
         end = offset + len(line.encode())
         spans.append((ring.locator, offset, end))
         offset = end + 1
-    require(drawing.rings or gaps, "missing DXF entities")
     return Decoded(doc, "dxf", "\n".join(rows), tuple(spans), machine=True,
                    drawing=drawing, facts=tuple(book.facts), gaps=gaps)
+
+
+def _xlsx_row(row, remaining):
+    # Both shared strings and gaps between columns can expand well beyond the source XML.
+    fields = [""] * row[-1].col
+    size = len(fields) - 1
+    for cell in row:
+        size += len(cell.raw.encode())
+        require(size <= remaining, "xlsx_view_limit_exceeded")
+        fields[cell.col - 1] = cell.raw
+    return "\t".join(fields), size
 
 
 def _xlsx(doc):
@@ -297,14 +338,15 @@ def _xlsx(doc):
     offset = 0
     for sheet in workbook.sheets:
         for row in sheet.rows:
-            text = "\t".join(cell.raw for cell in row)
+            text, size = _xlsx_row(row, _MAX_XLSX_VIEW_BYTES - offset)
             rows.append(text)
-            end = offset + len(text.encode())
+            end = offset + size
             spans.append((f"sheet:{sheet.name}:row:{row[0].row}", offset, end))
             offset = end + 1
-    gaps = tuple(_gap(doc, code, locator, detail) for code, locator, detail in workbook.issues)
+    gaps = tuple(_gap(doc, code, locator, detail, blocks_launch=False)
+                 for code, locator, detail in workbook.issues)
     if not rows and not gaps:
-        gaps = (_gap(doc, "extraction_gap", "document", "No nonempty worksheet cells."),)
+        gaps = (_gap(doc, "extraction_gap", "document", "No nonempty worksheet cells.", blocks_launch=False),)
     return Decoded(doc, "xlsx", "\n".join(rows), tuple(spans), gaps=gaps)
 
 
@@ -317,15 +359,7 @@ def _register(doc, book):
 
 
 def _interval_format(doc, text):
-    # Inspect only the header. Never materialize a TableCell per hourly measurement.
-    line = next((line for line in StringIO(text) if not line.lstrip().startswith("#")), "")
-    if not line:
-        return None
-    try:
-        header = tuple(cell.raw.strip() for cell in tables.extract_table_rows(line)[0])
-    except ValueError:
-        # A quoted multiline header belongs to the full table reader.
-        return None
+    header = weather.interval_header(text)
     if weather.weather_header(header):
         return "weather"
     if doc.kind == "load":
@@ -346,12 +380,16 @@ def _intervals(doc, kind, site, book):
         series = reader(doc.data, utc_offset_minutes=offset, cadence_seconds=cadence)
         if site:
             tags = weather.station_metadata(doc.data, offset, cadence)
-            for tag, expected in (("#Latitude", site.latitude), ("#Longitude", site.longitude),
-                                  ("#Altitude", site.elevation_m)):
-                require(tag not in tags or float(tags[tag][0]) == expected, "station coordinate mismatch")
-    except ValueError:
-        gap = _gap(doc, "extraction_gap", "document",
-                   f"Check {kind} samples, station coordinates, UTC offset and cadence.")
+            for tag, expected, limit in (("#Latitude", site.latitude, 0.01), ("#Longitude", site.longitude, 0.01),
+                                         ("#Altitude", site.elevation_m, 25)):
+                if tag in tags:
+                    value, line = tags[tag]
+                    # Allow roundoff at the inclusive weather tolerance boundary.
+                    tolerance = limit + 1e-12 if kind == "weather" else 0
+                    require(abs(float(value) - expected) <= tolerance,
+                            f"CSV line {line}: station coordinate mismatch ({tag} {value}, expected {expected})")
+    except ValueError as error:
+        gap = _decode_failure(doc, error)
         return _machine(doc, kind, interval_site=site, gaps=(gap,))
     if kind == "weather":
         book.add(Token(doc.name, "header"), "weather_file", doc.name, "declared", "project", book.project)
@@ -421,10 +459,7 @@ def _decode(doc, scope, site):
         if ext in ("txt", "md") or _json_format(doc, "claims"):
             return _plain(doc, _text(doc))
     except (ValueError, TypeError, LookupError, OverflowError, ImportError) as error:
-        detail = f"Cannot decode {ext} input ({type(error).__name__})."
-        if isinstance(error, ImportError):
-            detail = "Install the matching component codec and engineering kernel to decode this source."
-        gap = _gap(doc, "extraction_gap", "document", detail)
+        gap = _decode_failure(doc, error)
         return Decoded(doc, ext, "", (), gaps=(gap,))
     gap = _gap(doc, "unsupported_format", "document", "Provide a supported source or an accessible text version.")
     return Decoded(doc, ext, "", (), gaps=(gap,))

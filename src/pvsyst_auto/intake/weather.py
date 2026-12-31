@@ -25,6 +25,8 @@ _NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?
 _ISO = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}(?::00)?(?:Z|[+-][0-9]{2}:[0-5][0-9])?")
 _DATE_FIELDS = {"year", "month", "day", "hour", "minute"}
 _STAMPS = {"timestamp", "timestamp_utc"}
+_AUXILIARY = {"dni", "poa", "direct_normal_irradiance", "plane_of_array_irradiance",
+              "rh", "rh_%", "rh%", "rh_pct", "relative_humidity", "relative_humidity_%", "relative_humidity_pct"}
 _ROLES = {
     "ghi": "ghi", "dhi": "dhi", "tamb": "temperature", "t_amb": "temperature",
     "temperature": "temperature", "temp": "temperature", "windvel": "wind", "wind": "wind",
@@ -58,6 +60,31 @@ def _number(cell: str, ratio=(1, 1)) -> float:
     return value
 
 
+def _header_format(text):
+    line = next((line for line in StringIO(text, newline="")
+                 if line.strip() and not line.lstrip().startswith("#")), "")
+    separators = [mark for mark in (",", ";", "\t", "|") if mark in line]
+    if len(separators) != 1:
+        raise ValueError("expected one CSV delimiter")
+    return line, separators[0]
+
+
+def interval_header(text):
+    """Probe just the header with the same delimiter rules as the interval reader."""
+    try:
+        line, delimiter = _header_format(text)
+        row, = csv.reader([line], delimiter=delimiter, strict=True)
+    except (ValueError, csv.Error):
+        return ()
+    return tuple(cell.strip() for cell in row)
+
+
+def _nonempty_rows(reader):
+    for row in reader:
+        if (len(row) > 1 and reader.dialect.delimiter != "\t") or any(cell.strip() for cell in row):
+            yield row
+
+
 def _reader(data, offset, cadence):
     if type(offset) is not int or not -720 <= offset <= 840:
         raise ValueError("fixed UTC offset must be integer minutes in -720..840")
@@ -69,25 +96,22 @@ def _reader(data, offset, cadence):
         text = data.decode("utf-8-sig")
     except UnicodeError:
         raise ValueError("expected UTF-8 CSV") from None
-    header = next((line for line in StringIO(text) if not line.lstrip().startswith("#")), "")
-    separators = [mark for mark in (",", ";", "\t", "|") if mark in header]
-    if len(separators) != 1:
-        raise ValueError("expected one CSV delimiter")
-    return csv.reader(StringIO(text, newline=""), delimiter=separators[0], strict=True)
+    _, delimiter = _header_format(text)
+    return csv.reader(StringIO(text, newline=""), delimiter=delimiter, strict=True)
 
 
 def _metadata_rows(reader, cadence):
     tags = {}
     lines = {}
-    for row in reader:
+    for index, row in enumerate(_nonempty_rows(reader)):
         cells = [cell.strip() for cell in row]
-        if not cells or not cells[0].startswith("#"):
+        if not cells[0].startswith("#"):
             break
         key = cells[0]
         hourly = {"#Weather data hourly data", "#Meteo hourly data", "#TMY hourly data"}
         subhourly = {"#Weather data sub-hourly data", "#Meteo sub-hourly data",
                      "#Weather data subhourly data", "#Meteo subhourly data"}
-        if reader.line_num == 1 and key in hourly | subhourly:
+        if index == 0 and key in hourly | subhourly:
             if (cadence and (key in subhourly) != (cadence < 3600)) or any(cells[1:]):
                 raise ValueError("station identifier conflicts with cadence")
             continue
@@ -201,10 +225,10 @@ def extract_weather_legend(data: bytes) -> WeatherLegend:
 
 
 def _heading(name):
-    key = name.strip().casefold()
+    key = name.strip().casefold().replace("²", "2")
     if key in _CAPTIONS:
         return _CAPTIONS[key]
-    key = key.replace(" ", "_").replace("²", "2")
+    key = key.replace(" ", "_")
     if key in ("interval_start", "record_time", "timestamp_local", "local_timestamp", "interval_start_local"):
         return "timestamp", None
     if key == "interval_start_utc":
@@ -225,6 +249,8 @@ def _heading(name):
                 key = key.removesuffix("_" + suffix)
                 unit = symbol
                 break
+    if key in _AUXILIARY:
+        return key, unit
     return _ROLES.get(key), unit
 
 
@@ -238,7 +264,7 @@ def weather_header(names):
         if any(declared) and not all(declared):
             return False
         for role, unit in headings:
-            if unit:
+            if role in measures and unit:
                 _scale(role, unit, 3600)
     except ValueError:
         return False
@@ -300,23 +326,29 @@ def _headings(header, legend):
 
 
 def _canonical_unit(unit):
-    return "degC" if unit in ("deg.C", "degC", "°C", "C") else unit.replace("²", "2")
+    unit = unit.strip().replace("²", "2")
+    key = unit.casefold()
+    if key in ("deg.c", "degc", "°c", "c"):
+        return "degC"
+    if key in ("w/m2", "wh/m2", "kwh/m2", "m/s"):
+        return _SUFFIXES[key]
+    return unit
 
 
 def _scale(role, unit, cadence):
     """Return an exact ratio so conversion precedes rounding to binary floats."""
     if role == "wind":
-        if unit != "m/s":
+        if _canonical_unit(unit) != "m/s":
             raise ValueError("WindVel requires an explicit m/s speed column")
         return (1, 1)
     if unit.startswith("[") and unit.endswith("]"):
         unit = unit[1:-1]
-    if role == "temperature" and unit in ("deg.C", "degC", "°C", "C"):
+    if role == "temperature" and _canonical_unit(unit) == "degC":
         return (1, 1)
     if role in ("ghi", "dhi"):
         scales = {"W/m2": (1, 1), "Wh/m2": (3600, cadence),
                   "kWh/m2": (3_600_000, cadence), "MJ/m2": (1_000_000, cadence)}
-        unit = unit.replace("²", "2")
+        unit = _canonical_unit(unit)
     elif role in ("load", "power"):
         if role == "power" and unit not in ("W", "kW"):
             raise ValueError("P Load requires W or kW; use an explicit interval energy column for Wh or kWh")
@@ -333,6 +365,8 @@ def _schema_roles(headings, weather):
     roles = set(names)
     if len(roles) != len(names):
         raise ValueError("duplicate or ambiguous CSV columns")
+    if weather:
+        roles -= _AUXILIARY
     measures = roles - _DATE_FIELDS - _STAMPS - {"station"}
     if weather:
         if not {"ghi", "temperature"} <= measures <= {"ghi", "dhi", "temperature", "wind"}:
@@ -357,10 +391,10 @@ def _units(headings, reader, measures):
     declared = [unit for role, unit in headings if role in measures]
     if all(declared):
         return [unit for role, unit in headings]
-    units = [cell.strip() for cell in next(reader, ())]
+    units = [cell.strip() for cell in next(_nonempty_rows(reader), ())]
     if len(units) != len(headings) or any(declared):
         raise ValueError("use explicit units in all headings or a separate units row")
-    if any(unit for (role, symbol), unit in zip(headings, units) if role not in measures):
+    if any(unit for (role, symbol), unit in zip(headings, units) if role not in measures and role not in _AUXILIARY):
         raise ValueError("expected empty time units and explicit measurement units")
     return units
 
@@ -422,7 +456,7 @@ def _station(row, expected):
 def _columns(reader, year, names, scales, delta, cadence, station_id):
     stamps = []
     columns = {role: [] for role in scales}
-    for cells in reader:
+    for cells in _nonempty_rows(reader):
         if len(cells) != len(names):
             raise ValueError("CSV row width differs from header")
         row = dict(zip(names, (cell.strip() for cell in cells)))

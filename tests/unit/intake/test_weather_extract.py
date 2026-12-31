@@ -13,6 +13,7 @@ if not __package__ and sys.flags.isolated and os.environ.get('PVSYST_TEST_INSTAL
     sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'src'))
 
 from pvsyst_auto.domain import LoadSeries, WeatherSeries
+from pvsyst_auto.intake.bundle import Document, extract_documents
 from pvsyst_auto.intake.weather import extract_load, extract_weather, extract_weather_legend
 
 
@@ -108,6 +109,22 @@ class WeatherExtractionTests(unittest.TestCase):
         self.assertIsNone(result.wind_m_s)
         self.assertIsNone(result.dhi_w_m2)
 
+    def test_weather_dispatch_with_blank_lines_auxiliary_channels_and_station_rounding(self):
+        site = Document("Station.json", "source", "A",
+                        b'{"site":"S","latitude":35,"longitude":116,"elevation_m":100,"offset":0}')
+        data = (b"\n#Weather data hourly data\n#Latitude,35.01\n#Longitude,115.999999\n#Altitude,125\n\n"
+                b"Date,DNI,GHI,POA,Tamb,RH,WindVel\n\n,W/m2,w/m2,W/m2,DEGC,%,M/S\n"
+                b"2024-01-01 00:00,0,1,0,9,54,0\n  \n2024-01-01 01:00,0,2,0,8,54,3\n")
+
+        def decode(raw):
+            return extract_documents("P", (site, Document("met.csv", "source", "A", raw)))[0]
+
+        self.assertEqual(decode(data).series.ghi_w_m2, (1, 2))
+        for bad in (data.replace(b"125", b"126").replace(b",", b"|"), data.replace(b"35.01", b"35.011")):
+            gap, = decode(bad).gaps
+            self.assertTrue(gap.blocks_launch)
+            self.assertRegex(gap.detail, "met.csv.*CSV line.*station coordinate mismatch")
+
     def test_station_metadata_and_mixed_interval_energy(self):
         data = (b"#Weather data sub-hourly data\n#Time step;15 min\n#Time Zone;5.75\n#Year;2024\n"
                 b"Month;Day;Hour;Minute;GHI;DHI;Tamb\n;;;;MJ/m2;Wh/m2;deg.C\n"
@@ -151,7 +168,7 @@ class WeatherExtractionTests(unittest.TestCase):
             extract_weather(data, utc_offset_minutes=285, cadence_seconds=3600)
 
     def test_leap_day_duplicate_gap_and_reversal_are_not_sorted_or_filled(self):
-        header = b"timestamp,ghi_w_m2,temperature_c\n2024-02-28T23:55,0,8\n"
+        header = b"timestamp,ghi_w_m2,temperature_c\n2024-02-28T23:55,0,8\n\n"
         for stamp in ("02-28T23:55", "02-28T23:50", "02-29T00:05", "03-01T00:00"):
             with self.subTest(stamp=stamp), self.assertRaisesRegex(ValueError, "unaligned timestamps"):
                 extract_weather(header + f"2024-{stamp},0,7\n".encode(), utc_offset_minutes=-720,
@@ -193,7 +210,7 @@ class WeatherExtractionTests(unittest.TestCase):
             data = f"Date;GHI;Tamb;{column}\n;W/m2;degC;m/s\n2024-01-01 00:00;0;1;36\n"
             with self.subTest(column=column), self.assertRaises(ValueError):
                 extract_weather(data.encode(), utc_offset_minutes=0, cadence_seconds=3600)
-        for unit in ("km/h", "m/sec", "[m/s]", "M/S", "m/s (km/h)"):
+        for unit in ("km/h", "m/sec", "[m/s]", "m/s (km/h)"):
             data = f"Date;GHI;Tamb;WindVel\n;W/m2;degC;{unit}\n2024-01-01 00:00;0;1;36\n"
             with self.subTest(unit=unit), self.assertRaisesRegex(ValueError, "m/s"):
                 extract_weather(data.encode(), utc_offset_minutes=0, cadence_seconds=3600)
