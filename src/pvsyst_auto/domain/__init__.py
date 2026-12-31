@@ -3,16 +3,13 @@
 import json
 
 from .claims import (
-    Anchor, AssuranceLevel, BlockDisposition, BlockDispositionKind, ClaimDisposition, DeltaOp,
-    DeltaOpKind, DiagnosticCode, ExtractionGap, FactContext, GrantClaim, Instrument, InstrumentRole,
-    InstrumentState, IntakeState, MeterScope, OptionDeltaSpec, RestrictionClaim, ReviewAttestation,
-    ReviewMethod, ReviewVerdict, SettlementScope, Socket, SourceBlock, SourceDocument, TariffBand,
-    TypedDiagnostic, VerificationDimensions, VerifyState,
+    DiagnosticCode, ExtractionGap, FactContext, IntakeState, MeterScope, SettlementScope, Socket,
+    SourceBlock, SourceDocument, TariffBand, TypedDiagnostic, VerificationDimensions, VerifyState,
 )
 from .evidence import (
-    FIELD_SPECS, CandidateFact, ConflictRecord, Derivation, EvidenceChoice, EvidenceInput,
-    EvidenceLedger, ExtractionBatch, FieldSpec, GridInterval, GridLimit, Source,
-    conflicting_grid_intervals, grid_conflicts, unbound_controllers, uncovered_controller_intervals,
+    COMPONENT_RATING_FIELDS, FIELD_SPECS, CandidateFact, ConflictRecord, Derivation, EvidenceInput,
+    EvidenceLedger, ExtractionBatch, FieldSpec, GridInterval, GridLimit, Source, conflicting_grid_intervals,
+    grid_conflicts, unbound_controllers, uncovered_controller_intervals, with_derived_facts,
 )
 from .execution import (
     Attempt, Dependency, IntervalReadback, IntervalSeries, LossObservation, NativeExecutionPlan,
@@ -20,13 +17,14 @@ from .execution import (
 )
 from .observations import LoadSeries, NativeComponentSnapshot, NativeField, WeatherSeries
 from .physical import (
-    AuthorizedChange, ConstraintPolicy, Equipment, Finding, InstalledWiring, Inverter, Loss,
-    ModelPlan, ParentLineage, PhysicalIntent, Plane, ProjectSpec, ProposedWiring, StringAssignment,
-    Topology, ZeroLossBasis,
+    ConstraintPolicy, DirectDesignSpec, Equipment, Family, Finding, GeometrySpec, InputProvenance,
+    InstalledWiring, Inverter, Loss, ModelPlan, Objective, ParentLineage, PhysicalIntent, Plane,
+    PricingSpec, ProjectSpec, ProposedWiring, ProvenanceKind, SiteSpec, StringAssignment, TariffPeriodSpec,
+    Topology, WiringSpec,
 )
 from .study import (
-    Adjudication, Asset, CandidatePlan, NeedsVerification, ReceiptBinding, Recommended, SealedRequest,
-    Settlement, StudyArtifact, StudyPlan, Tie, Withheld, effective_permitted_uses, review_lineage_compatible,
+    Adjudication, Asset, CandidatePlan, Completed, NeedsVerification, Outcome, ReceiptBinding,
+    Recommended, SealedRequest, Settlement, StudyArtifact, StudyPlan, Tie, Withheld,
 )
 from .values import Digest, Hold, HoldSet, Purpose, Scope, Use, canonical_bytes, decode_value, fingerprint, require
 
@@ -47,34 +45,32 @@ def _unique_object(pairs):
     return result
 
 
-def decode_record(payload: bytes, *, trusted_reviews: tuple[ReviewAttestation, ...] = ()):
-    """Only accept trusted attestations independently authenticated by the host."""
+def decode_record(payload: bytes):
     require(type(payload) is bytes, "expected UTF-8 bytes")
     data = json.loads(payload.decode("utf-8"), object_pairs_hook=_unique_object)
     require(type(data) is dict, "expected record object")
     for record_type in RECORD_TYPES:
         if record_type.__name__ == data.get("type"):
-            return decode_value(record_type, data, authenticated=trusted_reviews)
+            return decode_value(record_type, data)
     raise ValueError("unknown record tag")
 
 
 __all__ = (
-    "RECORD_TYPES", "EvidenceLedger", "ProjectSpec", "ConstraintPolicy", "ModelPlan", "NativeReceipt",
-    "Adjudication", "StudyArtifact", "encode_record", "decode_record", "fingerprint", "FIELD_SPECS",
-    "CandidateFact", "ConflictRecord", "Derivation", "EvidenceChoice", "EvidenceInput", "FieldSpec",
-    "Source", "Attempt", "Dependency", "IntervalReadback", "IntervalSeries", "LossObservation",
-    "NativeExecutionPlan", "OutputContract", "Runtime", "SavedModel", "VerificationFinding",
-    "AuthorizedChange", "Equipment", "Finding", "InstalledWiring", "Inverter", "Loss", "ParentLineage",
-    "PhysicalIntent", "Plane", "ProposedWiring", "StringAssignment", "Topology", "ZeroLossBasis",
-    "Asset", "CandidatePlan", "NeedsVerification", "ReceiptBinding", "Recommended", "SealedRequest",
-    "Settlement", "StudyPlan", "Tie", "Withheld", "Hold", "HoldSet", "Use",
-    "ExtractionBatch", "LoadSeries", "NativeComponentSnapshot", "NativeField", "WeatherSeries",
-    "Anchor", "AssuranceLevel", "BlockDisposition", "BlockDispositionKind", "ClaimDisposition",
-    "DeltaOp", "DeltaOpKind", "DiagnosticCode", "ExtractionGap", "FactContext", "GrantClaim",
-    "Instrument", "InstrumentRole", "InstrumentState", "IntakeState", "MeterScope", "OptionDeltaSpec",
-    "RestrictionClaim", "ReviewAttestation", "ReviewMethod", "ReviewVerdict", "SettlementScope",
-    "Socket", "SourceBlock", "SourceDocument", "TariffBand", "TypedDiagnostic", "VerificationDimensions",
-    "VerifyState", "Digest", "Purpose", "Scope", "GridInterval", "GridLimit", "conflicting_grid_intervals",
-    "grid_conflicts", "unbound_controllers", "uncovered_controller_intervals", "effective_permitted_uses",
-    "review_lineage_compatible",
+    "Adjudication", "Asset", "Attempt", "COMPONENT_RATING_FIELDS", "CandidateFact", "CandidatePlan",
+    "Completed", "ConflictRecord", "ConstraintPolicy", "Dependency", "Derivation", "DiagnosticCode",
+    "Digest", "DirectDesignSpec", "Equipment", "EvidenceInput", "EvidenceLedger", "ExtractionBatch",
+    "ExtractionGap", "FIELD_SPECS", "FactContext", "Family", "FieldSpec", "Finding", "GeometrySpec",
+    "GridInterval", "GridLimit", "Hold", "HoldSet", "InputProvenance", "InstalledWiring", "IntakeState",
+    "IntervalReadback", "IntervalSeries", "Inverter", "LoadSeries", "Loss", "LossObservation",
+    "MeterScope", "ModelPlan", "NativeComponentSnapshot", "NativeExecutionPlan", "NativeField",
+    "NativeReceipt", "NeedsVerification", "Objective", "Outcome", "OutputContract", "ParentLineage",
+    "PhysicalIntent", "Plane", "PricingSpec", "ProjectSpec", "ProposedWiring", "ProvenanceKind",
+    "Purpose", "RECORD_TYPES", "ReceiptBinding", "Recommended", "Runtime", "SavedModel", "Scope",
+    "SealedRequest", "Settlement", "SettlementScope", "SiteSpec", "Socket", "Source", "SourceBlock",
+    "SourceDocument", "StringAssignment", "StudyArtifact", "StudyPlan", "TariffBand", "TariffPeriodSpec",
+    "Tie", "Topology", "TypedDiagnostic", "Use", "VerificationDimensions", "VerificationFinding",
+    "VerifyState", "WeatherSeries", "WiringSpec", "Withheld", "canonical_bytes",
+    "conflicting_grid_intervals", "decode_record", "decode_value", "encode_record", "fingerprint",
+    "grid_conflicts", "require", "unbound_controllers", "uncovered_controller_intervals",
+    "with_derived_facts",
 )

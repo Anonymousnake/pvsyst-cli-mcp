@@ -1,17 +1,13 @@
-"""Immutable inspection workflow, semantic equivalence and archive-only replay."""
+"""Direct design assembly from typed inputs and short machine-readable samples."""
 
 from dataclasses import replace
-from datetime import datetime, timezone
-from hashlib import sha256
-from io import BytesIO
 import json
 import unittest
-from unittest.mock import Mock, patch
-from zipfile import ZipFile
+from unittest.mock import patch
 
 from pvsyst_auto import domain
-from pvsyst_auto.intake import Document, Station, apply_review, bind_submission, inspect_documents, reconstruct_inspection
-from pvsyst_auto.service import StudyService, approved_owner, collect_missing_inputs
+from pvsyst_auto.intake import Document, inspect_documents, prepare_design
+from pvsyst_auto.intake.claims import scalar
 from tests.support import plant
 
 
@@ -19,458 +15,125 @@ def source(name, text, kind="source"):
     return Document(name, kind, "1", text.encode())
 
 
-def machine():
-    station = Station("Hill", 35, 116, 100, 480)
-    return (Document("station.json", "station", "1", domain.canonical_bytes(station)),
-            source("weather.tsv", "timestamp\tGHI_Wm2\tTamb_C\n2026-01-01 08:00\t240\t15\n2026-01-01 09:00\t250\t16\n"),
-            source("load.csv", "timestamp,Load_kW\n2026-01-01 08:00,2\n2026-01-01 09:00,3\n"),
-            source("wiring.csv", "string,plane,module,count,inverter,mppt\nS1,A,M1,12,I1,1\n", "installed"))
+class PacketTests(unittest.TestCase):
+    def setUp(self):
+        self.design = plant.design(roof=True)
+        self.inputs = dict(module_snapshot=plant.panel_sample("Mono361").snapshot,
+                           inverter_snapshot=plant.inverter_sample("Grid20").snapshot,
+                           weather_series=domain.WeatherSeries("c" * 64, (0, 3600), 3600, (0, 75), (10, 11)))
 
+    def decode_sample(self, data, *, kind):
+        sample = plant.panel_sample("Mono361") if kind == "PAN" else plant.inverter_sample("Grid20")
+        self.assertEqual(data, sample.data)
+        return sample.snapshot
 
-def submission():
-    def item(name, role, block, body):
-        return dict(id=name, instrument=role, at=[dict(block=block)], body=body)
+    def test_direct_inputs_keep_zero_distinct_from_missing(self):
+        wiring = domain.WiringSpec(modules_per_string=18, string_count=3)
+        design = replace(self.design, wiring=wiring, unverified_items=("核对排水口",))
+        prepared = prepare_design(design, **self.inputs)
+        self.assertEqual(prepare_design(prepared.design, **self.inputs), prepared)
+        self.assertIsNone(prepared.design.export_limit_kw)
+        self.assertEqual((prepared.design.total_quantity, prepared.design.wiring_loss, prepared.design.mismatch),
+                         (54, 0.015, 0.02))
+        origins = {item.parameter: item for item in prepared.provenance}
+        self.assertEqual(origins["grid.export_limit_kw"].source, "default_no_export_cap")
+        self.assertEqual(origins["total_quantity"].source, "derived_from_wiring")
+        self.assertEqual(origins["wiring_loss"].kind, "system_default")
+        self.assertEqual(origins["module"].kind, "user_assumption")
+        self.assertIn("核对排水口", prepared.unverified_items)
+        self.assertIn("未核验屋面结构荷载与剖面细节", prepared.unverified_items)
+        self.assertFalse(prepared.ledger.holds.holds)
+        self.assertFalse(any(f.field == "export_limit" for f in prepared.ledger.facts))
+        zero = replace(design, export_limit_kw=0, approved_capacity_kw=20, wiring_loss=0, mismatch=0)
+        limited = prepare_design(zero, **self.inputs)
+        values = {f.field: f.normalized for f in limited.ledger.facts}
+        self.assertEqual((values["export_limit"], values["approved_capacity"], values["mismatch"]), (0, 20, 0))
+        limit = next(p for p in limited.provenance if p.parameter == "grid.export_limit_kw")
+        self.assertEqual((limit.kind, limit.value), ("user_assumption", "0 kW"))
+        self.assertEqual(set(prepared.unverified_items) - set(limited.unverified_items),
+                         {"未提供并网限电参数，本次按无额外限电计算"})
 
-    instruments = [dict(id=role, issuer=role, role=role, state="issued", revision="1", signed=True,
-                        at=[dict(block=number)]) for number, role in enumerate(("owner", "grid", "commercial"), 1)]
-    claims = [
-        item("G", "owner", 1, dict(kind="grant", purpose="design", uses=["launch", "recommend", "quote"],
-                                    candidates=["A"], start_limit=2, disposition="grant")),
-        item("R", "owner", 1, dict(kind="restrict", subject="P", scope="project", code="study",
-                                    prohibited_uses=["construct"])),
-        item("L", "grid", 2, dict(kind="grid", field="export_limit", meter="M", direction="export",
-                                   value="500", unit="kW")),
-        item("T", "commercial", 3, dict(kind="band", account="MAIN", currency="CNY", rate="0.12", direction="import")),
-    ]
-    return dict(version="bind.v1", instruments=instruments, claims=claims,
-                remaining=[dict(state="background", reason="footer", at=[dict(block=4)])])
-
-
-def packet():
-    return inspect_documents("P", (source("业主授权.txt", "同意投运，禁止施工。\n并网限值 500 kW\n电价 0.12\n附注"),))
-
-
-def review(item):
-    return dict(version="review.v1", uses=["recommend", "quote"], method="engineer", verdict="agree",
-                proof_ref="signed-record", target_sha256=domain.fingerprint("review-target", item.bundle_id,
-                                                                          item.claim_set_sha256,
-                                                                          item.disposition_sha256))
-
-
-def station_claims(read, cadence=900, offset=480):
-    number = next(block.block_id for block in read.blocks if block.source_id == "survey.txt")
-    anchors = [dict(block=number)]
-    instruments = [dict(id=role, issuer=role, role=role, revision="1", state="issued", signed=True, at=anchors)
-                   for role in ("owner", "surveyor")]
-    values = dict(site="Hill", latitude=35, longitude=116, elevation_m=100, utc_offset_minutes=offset,
-                  calendar="standard", cadence_seconds=cadence)
-    claims = []
-    for field, value in values.items():
-        body = dict(kind="datum", field=field, subject="Hill", scope="project", condition="declared", value=value)
-        role = "owner" if field == "site" else "surveyor"
-        claims.append(dict(id=field, instrument=role, at=anchors, body=body))
-    return dict(version="bind.v1", instruments=instruments, claims=claims, remaining=[])
-
-
-def interval_packet(metadata="", minute="15", load_kind="load"):
-    weather = source("met.csv", metadata + "timestamp,GHI_Wm2,Tamb_C\n"
-                     "2026-01-01 08:00,200,20\n" + f"2026-01-01 08:{minute},210,21\n")
-    load = source("demand.tsv", "timestamp\tLoad_kW\n2026-01-01 08:00\t3\n"
-                  f"2026-01-01 08:{minute}\t4\n", load_kind)
-    survey = source("survey.txt", "Hill 35,116 100m UTC+8 standard")
-    return inspect_documents("P", (survey, weather, load))
-
-
-class IntervalTests(unittest.TestCase):
-    def test_one_whole_block_per_machine_file_with_exact_series(self):
-        times = [f"2026-02-01 {hour:02}:00" for hour in range(24)]
-        met = "timestamp,GHI_Wm2,Tamb_C\r\n" + "".join(f"{t},{i},12\r\n" for i, t in enumerate(times))
-        demand = "timestamp,Load_kW\n" + "".join(f"{t},{i + 1}\n" for i, t in enumerate(times))
-        result = inspect_documents("P", (source("met.csv", met), source("demand.csv", demand)))
-        self.assertEqual(result.coverage_summary()["machine_decoded"], 2)
-        self.assertEqual(len(result.blocks), 2)
-        self.assertEqual(len(result.dispositions), 2)
-        self.assertEqual(len(result.assets()["evidence/traceability.csv"].splitlines()), 3)
-        for doc, block in zip(result.documents, result.blocks, strict=True):
-            self.assertEqual((block.locator, block.start_utf8, block.end_utf8), ("document", 0, len(doc.data)))
-            self.assertEqual(block.view_sha256, sha256(doc.data).hexdigest())
-            self.assertEqual(block.content_sha256, block.view_sha256)
-            self.assertEqual(result.block_texts[block.block_id].encode(), doc.data)
-        self.assertEqual(result.weather().ghi_w_m2, tuple(range(24)))
-        self.assertEqual(result.load().load_kw, tuple(range(1, 25)))
-        self.assertEqual(result.load().timestamps_utc, result.weather().timestamps_utc)
-
-    def test_bound_station_recovers_subhourly_data_and_replays_review(self):
-        metadata = "#Time Zone,8\n#Time step,15 min\n#Latitude,35\n#Longitude,116\n#Altitude,100\n"
-        for kind in ("load", "source"):
-            read = interval_packet(metadata, load_kind=kind)
-            self.assertTrue(read.holds.prohibits("launch"))
-            self.assertEqual(len(read.extraction_gaps), 2)
-            self.assertEqual(read.coverage_summary()["machine_decoded"], 2)
-            self.assertEqual(read.blocks[-1].block_id, 3)
-            self.assertEqual(read.blocks[-1].source_id, "survey.txt")
-            bound = bind_submission(read, station_claims(read))
-            self.assertEqual(bound.blocks, read.blocks)
-            self.assertEqual(bound.block_texts, read.block_texts)
-            self.assertEqual(bound.dispositions[:2], read.dispositions)
-            self.assertEqual(bound.site(), Station("Hill", 35, 116, 100, 480, "standard", 900))
-            self.assertEqual(bound.intake_state, "ready")
-            self.assertFalse(bound.extraction_gaps)
-            self.assertFalse(bound.holds.holds)
-            self.assertEqual([f.normalized for f in bound.batch.facts if f.field == "weather_file"], ["met.csv"])
-            start = int(datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp())
-            for series in (bound.weather(), bound.load()):
-                self.assertEqual(series.cadence_seconds, 900)
-                self.assertEqual(series.timestamps_utc, (start, start + 900))
-            self.assertEqual(bound.weather().ghi_w_m2, (200, 210))
-            self.assertEqual(bound.load().load_kw, (3, 4))
-            reviewed = apply_review(bound, review(bound), trusted=True, reviewer_id="engineer")
-            replay = reconstruct_inspection("P", reviewed.assets(), trusted_reviews=reviewed.reviews)
-            self.assertEqual(replay, reviewed)
-            self.assertEqual(replay.assets(), reviewed.assets())
-
-    def test_successful_provisional_clock_is_replaced_and_correctable(self):
-        met = source("met.csv", "timestamp,GHI_Wm2,Tamb_C\n2026-01-01 08:00,200,20\n")
-        load = source("demand.csv", "timestamp,Load_kW\n2026-01-01 08:00,3\n")
-        read = inspect_documents("P", (source("survey.txt", "Station observations"), load, met))
-        self.assertFalse(read.extraction_gaps)
-        before = read.weather().timestamps_utc[0]
-        first = bind_submission(read, station_claims(read, cadence=3600))
-        self.assertEqual(first.weather().timestamps_utc, (before - 8 * 3600,))
-        self.assertEqual(first.load().timestamps_utc, first.weather().timestamps_utc)
-        updated = dict(station_claims(first, cadence=3600, offset=60), corrects=first.evidence_id)
-        corrected = bind_submission(first, updated)
-        self.assertEqual(corrected.weather().timestamps_utc, (before - 3600,))
-        self.assertEqual(corrected.load().timestamps_utc, corrected.weather().timestamps_utc)
-        self.assertEqual(corrected.blocks, read.blocks)
-        removed = dict(station_claims(corrected), corrects=corrected.evidence_id)
-        removed["claims"].pop()
-        result = bind_submission(corrected, removed)
-        self.assertEqual(result.weather(), read.weather())
-        self.assertEqual(result.load(), read.load())
-        self.assertEqual(result, reconstruct_inspection("P", result.assets()))
-
-    def test_binding_invalidates_a_provisionally_successful_weather_file(self):
-        met = source("met.csv", "#Latitude,36\ntimestamp,GHI_Wm2,Tamb_C\n2026-01-01 08:00,200,20\n")
-        read = inspect_documents("P", (met, source("survey.txt", "Hill at latitude 35")))
-        self.assertFalse(read.extraction_gaps)
-        self.assertTrue(read.weather())
-        self.assertIn("weather_file", {f.field for f in read.batch.facts})
-        bound = bind_submission(read, station_claims(read, cadence=3600))
-        self.assertTrue(bound.holds.prohibits("launch"))
-        self.assertEqual(bound.extraction_gaps[0].code, "extraction_gap")
-        self.assertEqual(read.blocks, bound.blocks)
-        self.assertNotIn("weather_file", {f.field for f in bound.batch.facts})
-        with self.assertRaises(ValueError):
-            bound.weather()
-        self.assertEqual(bound, reconstruct_inspection("P", bound.assets()))
-
-    def test_bound_station_mismatch_keeps_block_and_removes_provisional_observations(self):
-        for tag in ("#Latitude,36", "#Longitude,115", "#Altitude,101", "#Time Zone,0", "#Time step,60 min"):
-            with self.subTest(tag=tag):
-                read = interval_packet(tag + "\n")
-                bound = bind_submission(read, station_claims(read))
-                self.assertEqual(bound.blocks, read.blocks)
-                self.assertEqual(bound.dispositions[:2], read.dispositions)
-                self.assertTrue(bound.holds.prohibits("launch"))
-                self.assertEqual(bound.intake_state, "blocked")
-                self.assertEqual([(g.source_id, g.code) for g in bound.extraction_gaps],
-                                 [("met.csv", "extraction_gap")])
-                self.assertFalse(any(f.field == "weather_file" for f in bound.batch.facts))
-                with self.assertRaises(ValueError):
-                    bound.weather()
-                self.assertEqual(bound.load().load_kw, (3, 4))
-                self.assertEqual(bound, reconstruct_inspection("P", bound.assets()))
-
-
-class InspectionTests(unittest.TestCase):
-    def test_machine_ready_and_no_lazy_decoding(self):
-        result = inspect_documents("P", machine())
-        self.assertEqual(result.intake_state, "ready")
-        self.assertEqual(result.assurance_level, "machine_structured")
-        coverage = result.coverage_summary()
-        self.assertEqual(coverage["total"], coverage["machine_decoded"])
-        self.assertEqual(coverage["documents"], 4)
-        keys = {row["key"] for row in collect_missing_inputs(result, purpose="as_built")}
-        self.assertTrue({"weather", "total_quantity", "owner_grant"} <= keys)
-        self.assertFalse(keys & {"station", "wiring", "load", "tariff", "roof_authority"})
-        with patch("pvsyst_auto.intake.bundle._decode", side_effect=AssertionError), \
-                patch("pvsyst_auto.intake.weather.extract_weather", side_effect=AssertionError), \
-                patch("pvsyst_auto.intake.registers.extract_circuit_register", side_effect=AssertionError):
-            self.assertEqual(result.weather().ghi_w_m2, (240, 250))
-            self.assertEqual(result.weather().timestamps_utc, result.load().timestamps_utc)
-            self.assertEqual(result.site(), Station("Hill", 35, 116, 100, 480))
-            self.assertEqual(result.document("weather"), machine()[1])
-            topology, rows = result.register(True)
-            self.assertEqual(topology.strings, tuple(row.assignment for row in rows))
-            self.assertTrue(result.assets())
-            self.assertTrue(result.disclosure_rows())
-        self.assertEqual(result, reconstruct_inspection("P", result.assets()))
-
-    def test_mixed_packet_only_needs_documentary_coverage(self):
-        result = inspect_documents("P", (*machine(), *packet().documents))
-        self.assertEqual(result.intake_state, "needs_binding")
-        count = result.coverage_summary()["machine_decoded"]
-        data = submission()
-        for row in data["instruments"] + data["claims"] + data["remaining"]:
-            row["at"][0]["block"] += count
-        result = bind_submission(result, data)
-        self.assertEqual(result.intake_state, "ready")
-        self.assertEqual(result.coverage_summary()["machine_decoded"], count)
-        self.assertEqual(result.coverage_summary()["claimed"], 3)
-        self.assertEqual(result.assurance_level, "operator_interpreted")
-
-    def test_register_delta_selects_typed_option_and_all_operand_families(self):
-        doc = source("strings.csv", "string,plane,module,count,inverter,mppt\nS1,A,M,12,I1,1", "proposal")
-        other = source("other.csv", "string,plane,module,count,inverter,mppt\nS2,A,M,10,I1,1", "proposal")
-        read = inspect_documents("P", (*packet().documents, doc, other))
-        data = submission()
-        for row in data["instruments"] + data["claims"] + data["remaining"]:
-            row["at"][0]["block"] += read.coverage_summary()["machine_decoded"]
-        socket = dict(inverter="I1", mppt=1, terminal="T")
-        operations = [
-            dict(op="keep", target="M"), dict(op="set", target="P", field="active", after_value=True),
-            dict(op="adjust", target="P", field="tilt", before_value=18, after_value=19, unit="deg"),
-            dict(op="replace", target="I1", component_model="I2", component_sha256="1" * 64),
-            dict(op="add", target="I3", component_model="I2"),
-            dict(op="transfer", target="S1", source_socket=socket, destination_socket=dict(socket, mppt=2)),
-            dict(op="disconnect", target="S2"),
-            dict(op="resize", target="S3", field="count", before_value=12, after_value=13, unit="count"),
-            dict(op="register", target="A", register_source_id="strings.csv"),
-            dict(op="lock", target="P", field="pitch"),
-        ]
-        body = dict(kind="delta", base_type="survey", base_ref="S", operations=operations)
-        data["claims"].append(dict(id="D", instrument="owner", at=data["instruments"][0]["at"], body=body, option="A"))
-        result = bind_submission(read, data)
-        self.assertEqual(result.register(False, candidate_id="A")[0].strings[0].string_id, "S1")
-        self.assertEqual(len(result.deltas[0].operations), 10)
-        with self.assertRaises(ValueError):
-            result.register(False, candidate_id="B")
-
-    def test_documentary_claims_cannot_be_laundered_as_machine_data(self):
-        doc = source("operator.claims.json", json.dumps(submission()), kind="machine_structured")
-        read = inspect_documents("P", (doc,))
-        self.assertEqual(read.assurance_level, "operator_interpreted")
-        self.assertEqual(read.intake_state, "needs_binding")
-        self.assertEqual(read.granted_uses, ())
-        data = submission()
-        data["remaining"] = []
-        for row in data["instruments"] + data["claims"]:
-            row["at"] = [dict(block=1)]
-        result = bind_submission(read, data, provenance="machine_structured")
-        self.assertEqual(result.assurance_level, "operator_interpreted")
-        with self.assertRaises(ValueError):
-            bind_submission(read, data, provenance="independently_reviewed")
-
-    def test_language_invariance_with_source_specific_citations(self):
-        english = inspect_documents("P", (source("owner.txt", "Launch permitted, no construction.\n"
-                                                 "Meter ceiling 500 kW\nTariff 0.12\nFooter"),))
-        left, right = [bind_submission(x, submission()) for x in (english, packet())]
-        self.assertNotEqual(left.bundle_id, right.bundle_id)
-        self.assertNotEqual(left.disclosure_sha256, right.disclosure_sha256)
-        self.assertEqual(left.granted_uses, right.granted_uses)
-        self.assertEqual(left.tariffs, right.tariffs)
-        self.assertEqual(left.holds, right.holds)
-        for a, b in zip(left.grants + left.restrictions, right.grants + right.restrictions, strict=True):
-            self.assertEqual(a, replace(b, anchors=a.anchors))
-
-        def meaning(item):
-            return sorted((f.field, f.normalized, f.unit, f.scope, f.condition, f.applicability, f.model_column)
-                          for f in item.batch.facts)
-
-        self.assertEqual(meaning(left), meaning(right))
-
-    def test_disclosure_pagination_and_immutable_history(self):
-        data = submission()
-        result = bind_submission(packet(), data)
-        data["claims"][0]["body"]["uses"].clear()
-        self.assertTrue(result.submission_records[0]["claims"][0]["body"]["uses"])
-        with self.assertRaises(TypeError):
-            result.submission_records[0]["claims"][0]["id"] = "new"
-        rows = result.disclosure_rows()
-        self.assertEqual(rows[0]["text"], "同意投运，禁止施工。")
-        self.assertEqual(rows[0]["restrictions"][0]["claim_id"], "R")
-        self.assertEqual(rows[3]["disposition"], "background")
-        first, cursor = result.paged_blocks(limit=2)
-        second, end = result.paged_blocks(cursor=cursor)
-        self.assertIsNone(end)
-        self.assertEqual([row["block"] for row in first + second], [1, 2, 3, 4])
-        size = len(json.dumps(first, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode())
-        self.assertEqual(result.paged_blocks(max_bytes=size)[0], first)
-        with self.assertRaises(ValueError):
-            packet().paged_blocks(cursor=cursor)
-        for invalid in (dict(limit=0), dict(max_bytes=10), dict(cursor="2")):
-            with self.assertRaises(ValueError):
-                result.paged_blocks(**invalid)
-
-    def test_unresolved_and_blocking_gaps_survive_binding(self):
-        data = submission()
-        data["remaining"][0]["state"] = "unresolved"
-        blocked = bind_submission(packet(), data)
-        self.assertTrue(blocked.holds.prohibits("launch"))
-        self.assertEqual(blocked.intake_state, "blocked")
-        self.assertEqual(blocked.coverage_summary()["unresolved"], 1)
-        clear = bind_submission(packet(), submission())
-        self.assertNotEqual(clear.disclosure_sha256, blocked.disclosure_sha256)
-        gap = inspect_documents("P", (*packet().documents, source("Appendix.docx", "opaque")))
-        self.assertTrue({"document_binding", "extraction_gap"} <= {row["key"] for row in collect_missing_inputs(gap)})
-        self.assertTrue(bind_submission(gap, submission()).holds.prohibits("launch"))
-
-    def test_correction_cannot_erase_prior_restriction(self):
-        prior = bind_submission(packet(), submission())
-        revised = dict(submission(), corrects=prior.evidence_id)
-        del revised["claims"][1]
-        with self.assertRaisesRegex(ValueError, "supersession_invalid"):
-            bind_submission(prior, revised)
-
-    def test_correction_requires_exact_parent_and_removes_old_review_credit(self):
-        prior = bind_submission(packet(), submission())
-        reviewed = apply_review(prior, review(prior), trusted=True, reviewer_id="E")
-        with self.assertRaises(ValueError):
-            bind_submission(reviewed, submission())
-        corrected = submission()
-        corrected["corrects"] = reviewed.evidence_id
-        corrected["claims"][2]["body"]["value"] = 400
-        changed = bind_submission(reviewed, corrected)
-        self.assertFalse(changed.reviews)
-        self.assertEqual(changed.parent_evidence_id, reviewed.evidence_id)
-        self.assertNotEqual(changed.claim_set_sha256, prior.claim_set_sha256)
-        with self.assertRaises(ValueError):
-            apply_review(changed, review(prior))
-        self.assertEqual(changed, reconstruct_inspection("P", changed.assets(), trusted_reviews=reviewed.reviews))
-
-
-class ReconstructionTests(unittest.TestCase):
-    def test_trusted_review_target_and_zip_only_replay(self):
-        prior = bind_submission(packet(), submission())
-        result = apply_review(prior, review(prior), trusted=True, reviewer_id="E")
-        for member in ("bundle_id", "claim_set_sha256", "disposition_sha256", "disclosure_sha256"):
-            self.assertEqual(getattr(prior, member), getattr(result, member))
-        self.assertNotEqual(prior.evidence_id, result.evidence_id)
-        self.assertEqual(result.evidence_id, result.ledger.evidence_id)
-        self.assertEqual(result.parent_evidence_id, prior.evidence_id)
-        archive = BytesIO()
-        with ZipFile(archive, "w") as zipped:
-            for name, content in result.assets().items():
-                zipped.writestr("study/" + name, content)
-        with ZipFile(archive) as zipped:
-            files = {name: zipped.read(name) for name in zipped.namelist()}
-        with self.assertRaisesRegex(ValueError, "review_untrusted"):
-            reconstruct_inspection("P", files, "study/evidence/")
-        trusted = result.reviews
-        with self.assertRaises(ValueError):
-            reconstruct_inspection("P", files, "study/evidence/", trusted_reviews=(replace(trusted[0], reviewer_id="X"),))
-        self.assertEqual(result, reconstruct_inspection("P", files, "study/evidence/", trusted_reviews=trusted))
-
-    def test_two_reviews_separated_by_a_correction_require_both_proofs(self):
-        bound = bind_submission(packet(), submission())
-        first = apply_review(bound, review(bound), trusted=True, reviewer_id="E1")
-        correction = dict(submission(), corrects=first.evidence_id)
-        correction["claims"][2]["body"]["value"] = 420
-        changed = bind_submission(first, correction)
-        self.assertFalse(changed.reviewed_uses)
-        final = apply_review(changed, review(changed), trusted=True, reviewer_id="E2")
-        self.assertNotEqual(first.review_target, final.review_target)
-        self.assertEqual(final.parent_evidence_id, changed.evidence_id)
-        self.assertEqual([record["after"] for record in final.review_records], [1, 2])
-        assets = final.assets()
-        for incomplete in (first.reviews, final.reviews):
-            with self.assertRaisesRegex(ValueError, "review_untrusted"):
-                reconstruct_inspection("P", assets, trusted_reviews=incomplete)
-        replay = reconstruct_inspection("P", assets, trusted_reviews=first.reviews + final.reviews)
-        self.assertEqual(replay, final)
-        self.assertEqual(replay.assets(), assets)
-
-    def test_untrusted_review_replay_and_asset_tamper(self):
-        item = bind_submission(packet(), submission())
-        result = apply_review(item, review(item))
-        assets = result.assets()
-        self.assertEqual(result, reconstruct_inspection("P", assets))
-        for key in assets:
-            with self.subTest(key=key), self.assertRaises(ValueError):
-                reconstruct_inspection("P", {**assets, key: assets[key] + b" "})
-        with self.assertRaises(ValueError):
-            reconstruct_inspection("P", {**assets, "evidence/source/extra": b"unused"})
-        with self.assertRaises(ValueError):
-            reconstruct_inspection("Q", assets)
-
-    def test_xlsx_and_dxf_ring_blocks_with_optional_load(self):
-        buf = BytesIO()
-        with ZipFile(buf, "w") as zf:
-            zf.writestr("xl/workbook.xml",
-                        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
-                        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>'
-                        '<sheet name="Data" sheetId="1" r:id="r1"/></sheets></workbook>')
-            zf.writestr("xl/_rels/workbook.xml.rels",
-                        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-                        '<Relationship Id="r1" Target="worksheets/sheet1.xml"/></Relationships>')
-            zf.writestr("xl/worksheets/sheet1.xml",
-                        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
-                        '<row r="1"><c r="A1" t="inlineStr"><is><t>Total</t></is></c><c r="B1"><v>52</v></c></row>'
-                        '</sheetData></worksheet>')
+    def test_mixed_sources_preserve_file_facts_assumptions_and_defaults(self):
         dxf = ("0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n6\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n"
                "0\nLWPOLYLINE\n8\nEast\n90\n4\n70\n1\n10\n0\n20\n0\n10\n20\n20\n0\n10\n20\n20\n10\n10\n0\n20\n10\n"
                "0\nENDSEC\n0\nEOF\n")
-        read = inspect_documents("P", (Document("Roof.dxf", "dxf", "A", dxf.encode()),
-                                       Document("Quote.xlsx", "xlsx", "A", buf.getvalue())))
-        self.assertIsNone(read.optional_load())
-        self.assertEqual([f.field for f in read.batch.facts], ["dxf_ring"])
-        self.assertIn("Total\t52", read.block_texts.values())
-        self.assertEqual(read.intake_state, "needs_binding")
-        with_load = inspect_documents("P", (source("load.csv", "timestamp,Load_kW\n2026-01-01 08:00,2\n2026-01-01 09:00,3\n"),))
-        self.assertEqual(with_load.optional_load(), with_load.load())
+        plane = domain.GeometrySpec(tilt_deg=12, source_file="Roof.dxf", layer="East")
+        design = replace(self.design, site=None, geometry=(plane,))
+        docs = (Document("Panel.PAN", "PAN", "A", plant.PANEL), Document("Grid.OND", "OND", "A", plant.INVERTER),
+                source("station.json", '{"site":"Hill","latitude":35,"longitude":116,"elevation_m":100,"offset":480}'),
+                source("weather.csv", "timestamp,GHI_Wm2,Tamb_C\n2026-01-01 08:00,240,15\n2026-01-01 09:00,250,16"),
+                source("load.csv", "timestamp,Load_kW\n2026-01-01 08:00,2\n2026-01-01 09:00,3"),
+                source("Roof.dxf", dxf), source("notes.txt", "任意备注，不产生工程事实。"))
+        with patch("pvsyst_auto.intake.bundle.codecs.decode_component", side_effect=self.decode_sample):
+            result = prepare_design(design, documents=docs)
+        self.assertEqual(result.load.timestamps_utc, result.weather.timestamps_utc)
+        self.assertEqual(result.design.geometry[0].boundary[2], (20, 10))
+        self.assertFalse(result.ledger.holds.holds)
+        origins = {item.parameter: item for item in result.provenance}
+        for key, name in (("module", "Panel.PAN"), ("inverter", "Grid.OND"), ("weather", "weather.csv"),
+                          ("geometry.boundary", "Roof.dxf"), ("site.name", "station.json"), ("load", "load.csv")):
+            self.assertEqual((origins[key].kind, origins[key].source), ("document_fact", name))
+        self.assertEqual(origins["geometry.tilt_deg"].kind, "user_assumption")
+        self.assertEqual(origins["mismatch"].kind, "system_default")
+        self.assertEqual(result.ledger, domain.decode_record(domain.encode_record(result.ledger)))
 
-    def test_geometry_canonicalization_display_name_machine_summary_and_uncovered_hint(self):
-        big_csv = "timestamp,Load_kW\n" + "".join(f"2026-01-01 {h:02d}:00,2\n" for h in range(24)) * 20
-        doc = Document("勘测记录.txt", "text", "A", "South 几何与原点\n".encode())
-        read = inspect_documents("P", (doc, Document("BigLoad.csv", "load", "A", big_csv.encode())))
-        rows, _ = read.paged_blocks(limit=10)
-        by_name = {row["display_name"]: row for row in rows}
-        self.assertIn("勘测记录.txt", by_name)
-        self.assertIn("machine_decoded:", by_name["BigLoad.csv"]["text"])
-        geom_raw = json.dumps({"family": "fixed_ground", "tilt_deg": 20, "azimuth_deg": 0, "width_m": 18.1,
-                               "depth_m": 20, "elevation_m": 0.8, "pitch_m": 10, "module_width_m": 1,
-                               "module_length_m": 1.8, "columns": 18, "rows": 3, "wiring_loss": 0.015, "mismatch": 0.01})
-        sub = dict(version="bind.v1",
-                   instruments=[dict(id="S", role="surveyor", issuer="Sur", revision="A", state="issued", signed=True,
-                                     at=[dict(block=by_name["勘测记录.txt"]["block"])])],
-                   claims=[
-                       dict(id="G", instrument="S", at=[dict(block=by_name["勘测记录.txt"]["block"])],
-                            body=dict(kind="datum", field="geometry", subject="South", scope="plane",
-                                      condition="declared", value=geom_raw)),
-                       dict(id="O", instrument="S", at=[dict(block=by_name["勘测记录.txt"]["block"])],
-                            body=dict(kind="datum", field="plane_origin", subject="South", scope="plane",
-                                      condition="declared", value="[0, 0]")),
-                   ], remaining=[])
-        bound = bind_submission(read, sub)
-        g_fact, = [f for f in bound.batch.facts if f.field == "geometry"]
-        self.assertIn('"type":"Field"', g_fact.normalized)
-        bad = dict(sub, claims=[dict(sub["claims"][0], at=[dict(block=by_name["勘测记录.txt"]["block"], quote="South")])])
-        with self.assertRaisesRegex(ValueError, "uncovered '几何与原点'"):
-            bind_submission(read, bad)
+    def test_direct_station_controls_subhourly_csv_and_rejects_misaligned_load(self):
+        site = replace(self.design.site, utc_offset_minutes=480, cadence_seconds=900)
+        design = replace(self.design, site=site)
+        doc = source("met.csv", "timestamp,GHI_Wm2,Tamb_C\n1970-01-01 08:00,1,15\n1970-01-01 08:15,2,16")
+        del self.inputs["weather_series"]
+        result = prepare_design(design, documents=(doc,), **self.inputs)
+        self.assertEqual(result.weather.timestamps_utc, (0, 900))
+        load = domain.LoadSeries("d" * 64, (900, 1800), 900, (1, 2))
+        with self.assertRaisesRegex(ValueError, "unaligned load"):
+            prepare_design(design, documents=(doc,), load_series=load, **self.inputs)
 
-    def test_compare_only_grant_blocks_launch_planning(self):
-        sub = submission()
-        sub["claims"][0]["body"]["uses"] = ["compare"]
-        bound = bind_submission(packet(), sub)
-        with self.assertRaisesRegex(ValueError, "owner grant for launch"):
-            StudyService(Mock(), Mock()).plan_evidence(bound, authority_id=approved_owner(bound), purpose="design", budget=1)
+    def test_reordered_register_ignores_notes_and_checks_physical_terminals(self):
+        text = ("mppt,note,plane,string,terminal,module,count,inverter\n"
+                "1,a,South,S1,A,Mono361,18,I1\n1,b,South,S2,B,Mono361,18,I1")
+        doc = source("wiring.csv", text, "installed")
+        result = prepare_design(replace(self.design, purpose="as_built"), documents=(doc,), **self.inputs)
+        self.assertEqual(result.design.total_quantity, 36)
+        self.assertEqual(result.design.wiring.topology.strings[1].string_id, "S2")
+        self.assertIn(("S2", "I1", "1", "B"), {fact.endpoint for fact in result.ledger.facts})
+        invalid = replace(doc, data=doc.data.replace(b"S2,B", b"S2,A"))
+        self.assertTrue(inspect_documents("Mesa", (invalid,)).holds.prohibits("launch"))
+        with self.assertRaisesRegex(ValueError, "module quantity mismatch"):
+            prepare_design(replace(self.design, total_quantity=35), documents=(doc,), **self.inputs)
 
-    def test_investment_questions_preserve_zero_reference_and_registry_hints(self):
-        sub = submission()
-        sub["claims"][0]["body"].update(candidates=["A", "B"], reference_candidate="A", objective="incremental_npv",
-                                        uses=["launch", "compare"])
-        for field in ("incremental_cost", "incremental_opex"):
-            body = dict(kind="datum", field=field, scope="commercial", subject="P", condition="declared", value=0)
-            sub["claims"].append(dict(id=field, option="A", instrument="commercial", at=[dict(block=3)], body=body))
-        rows = collect_missing_inputs(bind_submission(packet(), sub), comparison=True, candidate_ids=("B", "A"), budget=1)
-        index = {(r["key"], r.get("candidate_id")): r for r in rows}
-        self.assertTrue({"import_rate", "grid_permit", "owner_grant", "candidate"}.isdisjoint(key for key, _ in index))
-        self.assertIn("role=owner, scope=commercial", index["study_years", None]["ask_user"])
-        self.assertEqual(index["start_budget", None]["required_for"], ("compare", "recommend"))
-        for field in ("offer", "currency", "capital_cost", "annual_opex", "issue_date", "valid_until", "offer_status"):
-            self.assertEqual({candidate for key, candidate in index if key == field}, {"B"})
-        self.assertIn(("degradation", "A"), index)
-        sub["claims"][-1]["body"]["unit"] = "USD"
-        with self.assertRaisesRegex(ValueError, 'incompatible_units.*role=commercial.*unit="currency/year"'):
-            bind_submission(packet(), sub)
+    def test_inspection_conflicts_only_on_unequal_measurements(self):
+        def ratings(name, value):
+            fact = dict(field="rated_power", value=value, unit="W", subject="M", condition="STC", scope="module")
+            return source(name + ".spec.json", json.dumps(dict(facts=[fact])))
+
+        note = source("notes.md", "No inferred quantities.\n仅供参考。")
+        read = inspect_documents("Mesa", (ratings("a", 361), ratings("b", 361.01), note))
+        self.assertEqual((read.intake_state, len(read.ledger.resolved_ids)), ("ready", 2))
+        self.assertIn("仅供参考。", read.block_texts.values())
+        clash = inspect_documents("Mesa", (ratings("a", 361), ratings("b", 370)))
+        self.assertEqual(clash.intake_state, "blocked")
+        self.assertEqual(clash.conflicts[0].code, "safety")
+        self.assertEqual(clash.ledger.resolved_ids, ())
+
+    def test_tariff_conflict_does_not_block_simulation_or_cite_unrelated_files(self):
+        band = dict(account="meter", direction="export", currency="CNY", rate=0.3)
+        doc = source("Tariff.json", json.dumps({"bands": [band, dict(band, rate=0.5, start_minute=60)]}))
+        prepared = prepare_design(self.design, documents=(doc, source("note.txt", "Memo")), **self.inputs)
+        hold, = prepared.ledger.holds.holds
+        self.assertEqual(hold.evidence_ids, ("Tariff.json",))
+        self.assertNotIn("launch", hold.prohibited_uses)
+        rates = [p.value for p in prepared.provenance if p.parameter == "pricing.export_rate"]
+        self.assertEqual(rates, ["0.3 CNY/kWh", "0.5 CNY/kWh"])
+
+    def test_supplied_snapshot_cannot_displace_contradictory_file(self):
+        doc = Document("panel.PAN", "PAN", "A", plant.PANEL)
+        self.inputs["module_snapshot"] = plant.panel_sample("Other").snapshot
+        with patch("pvsyst_auto.intake.bundle.codecs.decode_component", side_effect=self.decode_sample):
+            with self.assertRaisesRegex(ValueError, "conflicting PAN"):
+                prepare_design(self.design, documents=(doc,), **self.inputs)
+
+    def test_measurement_conversion_keeps_units_distinct(self):
+        self.assertEqual(scalar("wiring_loss", "1.5", "%"), 0.015)
+        self.assertEqual(scalar("export_limit", 500, "W"), 0.5)
+        with self.assertRaisesRegex(ValueError, "incompatible_units"):
+            scalar("operating_current", 5, "kW")

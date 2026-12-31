@@ -1,395 +1,404 @@
-"""Immutable read, bind, review and archive replay for source-bound inspections."""
+"""Inspect files and prepare direct engineering inputs with traceable origins."""
 
-from collections import Counter, defaultdict
-from collections.abc import Mapping
-import csv
 from dataclasses import dataclass, fields, replace
-from hashlib import sha256
-from io import StringIO
+from decimal import Decimal
 import json
 from types import MappingProxyType
 
 from .. import domain
-from ..domain import fingerprint, require
-from ..domain.values import Value
-from . import bundle, claims, policy
+from ..domain import DirectDesignSpec, InputProvenance, fingerprint, require
+from . import bundle, claims, policy, registers
 from .bundle import Decoded, Document, Station
-from .registers import CircuitRow
+from .tokens import Evidence, Token
 
 
-def _freeze(value):
-    if isinstance(value, Mapping):
-        require(all(type(key) is str for key in value), "expected JSON keys")
-        return MappingProxyType({k: _freeze(v) for k, v in value.items()})
-    if type(value) in (tuple, list):
-        return tuple(_freeze(item) for item in value)
-    require(type(value) in (str, int, bool, float), "unexpected JSON value")
-    return value
-
-
-def _wire(item):
-    if isinstance(item, Value):
-        return {"type": type(item).__name__, **{f.name: _wire(getattr(item, f.name)) for f in fields(item)}}
-    if isinstance(item, Mapping):
-        return {key: _wire(v) for key, v in item.items()}
-    if isinstance(item, (tuple, list)):
-        return tuple(_wire(v) for v in item)
-    return item
-
-
-def _json(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
-                      allow_nan=False, default=_wire).encode()
-
-
-def _by_block(items):
-    groups = defaultdict(list)
-    for item in items:
-        groups[item.block_id].append(item)
-    return MappingProxyType({k: tuple(v) for k, v in groups.items()})
-
-
-def _kind(spans):
-    kinds = {part.kind for part in spans}
-    return next((kind for kind in ("unresolved", "claimed", "background", "machine_decoded") if kind in kinds), None)
-
-
-def _single(items, label):
-    require(len(items) == 1, f"missing or ambiguous {label}")
-    return items[0]
+def _one(items, label, *, optional=False):
+    values = tuple(items)
+    if optional and not values:
+        return None
+    require(len(values) == 1, f"missing or ambiguous {label}")
+    return values[0]
 
 
 @dataclass(frozen=True, slots=True)
 class Inspection:
     scope: str
     documents: tuple[Document, ...]
-    source_documents: tuple[domain.SourceDocument, ...]
+    ledger: domain.EvidenceLedger
+    decoded: tuple[Decoded, ...]
     blocks: tuple[domain.SourceBlock, ...]
     block_texts: MappingProxyType[int, str]
-    extraction_gaps: tuple[domain.ExtractionGap, ...]
-    batch: domain.ExtractionBatch
-    instruments: tuple[domain.Instrument, ...]
-    grants: tuple[domain.GrantClaim, ...]
-    restrictions: tuple[domain.RestrictionClaim, ...]
-    deltas: tuple[domain.OptionDeltaSpec, ...]
-    tariffs: tuple[domain.TariffBand, ...]
-    dispositions: tuple[domain.BlockDisposition, ...]
-    reviews: tuple[domain.ReviewAttestation, ...]
-    typed_diagnostics: tuple[domain.TypedDiagnostic, ...]
-    conflicts: tuple[domain.ConflictRecord, ...]
-    holds: domain.HoldSet
-    intake_state: domain.IntakeState
-    assurance_level: domain.AssuranceLevel
-    bundle_id: domain.Digest
-    evidence_id: domain.Digest
-    claim_set_sha256: domain.Digest
-    disposition_sha256: domain.Digest
-    disclosure_sha256: domain.Digest
-    granted_uses: tuple[domain.Use, ...]
-    reviewed_uses: tuple[domain.Use, ...]
-    accountable_uses: tuple[domain.Use, ...]
-    decoded: tuple[Decoded, ...]
-    bound_claims: tuple[claims.BoundClaim, ...]
-    ledger: domain.EvidenceLedger
     station: Station | None
-    spans: MappingProxyType[int, tuple[domain.BlockDisposition, ...]]
-    parent_evidence_id: domain.Digest | None = None
-    submission_records: tuple[Mapping, ...] = ()
-    review_records: tuple[Mapping, ...] = ()
 
     @property
-    def review_target(self):
-        return fingerprint("review-target", self.bundle_id, self.claim_set_sha256, self.disposition_sha256)
+    def intake_state(self) -> domain.IntakeState:
+        return "blocked" if self.ledger.holds.prohibits("launch") else "ready"
+
+    @property
+    def conflicts(self):
+        return self.ledger.conflicts
+
+    @property
+    def holds(self):
+        return self.ledger.holds
+
+    @property
+    def extraction_gaps(self):
+        return self.ledger.extraction_gaps
+
+    @property
+    def evidence_id(self):
+        return self.ledger.evidence_id
+
+    @property
+    def batch(self):
+        return domain.ExtractionBatch(self.ledger.sources, self.ledger.facts, self.ledger.diagnostics)
 
     def site(self) -> Station:
-        require(self.station is not None, "missing or ambiguous station")
+        require(self.station is not None, "missing station")
         return self.station
 
     def weather(self) -> domain.WeatherSeries:
-        return _single([x.series for x in self.decoded if isinstance(x.series, domain.WeatherSeries)], "weather")
+        return _one((d.series for d in self.decoded if isinstance(d.series, domain.WeatherSeries)), "weather")
 
     def load(self) -> domain.LoadSeries:
-        return _single([x.series for x in self.decoded if isinstance(x.series, domain.LoadSeries)], "load")
+        series = self.optional_load()
+        require(series is not None, "missing load")
+        return series
 
     def optional_load(self) -> domain.LoadSeries | None:
-        loads = [x.series for x in self.decoded if isinstance(x.series, domain.LoadSeries)]
-        require(len(loads) <= 1, "ambiguous load")
-        return loads[0] if loads else None
+        return _one((d.series for d in self.decoded if isinstance(d.series, domain.LoadSeries)), "load", optional=True)
 
-    def register(self, installed: bool, *, candidate_id: str | None = None
-                 ) -> tuple[domain.Topology, tuple[CircuitRow, ...]]:
+    def register(self, installed: bool) -> tuple[domain.Topology, tuple[registers.CircuitRow, ...]]:
         require(type(installed) is bool, "expected installation status")
-        matches = [item for item in self.decoded if item.register and (item.document.kind == "installed") == installed]
-        if candidate_id is not None:
-            matches = self._candidate_registers(matches, candidate_id)
-        return _single(matches, "circuit register").register
-
-    def _candidate_registers(self, matches, candidate_id):
-        candidates = {name for grant in self.ledger.active_grants for name in grant.candidates}
-        require(not candidates or candidate_id in candidates, "unknown candidate")
-        refs = {op.register_source_id for delta in self.deltas if delta.candidate_id == candidate_id
-                for op in delta.operations if op.op == "register"}
-        if refs:
-            return [item for item in matches if item.document.logical_id in refs]
-        if len(matches) > 1:
-            return [item for item in matches if item.document.logical_id == candidate_id]
-        return matches
+        return _one((d.register for d in self.decoded if d.register and (d.document.kind == "installed") == installed),
+                    "circuit register")
 
     def document(self, kind: str) -> Document:
-        return _single([d.document for d in self.decoded if kind in (d.document.kind, d.format)], "document")
-
-    def coverage_summary(self) -> dict[str, int]:
-        counts = Counter(_kind(spans) for spans in self.spans.values())
-        return dict(total=len(self.blocks), claimed=counts["claimed"], background=counts["background"],
-                    unresolved=counts["unresolved"], machine_decoded=counts["machine_decoded"],
-                    documents=len(self.documents), extraction_gaps=len(self.extraction_gaps))
-
-    def disclosure_summary(self) -> dict:
-        status = "unreviewed"
-        if any(review.trusted and review.verdict != "agree" for review in self.reviews):
-            status = "disputed"
-        elif self.reviewed_uses:
-            status = "independently_reviewed"
-        elif self.reviews:
-            status = "untrusted"
-        return dict(bundle_id=self.bundle_id, claim_set_sha256=self.claim_set_sha256,
-                    disposition_sha256=self.disposition_sha256, disclosure_sha256=self.disclosure_sha256,
-                    claim_count=len(self.bound_claims),
-                    background_count=sum(s.kind == "background" for s in self.dispositions),
-                    unresolved_count=sum(s.kind == "unresolved" for s in self.dispositions),
-                    review_status=status, granted_uses=self.granted_uses, reviewed_uses=self.reviewed_uses,
-                    accountable_uses=self.accountable_uses)
-
-    def _block(self, block, *, summarize_machine=False):
-        number = block.block_id
-        disposition = _kind(self.spans.get(number, ()))
-        text = self.block_texts[number]
-        if summarize_machine and disposition == "machine_decoded" and len(text.encode()) > 4096:
-            head = "\n".join(text.splitlines()[:4])
-            total_bytes = block.end_utf8 - block.start_utf8
-            total_lines = text.count("\n") + 1
-            text = (f"{head}\n... [machine_decoded: {total_bytes} bytes, {total_lines} lines omitted; "
-                    "no manual binding required]")
-        display_name = next((doc.display_name for doc in self.source_documents
-                             if doc.logical_id == block.source_id), block.source_id)
-        return dict(block=number, source_id=block.source_id, display_name=display_name, revision=block.revision,
-                    locator=block.locator, text=text, start_utf8=block.start_utf8, end_utf8=block.end_utf8,
-                    view_sha256=block.view_sha256, content_sha256=block.content_sha256, disposition=disposition)
-
-    def disclosure_rows(self) -> tuple[dict, ...]:
-        by_id = {c.claim_id: _wire(c) for c in self.bound_claims}
-        restricted = {c.claim_id for c in self.restrictions}
-        rows = []
-        for block in self.blocks:
-            spans = self.spans.get(block.block_id, ())
-            ids = sorted({ref for part in spans for ref in part.ref_ids})
-            rows.append(dict(self._block(block), dispositions=_wire(spans),
-                             claims=tuple(by_id[key] for key in ids),
-                             restrictions=tuple(by_id[key] for key in ids if key in restricted)))
-        return tuple(rows)
-
-    def paged_blocks(self, *, cursor: str | None = None, limit: int = 32,
-                     max_bytes: int = 12288) -> tuple[tuple[dict, ...], str | None]:
-        require(type(limit) is int and limit > 0 and type(max_bytes) is int and max_bytes > 0, "invalid page limits")
-        start = 0
-        if cursor is not None:
-            require(type(cursor) is str, "invalid cursor")
-            digest, _, position = cursor.partition(".")
-            require(digest == self.evidence_id and position.isascii() and position.isdecimal(), "stale cursor")
-            start = int(position)
-            require(0 < start < len(self.blocks), "invalid cursor")
-        rows, size = [], 2
-        for block in self.blocks[start:start + limit]:
-            row = self._block(block, summarize_machine=True)
-            size += len(_json(row)) + bool(rows)
-            if size > max_bytes:
-                require(rows, "increase max_bytes for this block")
-                break
-            rows.append(row)
-        end = start + len(rows)
-        return tuple(rows), f"{self.evidence_id}.{end}" if end < len(self.blocks) else None
-
-    def assets(self) -> dict[str, bytes]:
-        manifest = dict(scope=self.scope, documents=self.source_documents, bundle_id=self.bundle_id,
-                        evidence_id=self.evidence_id, disclosure_sha256=self.disclosure_sha256)
-        files = {
-            "evidence/inputs.json": _json(manifest),
-            "evidence/spans.json": _json(dict(blocks=self.blocks, extraction_gaps=self.extraction_gaps)),
-            "evidence/submission.json": _json(self.submission_records),
-            "evidence/dispositions.json": _json(self.dispositions),
-            "evidence/reviews.json": _json(self.review_records),
-            "evidence/traceability.csv": _traceability(self),
-        }
-        for item in self.decoded:
-            key = item.document.logical_id
-            files[f"evidence/source/{key}"] = item.document.data
-            files[f"evidence/views/{key}.txt"] = item.view.encode()
-        return files
+        return _one((d.document for d in self.decoded if kind in (d.document.kind, d.format)), "document")
 
 
-def _traceability(inspection):
-    text = StringIO(newline="")
-    writer = csv.writer(text, lineterminator="\n")
-    writer.writerow(("source_id", "block", "locator", "start_utf8", "end_utf8", "disposition", "ref_ids"))
-    for block in inspection.blocks:
-        for part in inspection.spans.get(block.block_id, ()) or (block,):
-            writer.writerow((block.source_id, block.block_id, block.locator, part.start_utf8, part.end_utf8,
-                             getattr(part, "kind", ""), _json(getattr(part, "ref_ids", ())).decode()))
-    return text.getvalue().encode()
+@dataclass(frozen=True, slots=True)
+class PreparedDesign:
+    design: DirectDesignSpec
+    ledger: domain.EvidenceLedger
+    station: Station
+    weather: domain.WeatherSeries
+    module: domain.NativeComponentSnapshot
+    inverter: domain.NativeComponentSnapshot
+    documents: tuple[Document, ...]
+    load: domain.LoadSeries | None = None
+    provenance: tuple[InputProvenance, ...] = ()
+    unverified_items: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
 
 
-def _station(decoded, ledger):
-    site = next((item.station for item in decoded if item.station), None)
-    if site is not None:
-        return site
-    values = defaultdict(set)
-    resolved = set(ledger.resolved_ids)
-    for fact in ledger.facts:
-        if fact.scope == "project" and fact.fact_id in resolved:
-            values[fact.field].add(fact.normalized)
-    keys = ("site", "latitude", "longitude", "elevation_m", "utc_offset_minutes", "calendar", "cadence_seconds")
-    if all(len(values[k]) == 1 for k in keys):
-        return Station(*(next(iter(values[k])) for k in keys))
-    return None
+def _table_register(item, scope):
+    kind = registers.register_format(item.view)
+    if not kind:
+        return item
+    doc = item.document
+    try:
+        if kind == "leads":
+            return replace(item, format=kind, machine=True, leads=registers.extract_leads(doc.data))
+        topology, rows = registers.extract_circuit_register(doc.data, source_id=doc.logical_id, revision=doc.revision)
+        book = Evidence(doc.source(scope), scope)
+        if doc.kind == "installed":
+            book.add(Token(book.source.sha256, "register"), "installed_wiring", topology.topology_id,
+                     "installed", "project", scope)
+            for row in rows:
+                if row.terminal is not None:
+                    run = row.assignment
+                    endpoint = json.dumps([run.string_id, run.inverter_id, str(run.mppt), row.terminal])
+                    book.add(Token(endpoint, row.locator), "installed_wiring", endpoint, "installed", "project", scope)
+        return replace(item, format=kind, machine=True, register=(topology, rows), facts=tuple(book.facts))
+    except ValueError as error:
+        gap = domain.ExtractionGap(doc.logical_id, "extraction_gap", "register", str(error))
+        return replace(item, format=kind, gaps=(gap,))
 
 
-def _disclosure(ledger, claims, texts):
-    # The text may contain arbitrary prose, including path-like strings. Hash the
-    # exact UTF-8 bytes, without domain identifier checks or normalization.
-    hashes = tuple(sha256(texts[b.block_id].encode()).hexdigest() for b in ledger.blocks)
-    return fingerprint("disclosure", ledger.bundle_id, ledger.claim_set_sha256, claims, ledger.dispositions,
-                       hashes, ledger.extraction_gaps)
+def _decode(scope, documents):
+    return tuple(_table_register(d, scope) if d.format == "table" else d
+                 for d in bundle.extract_documents(scope, documents))
 
 
-def _evaluate(scope, decoded, sources, blocks, instruments, bound, dispositions, assurance):
-    gaps = tuple(gap for item in decoded for gap in item.gaps)
-    tariffs = tuple(band for item in decoded for band in item.tariffs)
-    batch = domain.ExtractionBatch(tuple(item.document.source(scope) for item in decoded),
-                                   tuple(fact for item in decoded for fact in item.facts))
-    return policy.compile_policy(scope, batch, sources, blocks, gaps, tariffs, instruments, bound,
-                                 dispositions, assurance)
-
-
-def _compile(scope, decoded, blocks, texts, instruments, bound, dispositions, *, submitted=False):
-    documents = tuple(item.document for item in decoded)
-    sources = tuple(doc.source_document() for doc in documents)
-    machine = all(item.machine for item in decoded) and not submitted
-    assurance = "machine_structured" if machine else "operator_interpreted"
-    inputs = sources, blocks, instruments, bound, dispositions, assurance
-    decision = _evaluate(scope, decoded, *inputs)
-    site = _station(decoded, decision.ledger)
-    if submitted and not any(item.station for item in decoded):
-        # A correction may also withdraw the station. Never retain an earlier binding's clock.
-        updated = bundle.redecode_intervals(scope, decoded, site)
-        if updated != decoded:
-            decoded = updated
-            decision = _evaluate(scope, decoded, *inputs)
-    ledger = decision.ledger
-    batch = domain.ExtractionBatch(ledger.sources, ledger.facts, ledger.diagnostics)
-    disclosure = _disclosure(ledger, decision.ordered, texts)
-    state = "ready" if machine or submitted else "needs_binding"
-    return Inspection(
-        scope=scope, documents=documents, source_documents=sources, blocks=blocks, block_texts=texts,
-        extraction_gaps=ledger.extraction_gaps, batch=batch, instruments=instruments, grants=ledger.grants,
-        restrictions=ledger.restrictions, deltas=ledger.deltas, tariffs=ledger.tariffs, dispositions=dispositions,
-        reviews=(), typed_diagnostics=ledger.typed_diagnostics, conflicts=ledger.conflicts, holds=ledger.holds,
-        intake_state="blocked" if ledger.holds.prohibits("launch") else state, assurance_level=assurance,
-        bundle_id=ledger.bundle_id, evidence_id=ledger.evidence_id, claim_set_sha256=ledger.claim_set_sha256,
-        disposition_sha256=ledger.disposition_sha256, disclosure_sha256=disclosure, granted_uses=decision.granted,
-        reviewed_uses=(), accountable_uses=(), decoded=decoded, bound_claims=decision.ordered, ledger=ledger,
-        station=site, spans=_by_block(dispositions))
+def _ledger(scope, purpose, decoded, inputs=()):
+    sources = tuple(d.document.source(scope) for d in decoded) + tuple(book.source for book in inputs)
+    facts = tuple(f for item in (*decoded, *inputs) for f in item.facts)
+    documents = tuple(d.document.source_document() for d in decoded)
+    gaps = tuple(gap for d in decoded for gap in d.gaps)
+    tariffs = tuple((d.document.logical_id, band) for d in decoded for band in d.tariffs)
+    return policy.resolve(scope, purpose, sources, facts, documents, gaps, tariffs)
 
 
 def inspect_documents(scope: str, documents: tuple[Document, ...]) -> Inspection:
-    decoded = bundle.extract_documents(scope, documents)
+    decoded = _decode(scope, documents)
+    station = _one((d.station for d in decoded if d.station), "station", optional=True)
     blocks, texts = bundle.source_blocks(decoded)
-    machine = {item.document.logical_id for item in decoded if item.machine}
-    dispositions = tuple(domain.BlockDisposition(b.block_id, "machine_decoded", b.start_utf8, b.end_utf8, ())
-                         for b in blocks if b.source_id in machine)
-    return _compile(scope, decoded, blocks, texts, (), (), dispositions)
+    return Inspection(scope, tuple(d.document for d in decoded), _ledger(scope, "design", decoded),
+                      decoded, blocks, texts, station)
 
 
-def bind_submission(inspection: Inspection, submission: Mapping, *,
-                    provenance: domain.AssuranceLevel = "operator_interpreted") -> Inspection:
-    require(provenance in ("operator_interpreted", "machine_structured"), "invalid binding provenance")
-    # Only the format readers can assert machine provenance. Binding is a documentary act.
-    record = _freeze(submission)
-    instruments, bound, dispositions = claims.decode_bind(inspection, record)
-    result = _compile(inspection.scope, inspection.decoded, inspection.blocks, inspection.block_texts,
-                      instruments, bound, dispositions, submitted=True)
-    return replace(result, parent_evidence_id=inspection.evidence_id,
-                   submission_records=inspection.submission_records + (record,), review_records=inspection.review_records)
+def _station(site, decoded):
+    file = _one((d for d in decoded if d.station), "station", optional=True)
+    observed = file.station if file else None
+    if site is not None:
+        country = site.country or (observed.country if observed else "XX")
+        supplied = Station(site.name, site.latitude, site.longitude, site.elevation_m, site.utc_offset_minutes,
+                           site.calendar, site.cadence_seconds, country)
+        require(observed is None or observed == supplied, "conflicting station inputs")
+        return supplied, file
+    require(observed is not None, "missing station")
+    return observed, file
 
 
-def apply_review(inspection: Inspection, review: Mapping, *, trusted: bool = False,
-                 reviewer_id: str = "untrusted-caller") -> Inspection:
-    require(inspection.intake_state != "needs_binding", "bind documentary evidence before review")
-    record = _freeze(review)
-    attestation = _attestation(inspection, record, trusted, reviewer_id)
-    return _append_review(inspection, record, attestation)
+def _select(label, supplied, matches, *, optional=False):
+    item = _one(matches, label, optional=True)
+    if item is None:
+        require(optional or supplied is not None, f"missing {label}")
+        return supplied, None
+    observed = item.component or item.series
+    require(supplied is None or observed == supplied, f"conflicting {label} inputs")
+    return observed, item.document.name
 
 
-def _attestation(inspection, record, trusted, reviewer_id):
-    attestation, independent = claims.decode_review(inspection, record, trusted=trusted, reviewer_id=reviewer_id)
-    return policy.reconcile_review(inspection, attestation, independent)
+def _component(decoded, snapshot, kind):
+    value, name = _select(kind, snapshot, (d for d in decoded if d.component and d.component.kind == kind))
+    require(type(value) is domain.NativeComponentSnapshot and value.kind == kind and value.model,
+            f"invalid {kind} snapshot or missing model")
+    return value, name
 
 
-def _append_review(inspection, record, attestation):
-    reviews = inspection.reviews + (attestation,)
-    reviewed, accountable, diagnostics, additional = policy.review_effects(reviews)
-    assurance = "machine_structured" if inspection.assurance_level == "machine_structured" else "operator_interpreted"
-    if reviewed and not additional.holds and assurance != "machine_structured":
-        assurance = "independently_reviewed"
-    ledger = replace(inspection.ledger, reviews=reviews, assurance_level=assurance)
-    holds = ledger.holds | additional
-    entry = _freeze(dict(after=len(inspection.submission_records), reviewer_id=attestation.reviewer_id,
-                         trusted=attestation.trusted, review=record))
-    return replace(inspection, reviews=reviews, review_records=inspection.review_records + (entry,),
-                   assurance_level=assurance, reviewed_uses=reviewed, accountable_uses=accountable,
-                   typed_diagnostics=ledger.typed_diagnostics + diagnostics, holds=holds, ledger=ledger,
-                   intake_state="blocked" if holds.prohibits("launch") else inspection.intake_state,
-                   evidence_id=ledger.evidence_id, parent_evidence_id=inspection.evidence_id)
+def _wiring(design, decoded, module):
+    wiring = design.wiring
+    item = _one((d for d in decoded if d.register), "circuit register", optional=True)
+    if item:
+        topology = item.register[0]
+        require(wiring.topology is None or wiring.topology.strings == topology.strings, "conflicting wiring inputs")
+        require(design.purpose != "as_built" or item.document.kind == "installed", "expected installed wiring")
+        wiring = replace(wiring, topology=topology)
+    if wiring.topology:
+        require(all(s.module_model == module.model for s in wiring.topology.strings), "wiring model mismatch")
+    return wiring, item.document.name if item else None
 
 
-def _replay(inspection, submissions, reviews, trusted_reviews):
-    require(type(submissions) is list and type(reviews) is list, "invalid archive records")
-    pending = iter(reviews)
-    entry = next(pending, None)
-    for index in range(len(submissions) + 1):
-        if index:
-            inspection = bind_submission(inspection, submissions[index - 1])
-        while entry is not None and entry["after"] == index:
-            require(inspection.intake_state != "needs_binding", "review before binding")
-            record = _freeze(entry["review"])
-            reviewer = entry["reviewer_id"]
-            if entry["trusted"]:
-                require(any(item.trusted and item.reviewer_id == reviewer for item in trusted_reviews),
-                        "review_untrusted")
-                attestation = _attestation(inspection, record, True, reviewer)
-                require(attestation in trusted_reviews, "review_untrusted")
-            else:
-                attestation = _attestation(inspection, record, False, reviewer)
-            inspection = _append_review(inspection, record, attestation)
-            entry = next(pending, None)
-    require(entry is None, "stale review history")
-    return inspection
+def _resolved_design(design, station, decoded, wiring):
+    site = domain.SiteSpec(station.site, station.latitude, station.longitude, station.elevation_m,
+                           station.offset, station.country, station.calendar, station.cadence_seconds)
+    geometry = claims.geometry_from_drawings(design.geometry, decoded)
+    return replace(design, site=site, geometry=geometry, wiring=wiring,
+                   total_quantity=design.total_quantity if design.total_quantity is not None else wiring.module_count,
+                   wiring_loss=0.015 if design.wiring_loss is None else design.wiring_loss,
+                   mismatch=0.02 if design.mismatch is None else design.mismatch)
 
 
-def reconstruct_inspection(scope: str, files: Mapping[str, bytes], prefix: str = "evidence/", *,
-                           trusted_reviews: tuple[domain.ReviewAttestation, ...] = ()) -> Inspection:
-    """Replay only archived inputs. Compare every derived asset byte for byte."""
-    try:
-        manifest = bundle.json_object(files[prefix + "inputs.json"])
-        require(manifest["scope"] == scope, "wrong archive scope")
-        sources = tuple(domain.decode_value(domain.SourceDocument, doc) for doc in manifest["documents"])
-        documents = tuple(Document(doc.display_name, doc.kind, doc.revision, files[prefix + "source/" + doc.logical_id])
-                          for doc in sources)
-        result = _replay(inspect_documents(scope, documents), bundle.json_value(files[prefix + "submission.json"]),
-                         bundle.json_value(files[prefix + "reviews.json"]), trusted_reviews)
-        expected = {prefix + key.removeprefix("evidence/"): data for key, data in result.assets().items()}
-        require(all(files[key] == data for key, data in expected.items()), "altered inspection assets")
-        require(all(key in expected for key in files if key.startswith((prefix + "source/", prefix + "views/"))),
-                "unexpected source or view")
-        return result
-    except (KeyError, TypeError, AttributeError) as error:
-        raise ValueError("missing or malformed inspection asset") from error
+def _direct_book(scope, label, value, digest=None):
+    identity = fingerprint("direct-input", label, value)
+    return Evidence(domain.Source("input:" + label, "1", digest or identity, identity), scope)
+
+
+def _project_facts(book, design, site_file):
+    if site_file is None:
+        for key in ("name", "latitude", "longitude", "elevation_m", "utc_offset_minutes", "calendar", "cadence_seconds"):
+            value = getattr(design.site, key)
+            book.add(Token(str(value), "site." + key), "site" if key == "name" else key, value,
+                     "declared", "project", book.project)
+    for key, value in (("export_limit", design.export_limit_kw), ("approved_capacity", design.approved_capacity_kw),
+                       ("total_quantity", design.total_quantity), ("wiring_loss", design.wiring_loss),
+                       ("mismatch", design.mismatch)):
+        if value is not None:
+            book.add(Token(str(value), key), key, value, "declared", "project", book.project)
+    for plane in design.geometry:
+        payload = domain.canonical_bytes(plane).decode()
+        book.add(Token(payload, plane.plane_id), "geometry", payload, "declared", "plane", plane.plane_id)
+        for key in ("tilt_deg", "azimuth_deg", "pitch_m"):
+            value = getattr(plane, key)
+            if value is not None:
+                book.add(Token(str(value), plane.plane_id + "." + key), key, value, "declared", "plane", plane.plane_id)
+
+
+def _component_book(scope, label, snapshot):
+    book = _direct_book(scope, label, snapshot, snapshot.sha256)
+    model = snapshot.model
+    book.add(Token(model, label), "equipment", model, "declared", label, model)
+    if label == "module":
+        for key, value in (("operating_current", snapshot.operating_current_a),
+                           ("short_circuit_current", snapshot.short_circuit_current_a)):
+            if value is not None:
+                book.add(Token(str(value), key), key, value, "STC", "module", model)
+    else:
+        for key, value, level in (("mppt_count", snapshot.mppt_count, "inverter"),
+                                  ("terminal_count", snapshot.terminals_per_mppt, "mppt")):
+            if value is not None:
+                book.add(Token(str(value), key), key, value, "declared", level, model)
+    return book
+
+
+def _origin(key, value, *, document=None, default=None, note=None):
+    if document:
+        return InputProvenance(key, value, "document_fact", document, note)
+    if default:
+        return InputProvenance(key, value, "system_default", default, note)
+    return InputProvenance(key, value, "user_assumption", "user_input", note)
+
+
+def _number(value):
+    return str(value).removesuffix(".0")
+
+
+def _display(key, value):
+    if key in ("wiring_loss", "mismatch"):
+        percent = format(Decimal(str(value)) * 100, "f")
+        return (percent.rstrip("0").rstrip(".") if "." in percent else percent) + "%"
+    if isinstance(value, domain.Topology):
+        return f"{value.name} ({len(value.strings)} strings)"
+    if isinstance(value, tuple):
+        return f"{value} m"
+    units = {"utc_offset_minutes": "min", "cadence_seconds": "s", "latitude": "deg",
+             "longitude": "deg", "target_kwp": "kWp", "min_cell_c": "°C", "max_cell_c": "°C"}
+    suffix = "deg" if key.endswith("_deg") else "m" if key.endswith("_m") else None
+    unit = units.get(key, suffix)
+    text = _number(value) if isinstance(value, float) else str(value)
+    return f"{text} {unit}" if unit else text
+
+
+def _site_origins(site, file):
+    supplied = bundle.json_object(file.document.data) if file else None
+    for member in fields(site):
+        key = member.name
+        value = getattr(site, key)
+        name = {"name": "site", "utc_offset_minutes": "offset"}.get(key, key)
+        if file:
+            implicit = name not in supplied
+        else:
+            implicit = value == member.default or (key == "country" and value == "XX")
+        yield _origin("site." + key, _display(key, value),
+                      document=file.document.name if file and not implicit else None,
+                      default="default_" + key if implicit else None)
+
+
+def _geometry_origins(geometry):
+    for plane in geometry:
+        prefix = "geometry." if len(geometry) == 1 else f"geometry.{plane.plane_id}."
+        for member in fields(plane):
+            key = member.name
+            value = getattr(plane, key)
+            if value is None or value == ():
+                continue
+            drawing = plane.source_file if key in ("boundary", "layer", "source_file") else None
+            default = "default_" + key if value == member.default else None
+            yield _origin(prefix + key, _display(key, value), document=drawing, default=default)
+
+
+def _design_origins(raw, design, site_file, wiring_file):
+    yield _origin("scope", design.scope)
+    yield _origin("family", design.family)
+    yield _origin("purpose", design.purpose, default="default_purpose" if design.purpose == "design" else None)
+    yield from _site_origins(design.site, site_file)
+    yield from _geometry_origins(design.geometry)
+    for member in fields(design.wiring):
+        value = getattr(design.wiring, member.name)
+        if value is not None:
+            yield _origin("wiring." + member.name, _display(member.name, value),
+                          document=wiring_file if member.name == "topology" else None)
+    if design.total_quantity is not None:
+        yield _origin("total_quantity", f"{design.total_quantity} modules",
+                      default="derived_from_wiring" if raw.total_quantity is None else None)
+    if design.export_limit_kw is None:
+        yield _origin("grid.export_limit_kw", "无额外限电", default="default_no_export_cap")
+    else:
+        yield _origin("grid.export_limit_kw", f"{_number(design.export_limit_kw)} kW")
+    if design.approved_capacity_kw is not None:
+        yield _origin("grid.approved_capacity_kw", f"{_number(design.approved_capacity_kw)} kW")
+    for key in ("wiring_loss", "mismatch", "min_cell_c", "max_cell_c"):
+        value = getattr(design, key)
+        if value is not None:
+            default = "default_" + key if getattr(raw, key) is None else None
+            yield _origin(key, _display(key, value), default=default)
+
+
+def _file_origins(decoded):
+    for item in decoded:
+        for fact in item.facts:
+            if fact.field in domain.COMPONENT_RATING_FIELDS and fact.field != "equipment":
+                key = f"ratings.{fact.applicability}.{fact.field}"
+                yield _origin(key, f"{fact.normalized} {fact.unit}", document=item.document.name, note=fact.locator)
+        for band in item.tariffs:
+            value = f"{_number(band.rate)} {band.currency}/kWh"
+            note = f"{band.account}, {band.day_type}, {band.months or 'all'}, {band.start_minute}-{band.end_minute} min"
+            yield _origin(f"pricing.{band.direction}_rate", value, document=item.document.name, note=note)
+
+
+def _merge_origins(supplied, observed):
+    """Keep explicit annotations on matching values without duplicating a resolved default on reuse."""
+    known = {item.parameter for item in observed}
+    annotations = {(item.parameter, item.value): item for item in supplied}
+    result = [item for item in supplied if item.parameter not in known]
+    for item in observed:
+        prior = annotations.get((item.parameter, item.value))
+        if prior and "document_fact" not in (prior.kind, item.kind) and item.source != "default_no_export_cap":
+            item = prior
+        result.append(item)
+    return tuple(dict.fromkeys(result))
+
+
+def _unverified(design):
+    no_cap = "未提供并网限电参数，本次按无额外限电计算"
+    roof = "未核验屋面结构荷载与剖面细节"
+    items = [note for note in design.unverified_items if note != no_cap and note != roof]
+    if design.export_limit_kw is None:
+        items.append(no_cap)
+    if design.family == "ci_roof":
+        items.append(roof)
+    return tuple(dict.fromkeys(items))
+
+
+def _intervals(decoded, station, weather_series, load_series):
+    weather, weather_file = _select("weather", weather_series,
+                                    (d for d in decoded if isinstance(d.series, domain.WeatherSeries)))
+    load, load_file = _select("load", load_series, (d for d in decoded if isinstance(d.series, domain.LoadSeries)),
+                              optional=True)
+    require(type(weather) is domain.WeatherSeries and weather.cadence_seconds == station.cadence_seconds,
+            "weather cadence mismatch")
+    if load is not None:
+        require(type(load) is domain.LoadSeries and load.cadence_seconds == weather.cadence_seconds
+                and load.timestamps_utc == weather.timestamps_utc, "unaligned load and weather")
+    return weather, weather_file, load, load_file
+
+
+def prepare_design(design: DirectDesignSpec, *, documents: tuple[Document, ...] = (),
+                   weather_series: domain.WeatherSeries | None = None, load_series: domain.LoadSeries | None = None,
+                   module_snapshot: domain.NativeComponentSnapshot | None = None,
+                   inverter_snapshot: domain.NativeComponentSnapshot | None = None) -> PreparedDesign:
+    require(type(design) is DirectDesignSpec and type(documents) is tuple, "expected design and documents")
+    scope = design.scope
+    decoded = _decode(scope, documents) if documents else ()
+    station, site_file = _station(design.site, decoded)
+    decoded = bundle.redecode_intervals(scope, decoded, station)
+    weather, weather_file, load, load_file = _intervals(decoded, station, weather_series, load_series)
+    module, module_file = _component(decoded, module_snapshot, "PAN")
+    inverter, inverter_file = _component(decoded, inverter_snapshot, "OND")
+    wiring, wiring_file = _wiring(design, decoded, module)
+    resolved = _resolved_design(design, station, decoded, wiring)
+    origins = list(_design_origins(design, resolved, site_file, wiring_file))
+    books = []
+    for label, snapshot, file in (("module", module, module_file), ("inverter", inverter, inverter_file)):
+        origins.append(_origin(label, snapshot.model, document=file))
+        if file is None:
+            books.append(_component_book(scope, label, snapshot))
+    for label, series, file in (("weather", weather, weather_file), ("load", load, load_file)):
+        if series is not None:
+            description = f"{len(series.timestamps_utc)} × {series.cadence_seconds} s"
+            origins.append(_origin(label, description, document=file))
+            if file is None:
+                books.append(_direct_book(scope, label, series, series.source_sha256))
+    origins.extend(_file_origins(decoded))
+    unverified = _unverified(design)
+    origins = _merge_origins(design.provenance, origins)
+    resolved = replace(resolved, provenance=origins, unverified_items=unverified)
+    book = _direct_book(scope, "design", resolved)
+    _project_facts(book, resolved, site_file)
+    ledger = _ledger(scope, design.purpose, decoded, (book, *books))
+    warnings = tuple(f"{gap.source_id} ({gap.locator}) {gap.detail}" for gap in ledger.extraction_gaps)
+    return PreparedDesign(resolved, ledger, station, weather, module, inverter, tuple(d.document for d in decoded),
+                          load, origins, unverified, warnings)

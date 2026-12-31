@@ -1,15 +1,23 @@
-"""Physical intent, authorization boundaries and solved plans, without a solver."""
+"""Direct engineering inputs, physical intent and solved plans."""
 
+from collections import Counter
 from dataclasses import dataclass, field
 import json
 from typing import Literal
 
 from .evidence import ISOLATED, EvidenceLedger
-from .values import Digest, HoldSet, Use, Value, Version, distinct, fingerprint, finite_number, require
+from .values import (
+    Digest, HoldSet, Purpose, Value, Version, decode_value, distinct, fingerprint, finite_number,
+    logical_name_key, require,
+)
 
 
 Variable = Literal["E_Grid", "EOutInv", "EArray", "IL_Imax", "IL_Pmax", "EGrdLim", "WindVel", "GlobInc", "T_Amb"]
-ChangeField = Literal["equipment", "geometry", "wiring", "weather", "losses", "capacity", "export_limit"]
+Family = Literal["fixed_ground", "ci_roof"]
+Objective = Literal["E_Grid", "year1_revenue", "npv", "incremental_npv"]
+ProvenanceKind = Literal["document_fact", "user_assumption", "system_default"]
+Point = tuple[float, float]
+Polygon = tuple[Point, ...]
 Requirement = Literal["native_readback", "IL_Imax", "IL_Pmax", "settlement", "incremental_npv"]
 
 
@@ -40,6 +48,179 @@ class Topology(Value):
 
 
 @dataclass(frozen=True, slots=True)
+class InputProvenance(Value):
+    parameter: str
+    value: str
+    kind: ProvenanceKind
+    source: str
+    note: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SiteSpec(Value):
+    name: str
+    latitude: float
+    longitude: float
+    elevation_m: float
+    utc_offset_minutes: int
+    country: str | None = None
+    calendar: Literal["standard", "gregorian", "no_leap"] = "standard"
+    cadence_seconds: int = 3600
+
+    def _check(self):
+        require(-90 <= self.latitude <= 90 and -180 <= self.longitude <= 180, "invalid coordinates")
+        require(-500 <= self.elevation_m <= 9000, "invalid elevation")
+        require(-720 <= self.utc_offset_minutes <= 840, "invalid UTC offset")
+        require(self.cadence_seconds in (300, 600, 900, 1800, 3600), "invalid cadence")
+        if self.country is not None:
+            require(len(self.country) == 2 and self.country.isascii() and self.country.isalpha()
+                    and self.country.isupper(), "invalid country code")
+
+
+@dataclass(frozen=True, slots=True)
+class GeometrySpec(Value):
+    plane_id: str = "plane-1"
+    width_m: float | None = None
+    depth_m: float | None = None
+    tilt_deg: float = 0.0
+    azimuth_deg: float = 0.0
+    pitch_m: float | None = None
+    elevation_m: float | None = None
+    module_rows: int | None = None
+    table_columns: int | None = None
+    setback_m: float = 0.0
+    clearance_m: float = 0.0
+    origin_m: Point | None = None
+    boundary: Polygon = ()
+    exclusions: tuple[Polygon, ...] = ()
+    source_file: str | None = None
+    layer: str | None = None
+
+    def _check(self):
+        require(0 <= self.tilt_deg <= 90 and -180 <= self.azimuth_deg <= 180, "invalid orientation")
+        for size in (self.width_m, self.depth_m, self.table_columns, self.module_rows):
+            require(size is None or size > 0, "invalid geometry size")
+        for length in (self.pitch_m, self.elevation_m, self.setback_m, self.clearance_m):
+            require(length is None or length >= 0, "negative geometry distance")
+        if self.source_file is not None:
+            require("/" not in self.source_file, "expected a drawing filename")
+            logical_name_key(self.source_file)
+        for ring in ((self.boundary,) if self.boundary else ()) + self.exclusions:
+            require(len(set(ring)) >= 3, "invalid polygon")
+
+
+@dataclass(frozen=True, slots=True)
+class WiringSpec(Value):
+    modules_per_string: int | None = None
+    strings_per_mppt: int | None = None
+    string_count: int | None = None
+    inverter_count: int | None = None
+    target_kwp: float | None = None
+    topology: Topology | None = None
+
+    def _check(self):
+        for quantity in (self.modules_per_string, self.strings_per_mppt, self.string_count,
+                         self.inverter_count, self.target_kwp):
+            require(quantity is None or quantity > 0, "nonpositive wiring quantity")
+        if self.topology is not None:
+            strings = self.topology.strings
+            if self.string_count is not None:
+                require(len(strings) == self.string_count, "string count mismatch")
+            if self.inverter_count is not None:
+                require(len({s.inverter_id for s in strings}) == self.inverter_count, "inverter count mismatch")
+            if self.strings_per_mppt is not None:
+                counts = Counter((s.inverter_id, s.mppt) for s in strings)
+                require(max(counts.values()) <= self.strings_per_mppt, "strings per MPPT exceeded")
+            if self.modules_per_string is not None:
+                require(all(s.module_count == self.modules_per_string for s in strings), "string length mismatch")
+
+    @property
+    def module_count(self) -> int | None:
+        if self.topology is not None:
+            return sum(s.module_count for s in self.topology.strings)
+        if self.modules_per_string is not None and self.string_count is not None:
+            return self.modules_per_string * self.string_count
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class TariffPeriodSpec(Value):
+    months: tuple[int, ...] = ()
+    start_hour: int = 0
+    end_hour: int = 24
+    day_type: Literal["all", "weekday", "weekend"] = "all"
+    import_rate: float | None = None
+    export_rate: float | None = None
+
+    def _check(self):
+        distinct(self.months, "tariff months", required=False)
+        require(all(1 <= month <= 12 for month in self.months), "invalid month")
+        require(0 <= self.start_hour < self.end_hour <= 24, "invalid tariff period")
+        for rate in (self.import_rate, self.export_rate):
+            require(rate is None or rate >= 0, "negative tariff")
+
+
+@dataclass(frozen=True, slots=True)
+class PricingSpec(Value):
+    currency: str = "CNY"
+    mode: str = "export"
+    export_rate: float | None = None
+    import_rate: float | None = None
+    periods: tuple[TariffPeriodSpec, ...] = ()
+    demand_rate_per_kw: float | None = None
+    cost_per_w: float | None = None
+    capex: float | None = None
+    annual_opex: float | None = None
+    discount_rate: float = 0.08
+    study_years: int = 25
+    degradation: float = 0.005
+    tariff_escalation: float = 0.0
+    opex_escalation: float = 0.0
+
+    def _check(self):
+        require(len(self.currency) == 3 and all("A" <= c <= "Z" for c in self.currency), "invalid currency")
+        for value in (self.export_rate, self.import_rate, self.demand_rate_per_kw, self.cost_per_w,
+                      self.capex, self.annual_opex, self.discount_rate):
+            require(value is None or value >= 0, "negative price or cost")
+        require(1 <= self.study_years <= 100 and 0 <= self.degradation <= 1, "invalid study horizon or degradation")
+        require(min(self.tariff_escalation, self.opex_escalation) >= -1, "invalid escalation")
+
+
+@dataclass(frozen=True, slots=True)
+class DirectDesignSpec(Value):
+    scope: str
+    family: Family
+    purpose: Purpose = "design"
+    site: SiteSpec | None = None
+    geometry: tuple[GeometrySpec, ...] = ()
+    wiring: WiringSpec = WiringSpec()
+    total_quantity: int | None = None
+    export_limit_kw: float | None = None
+    approved_capacity_kw: float | None = None
+    wiring_loss: float | None = None
+    mismatch: float | None = None
+    min_cell_c: float | None = None
+    max_cell_c: float | None = None
+    provenance: tuple[InputProvenance, ...] = ()
+    unverified_items: tuple[str, ...] = ()
+
+    def _check(self):
+        require(self.scope == self.scope.strip(), "invalid scope")
+        distinct((plane.plane_id for plane in self.geometry), "plane IDs", required=False)
+        if self.total_quantity is not None:
+            require(self.total_quantity > 0, "invalid module quantity")
+            require(self.wiring.module_count in (None, self.total_quantity), "module quantity mismatch")
+        for power in (self.export_limit_kw, self.approved_capacity_kw):
+            require(power is None or power >= 0, "negative grid limit")
+        for loss in (self.wiring_loss, self.mismatch):
+            require(loss is None or 0 <= loss <= 1, "invalid loss fraction")
+        for temperature in (self.min_cell_c, self.max_cell_c):
+            require(temperature is None or temperature >= -273.15, "invalid cell temperature")
+        if self.min_cell_c is not None and self.max_cell_c is not None:
+            require(self.min_cell_c <= self.max_cell_c, "reversed cell temperatures")
+
+
+@dataclass(frozen=True, slots=True)
 class InstalledWiring(Value):
     topology: Topology
     supporting_fact_ids: tuple[str, ...]
@@ -51,12 +232,7 @@ class InstalledWiring(Value):
 @dataclass(frozen=True, slots=True)
 class ProposedWiring(Value):
     topology: Topology
-    authorization_ids: tuple[str, ...]
-    parent_topology_id: Digest | None
-
-    def _check(self):
-        distinct(self.authorization_ids, "proposal authority")
-        require(self.parent_topology_id != self.topology.topology_id, "proposal must be a child")
+    parent_topology_id: Digest | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,7 +248,6 @@ class Plane(Value):
     azimuth_deg: float
     module_capacity: int
     geometry_fact_id: str
-    roof_authority_id: str | None = None
 
     def _check(self):
         require(0 <= self.tilt_deg <= 90 and -180 <= self.azimuth_deg <= 180, "invalid orientation")
@@ -108,14 +283,14 @@ class PhysicalIntent(Value):
 @dataclass(frozen=True, slots=True)
 class ProjectSpec(Value):
     ledger: EvidenceLedger
-    family: Literal["fixed_ground", "ci_roof"]
+    family: Family
     intent: PhysicalIntent
     planes: tuple[Plane, ...]
     equipment: tuple[Equipment, ...]
     wiring: InstalledWiring | ProposedWiring
     parent: ParentLineage | None
     holds: HoldSet
-    schema_version: Literal[1] = field(default=1, kw_only=True)
+    schema_version: Literal[2] = field(default=2, kw_only=True)
 
     @property
     def purpose(self):
@@ -153,21 +328,6 @@ class ProjectSpec(Value):
     def _check_plane(self, plane):
         geometry = self.ledger.cite(plane.geometry_fact_id, "geometry")
         require(geometry.applicability == plane.plane_id, "geometry applies to another plane")
-        if self.family == "fixed_ground":
-            require(plane.roof_authority_id is None, "unexpected roof authority")
-            return
-        if not plane.roof_authority_id:
-            require(any(hold.code == "roof_authority_missing" and hold.subject == plane.plane_id
-                        and hold.scope == "plane" for hold in self.holds.holds),
-                    "roof_authority_missing: document the section or cite explicit study-only authority")
-            return
-        fact = self.ledger.cite(plane.roof_authority_id, "roof_section", "study_only_authority")
-        require(fact.applicability == plane.plane_id, "roof authority does not cover plane")
-        if fact.field == "study_only_authority":
-            require(fact.fact_id in self.ledger.authority_ids, "unauthorized study plane")
-            require(any(hold.code == "sensitivity_only" and hold.subject == plane.plane_id
-                        and hold.scope == "plane" and fact.fact_id in hold.evidence_ids
-                        for hold in self.holds.holds), "study-only plane requires sensitivity holds")
 
     def _check_installed(self):
         topology = self.wiring.topology
@@ -197,11 +357,7 @@ class ProjectSpec(Value):
             require(type(self.wiring) is InstalledWiring and self.parent is None, "require installed wiring")
             self._check_installed()
             return
-        require(type(self.wiring) is ProposedWiring, "require authorized proposal")
-        for citation in self.wiring.authorization_ids:
-            require(citation in self.ledger.authority_ids, "unknown proposal authority")
-            fact = self.ledger.cite(citation, "authorization")
-            require(fact.applicability == self.ledger.scope, "unrelated proposal authority")
+        require(type(self.wiring) is ProposedWiring, "require proposed wiring")
         if self.purpose == "revision":
             require(self.parent and self.parent.topology_id == self.wiring.parent_topology_id,
                     "revision needs matching parent topology")
@@ -210,37 +366,16 @@ class ProjectSpec(Value):
 
 
 @dataclass(frozen=True, slots=True)
-class AuthorizedChange(Value):
-    """For wiring, change_sha256 identifies one exact authorized child topology."""
-
-    key: ChangeField
-    authorization_id: str
-    change_sha256: Digest
-
-
-@dataclass(frozen=True, slots=True)
-class ZeroLossBasis(Value):
-    authority_id: str
-    rationale: str
-
-
-@dataclass(frozen=True, slots=True)
 class ConstraintPolicy(Value):
-    wire_defaults = frozenset(("granted_uses", "reviewed_uses", "accountable_uses", "disclosure_sha256"))
-
     ledger: EvidenceLedger
-    locked_fields: tuple[ChangeField, ...]
-    changes: tuple[AuthorizedChange, ...]
-    required_evidence: tuple[Requirement, ...]
-    budget: int
-    allowed_candidates: tuple[str, ...]
-    zero_loss_comparison_basis: ZeroLossBasis | None
+    candidate_ids: tuple[str, ...]
     holds: HoldSet
-    granted_uses: tuple[Use, ...] = ()
-    reviewed_uses: tuple[Use, ...] = ()
-    accountable_uses: tuple[Use, ...] = ()
-    disclosure_sha256: Digest | None = None
-    schema_version: Literal[1] = field(default=1, kw_only=True)
+    objective: Objective = "E_Grid"
+    reference_candidate: str | None = None
+    absolute_tolerance: float = 0.0
+    relative_tolerance: float = 0.0
+    required_evidence: tuple[Requirement, ...] = ("native_readback",)
+    schema_version: Literal[2] = field(default=2, kw_only=True)
 
     @property
     def scope(self):
@@ -248,47 +383,14 @@ class ConstraintPolicy(Value):
 
     def _check(self):
         self.holds.includes(self.ledger.holds)
-        self._check_permissions()
-        distinct(self.locked_fields, "locked fields", required=False)
-        distinct(((change.key, change.change_sha256 if change.key == "wiring" else None)
-                  for change in self.changes), "changes", required=False)
+        distinct(self.candidate_ids, "candidate IDs")
+        if self.reference_candidate is not None:
+            require(self.reference_candidate in self.candidate_ids, "unknown reference candidate")
+        require(self.absolute_tolerance >= 0 and 0 <= self.relative_tolerance <= 1, "invalid tolerance")
         distinct(self.required_evidence, "required evidence")
-        distinct(self.allowed_candidates, "allowed candidates")
         require("native_readback" in self.required_evidence, "mandatory_readback")
         if "incremental_npv" in self.required_evidence:
             require("settlement" in self.required_evidence, "incremental NPV requires settlement")
-        require(self.budget >= 0, "negative budget")
-        for change in self.changes:
-            require(change.key not in self.locked_fields and self.ledger.purpose != "as_built", "locked change")
-            require(change.authorization_id in self.ledger.authority_ids, "uncited change")
-            fact = self.ledger.cite(change.authorization_id, "authorization")
-            require(fact.applicability == self.scope, "wrong change scope")
-        if self.zero_loss_comparison_basis:
-            citation = self.zero_loss_comparison_basis.authority_id
-            require(citation in self.ledger.authority_ids, "uncited zero-loss basis")
-            fact = self.ledger.cite(citation, "zero_loss_comparison_basis")
-            require(fact.applicability == self.scope and all(link.fact_id != citation
-                    for link in self.ledger.derivations), "independent zero-loss authority required")
-
-    def _check_permissions(self):
-        distinct(self.granted_uses, "granted uses", required=False)
-        distinct(self.reviewed_uses, "reviewed uses", required=False)
-        distinct(self.accountable_uses, "accountable uses", required=False)
-        granted = set(self.granted_uses)
-        require(set(self.accountable_uses) <= granted, "accountability outside grant")
-        require(set(self.reviewed_uses) <= granted, "review outside grant")
-        require(set(self.reviewed_uses) <= self.ledger.trusted_uses, "untrusted review")
-        if self.ledger.grants:
-            issued = {item.instrument_id for item in self.ledger.instruments
-                      if item.signed and item.state == "issued" and item.project_id == self.scope}
-            authorized = set()
-            for claim in self.ledger.active_grants:
-                if (claim.disposition == "grant" and claim.instrument_id in issued
-                        and claim.project_id == self.scope and claim.purpose == self.ledger.purpose
-                        and (not claim.candidates or set(claim.candidates) == set(self.allowed_candidates))
-                        and (claim.start_limit is None or self.budget <= claim.start_limit)):
-                    authorized.update(claim.granted_uses)
-            require(granted <= authorized, "missing applicable positive grant")
 
 
 @dataclass(frozen=True, slots=True)
@@ -330,7 +432,7 @@ class ModelPlan(Value):
     findings: tuple[Finding, ...]
     holds: HoldSet
     solver_version: Version = "1.0.0"
-    schema_version: Literal[1] = field(default=1, kw_only=True)
+    schema_version: Literal[2] = field(default=2, kw_only=True)
 
     def _check(self):
         self.holds.includes(self.spec.holds)
@@ -374,6 +476,12 @@ class ModelPlan(Value):
         if not survey.startswith("{"):
             return orientation
         layout = json.loads(survey)
+        if layout.get("type") == "GeometrySpec":
+            geometry = decode_value(GeometrySpec, layout)
+            require(geometry.plane_id == plane.plane_id, "wrong survey plane")
+            return orientation + (geometry.width_m, geometry.depth_m, geometry.elevation_m, geometry.pitch_m,
+                                  geometry.module_rows, geometry.table_columns, geometry.setback_m,
+                                  geometry.clearance_m, geometry.origin_m, geometry.boundary, geometry.exclusions)
         require(layout.get("type") == "Field", "unknown survey layout")
         dimensions = ("width_m", "depth_m", "elevation_m", "pitch_m", "module_width_m", "module_length_m",
                       "columns", "rows")
