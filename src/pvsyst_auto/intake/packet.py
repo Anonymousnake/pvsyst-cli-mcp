@@ -349,11 +349,13 @@ def _merge_origins(supplied, observed):
 def _unverified(design):
     no_cap = "未提供并网限电参数，本次按无额外限电计算"
     roof = "未核验屋面结构荷载与剖面细节"
-    items = [note for note in design.unverified_items if note != no_cap and note != roof]
+    shading = "未计入周边建筑、女儿墙、树木及远景山体遮挡，请以现场照片为主、结合地图数据核实"
+    items = [note for note in design.unverified_items if note not in (no_cap, roof, shading)]
     if design.export_limit_kw is None:
         items.append(no_cap)
     if design.family == "ci_roof":
         items.append(roof)
+    items.append(shading)
     if design.imax_mppt_a is not None or design.isc_max_mppt_a is not None:
         items.append("每路 MPPT 电流上限采用工程假设，需对照逆变器铭牌核实")
     return tuple(dict.fromkeys(items))

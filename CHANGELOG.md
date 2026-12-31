@@ -7,6 +7,7 @@ All notable changes to `pvsyst-cli-mcp` are documented here.
 - Modules created from nameplate data now include the PVsyst incidence angle modifier (`PVObject_IAM=pvIAM`). Choose coated or plain glass, or supply your own curve.
 - An empty equipment search now suggests finding the manufacturer’s official datasheet online and creating a PAN or OND with `pv_component(action="create")`. Created files identify estimates and flag what to verify with the manufacturer.
 - Windows workspaces and native result readers now accept hard-linked files, mounted drives reporting zero links and cloud-synced files. Symbolic links and junctions remain blocked inside the workspace. On drives without hard links, exclusive creation prevents overwrites and failed writes are cleaned up.
+- MCP instructions now guide site and shading checks (site photos first, public maps as secondary reference), clarify PVsyst azimuth (`0` = south) and tilted row pitch (`pitch_m`), and flag external 3D/horizon shading as an open check in `unverified_items`.
 
 ## [0.220.0]
 

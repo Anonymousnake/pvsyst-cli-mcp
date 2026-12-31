@@ -139,7 +139,8 @@ class DesignInput(Request):
         None, description="OND model, file or catalog entry. Supply imax_mppt_a and isc_max_mppt_a with path for missing MPPT limits.",
     )
     geometry: Values | list[Values] | None = Field(
-        None, description="One plane or a list with tilt_deg, azimuth_deg, width_m and depth_m.",
+        None,
+        description="One plane or a list with tilt_deg, azimuth_deg (0=south, -east/+west), width_m, depth_m and pitch_m (set explicit pitch_m for tilted rows).",
     )
     wiring: Values | None = Field(None, description="String counts, modules_per_string and inverter_count.")
     target_kwp: Annotated[float, Field(gt=0)] | None = None
