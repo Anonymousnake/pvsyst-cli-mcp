@@ -140,7 +140,10 @@ def _report_views(artifact, assets):
         data = inputs[DESIGN]
         require(type(data) is list and len(data) == 4 and data[:3] == ["pvsyst_auto", "direct-input", "design"],
                 "invalid direct design evidence")
-        design = domain.decode_value(domain.DirectDesignSpec, data[3])
+        spec = data[3]
+        require(type(spec) is dict, "invalid design record")
+        detailed = spec.get("type") == "DetailedDesignSpec"
+        design = domain.decode_value(domain.DetailedDesignSpec if detailed else domain.DirectDesignSpec, spec)
         provenance = design.provenance
         unverified = design.unverified_items
     run = inputs.get(RUN, {})

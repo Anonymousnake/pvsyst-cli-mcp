@@ -231,7 +231,16 @@ def _merge(base, changes):
     result = dict(base)
     for key, value in changes.items():
         if isinstance(result.get(key), dict) and isinstance(value, dict):
-            value = _merge(result[key], value)
+            # A new file or a change of representation replaces the old parameters.
+            old = result[key]
+            if key in ("module", "inverter") and value.keys() & {"path", "file", "model"}:
+                if _reference(value) != _reference(old):
+                    old = {}
+            elif key == "horizon" and (value.keys() - old.keys()) & {"enabled", "points_deg", "dem"}:
+                old = {}
+            elif key == "ac_wiring" and ("loss_fraction" in value) != ("loss_fraction" in old):
+                old = {}
+            value = _merge(old, value)
         result[key] = value
     return result
 
@@ -261,18 +270,10 @@ def _geometry(data):
             require("depth_m" not in plane, "choose one depth dimension")
             plane["depth_m"] = plane.pop("length_m")
         if "dxf" in plane:
+            require("source_file" not in plane, "choose one geometry source file")
             plane["source_file"] = plane.pop("dxf")
-        if plane.get("origin_m") is not None:
-            plane["origin_m"] = tuple(plane["origin_m"])
-        for key in ("boundary", "exclusions"):
-            if key in plane:
-                plane[key] = _points(plane[key])
         result.append(plane)
     return result
-
-
-def _points(value):
-    return tuple(_points(x) for x in value) if isinstance(value, (list, tuple)) else value
 
 
 def _site(files, root, value):
@@ -295,8 +296,20 @@ def _site(files, root, value):
     return site, path
 
 
+def _missing_equipment(design):
+    missing = []
+    for i, array in enumerate(design.get("subarrays") or [{}]):
+        require(type(array) is dict, f"subarrays[{i}] must be an object")
+        for key in ("module", "inverter"):
+            if not array.get(key, design.get(key)):
+                missing.append(f"subarrays[{i}].{key}" if design.get("subarrays") else key)
+    return missing
+
+
 def _missing(design, site, planes):
-    missing = [key for key in ("module", "inverter", "weather") if not design.get(key)]
+    missing = _missing_equipment(design)
+    if not design.get("weather"):
+        missing.append("weather")
     if not site:
         missing.append("site")
     else:
@@ -319,11 +332,11 @@ def _bounds(planes, wiring, design):
         for key, low, high, unit in (("width_m", 0, None, "m"), ("depth_m", 0, None, "m"),
                                      ("tilt_deg", 0, 90, "deg"), ("azimuth_deg", -180, 180, "deg")):
             actual = plane.get(key)
-            if actual is not None and (actual <= low if high is None else not low <= actual <= high):
+            if type(actual) in (int, float) and (actual <= low if high is None else not low <= actual <= high):
                 errors.append(_error("Outside the physical range", "geometry", f"{prefix}.{key}",
                                      "invalid_geometry", actual, low if high is None else [low, high], unit))
     for key, actual in wiring.items():
-        if actual is not None and key != "topology" and actual <= 0:
+        if type(actual) in (int, float) and key != "topology" and actual <= 0:
             errors.append(_error("Expected a positive value", "electrical", "wiring." + key,
                                  "invalid_wiring", actual, 0, "kWp" if key == "target_kwp" else "count"))
     limit = design.get("export_limit_kw")
@@ -348,7 +361,7 @@ def _source_file(files, root, key, role, ref):
 
 def _documents(files, root, data, planes, retained):
     documents = {}
-    for key, role in (("module", "PAN"), ("inverter", "OND"), ("weather", "weather"), ("load", "load")):
+    for key, role in (("weather", "weather"), ("load", "load")):
         if not data.get(key):
             continue
         ref = _reference(data[key])
@@ -368,19 +381,81 @@ def _documents(files, root, data, planes, retained):
     return documents
 
 
-def _physical_spec(data, site, wiring, planes):
-    topology = wiring.get("topology")
-    if isinstance(topology, dict):
-        strings = tuple(domain.StringAssignment(**item) for item in topology["strings"])
-        wiring["topology"] = domain.Topology(topology.get("name", "layout"), strings)
-    inverter = data["inverter"]
-    limits = {k: inverter[k] for k in ("imax_mppt_a", "isc_max_mppt_a") if isinstance(inverter, dict) and k in inverter}
-    return domain.DirectDesignSpec(
-        data.get("scope", site["name"]), data.get("family", "fixed_ground"), site=domain.SiteSpec(**site),
-        geometry=tuple(domain.GeometrySpec(**plane) for plane in planes), wiring=domain.WiringSpec(**wiring), **limits,
-        **{k: data[k] for k in ("total_quantity", "export_limit_kw", "approved_capacity_kw",
-                                "wiring_loss", "mismatch", "min_cell_c", "max_cell_c") if k in data},
-        **data.get("losses", {}), **data.get("temperatures", {}))
+def _device_asset(doc, assets):
+    identity = doc.extension, doc.data
+    if identity in assets:
+        return assets[identity]
+    # Distinct files from different folders may have the same basename.
+    names = {d.name.casefold() for d in assets.values()}
+    name = doc.name
+    index = 2
+    while name.casefold() in names:
+        name = f"{index}-{doc.name}"
+        index += 1
+    assets[identity] = replace(doc, name=name) if name != doc.name else doc
+    return assets[identity]
+
+
+def _device_documents(files, root, data, retained, documents):
+    # Keep each selector as a revision key. Aliases of a file share one evidence asset.
+    assets = {(d.extension, d.data): d for d in documents.values() if d.extension in ("pan", "ond")}
+    references = []
+    arrays = []
+    for i, array in enumerate(data.get("subarrays") or [{}]):
+        resolved = dict(array)
+        for label, role in (("module", "PAN"), ("inverter", "OND")):
+            value = array.get(label, data.get(label))
+            ref = _reference(value)
+            path = f"subarrays[{i}].{label}" if data.get("subarrays") else label
+            key = f"{role}:{ref}" if data.get("subarrays") else label
+            doc = documents.get(key) or retained.get((role, ref))
+            if doc is None:
+                doc = _source_file(files, root, path, role, ref)
+            doc = _device_asset(doc, assets)
+            documents[key] = doc
+            if data.get("subarrays"):
+                resolved[label] = doc.logical_id
+                references.append(intake.component_reference(value, role, path, source_id=doc.logical_id))
+        arrays.append(resolved)
+    return dict(data, subarrays=arrays) if data.get("subarrays") else data, tuple(references)
+
+
+def _retained(previous, changes):
+    result = {}
+    for key, doc in previous.documents.items():
+        if key in ("module", "inverter"):
+            if key not in changes:
+                ref = _reference(previous.metadata["design"][key])
+                result[doc.extension.upper(), ref] = doc
+        elif key.startswith(("PAN:", "OND:")):
+            role, _, ref = key.partition(":")
+            result[role, ref] = doc
+        elif key not in changes:
+            result[key] = doc
+    return result
+
+
+def _physical_spec(data, site, wiring, planes, references):
+    # A unique drawing outline supplies the implicit plane for a detailed design.
+    raw = dict(data, geometry=planes or [{}])
+    geometry = intake.parse_geometry(raw["geometry"])
+    features = intake.parse_features(raw, geometry=geometry, references=references)
+    if not features and not planes:
+        geometry = ()
+    params = {k: data[k] for k in ("total_quantity", "export_limit_kw", "approved_capacity_kw",
+                                    "wiring_loss", "mismatch", "min_cell_c", "max_cell_c") if k in data}
+    params.update({k: v for k, v in data.get("losses", {}).items() if k in ("wiring_loss", "mismatch")})
+    temperatures = data.get("temperatures", {})
+    require(temperatures.keys() <= {"min_cell_c", "max_cell_c"}, "unknown temperatures field")
+    params.update(temperatures)
+    inverter = data.get("inverter")
+    if not data.get("subarrays") and isinstance(inverter, dict):
+        params.update({k: inverter[k] for k in ("imax_mppt_a", "isc_max_mppt_a") if k in inverter})
+    if features:
+        params.update(features=features, provenance=tuple(intake.feature_origins(features, raw)))
+    cls = domain.DetailedDesignSpec if features else domain.DirectDesignSpec
+    return cls(data.get("scope", site["name"]), data.get("family", "fixed_ground"), site=domain.SiteSpec(**site),
+               geometry=geometry, wiring=intake.parse_wiring(wiring, target_kwp=data.get("target_kwp")), **params)
 
 
 def _form(files, root, data, retained, inherited=()):
@@ -391,18 +466,17 @@ def _form(files, root, data, retained, inherited=()):
     site, site_path = _site(files, root, site_ref)
     geometry = data.get("geometry") or []
     planes = _geometry([geometry] if isinstance(geometry, dict) else geometry)
-    wiring = dict(data.get("wiring") or {})
-    if data.get("target_kwp") is not None:
-        require(wiring.get("target_kwp", data["target_kwp"]) == data["target_kwp"], "conflicting target_kwp")
-        wiring["target_kwp"] = data["target_kwp"]
-    errors = _bounds(planes, wiring, data)
+    wiring = data.get("wiring") or {}
+    sizes = dict(wiring, target_kwp=data["target_kwp"]) if "target_kwp" in data else wiring
+    errors = _bounds(planes, sizes, data)
     if errors:
         return dict(status="error", errors=errors)
     if missing := _missing(data, site, planes):
         return dict(status="needs_input", missing_inputs=missing)
     documents = _documents(files, root, data, planes, retained)
     site.setdefault("name", "Site")
-    spec = _physical_spec(data, site, wiring, planes)
+    resolved, references = _device_documents(files, root, data, retained, documents)
+    spec = _physical_spec(resolved, site, wiring, planes, references)
     if documents["weather"].extension == "met":
         if "site" in retained:
             documents["site"] = retained["site"]
@@ -426,6 +500,21 @@ def _source_origins(packet, path, site, data, inherited):
         if item.parameter == "family" and not data.get("family"):
             item = replace(item, kind="system_default", source="default_family")
         yield item
+
+
+def _missing_wiring(design):
+    if design.wiring.topology:
+        return []
+    arrays = design.features.subarrays if isinstance(design, domain.DetailedDesignSpec) else ()
+    if not arrays and len(design.geometry) > 1:
+        return ["wiring.topology"]
+    missing = []
+    for item in arrays or (design,):
+        wiring = item.wiring
+        if not (wiring.topology or item.total_quantity or wiring.target_kwp or wiring.module_count or
+                wiring.modules_per_string and wiring.strings_per_mppt and wiring.inverter_count):
+            missing.append(f"subarrays.{item.id}.target_kwp" if arrays else "target_kwp")
+    return missing
 
 
 def _study(root, study):
@@ -711,7 +800,7 @@ class StudyService:
         if base_run:
             previous = _load(root, base_run)
             require(previous.direct_input, "the selected native project has no direct design")
-            retained = {key: doc for key, doc in previous.documents.items() if key not in design}
+            retained = _retained(previous, design)
             inherited = _origins(previous.metadata)
             design = _merge(previous.metadata["design"], design)
             study = study or previous.metadata["study_id"]
@@ -726,19 +815,15 @@ class StudyService:
         meta = dict(study_id=study, name=candidate or study, design=restored, base_run=base_run,
                     objective=objective, reference=reference, spec=json.loads(domain.canonical_bytes(spec)),
                     warnings=list(packet.warnings), **_ledger(packet.provenance, packet.unverified_items))
-        wiring = packet.design.wiring
-        if len(packet.design.geometry) > 1 and not wiring.topology:
-            return dict(status="needs_input", missing_inputs=["wiring.topology"], **_combined([meta]))
-        if not (wiring.topology or packet.design.total_quantity or wiring.target_kwp or
-                wiring.modules_per_string and wiring.strings_per_mppt and wiring.inverter_count):
-            return dict(status="needs_input", missing_inputs=["target_kwp"], **_combined([meta]))
+        if missing := _missing_wiring(packet.design):
+            return dict(status="needs_input", missing_inputs=missing, **_combined([meta]))
         try:
             model, _, _, origins = verify.solve(packet, packet.weather.source_sha256)
         except ValueError as exc:
             return dict(status="error", errors=[_error(str(exc), "modeling", "design", "infeasible")],
                         **_combined([meta]))
         meta.update(_ledger(origins, packet.unverified_items))
-        meta.update(self.files.ratings(model, documents["module"].data, documents["inverter"].data))
+        meta.update(self.files.ratings(model, **verify.component_inputs(packet, documents)))
         meta.update(module_count=model.spec.intent.module_count, inverter_count=len(model.inverters),
                     string_count=len(model.spec.wiring.topology.strings))
         _price_origins(meta, terms)
@@ -846,7 +931,7 @@ class StudyService:
             inputs, documents, packet = prior.inputs, prior.documents, prior.prepared(self.files)
             points = None
             if packet:
-                roles = {d.role: inputs[d.name] for d in compiled.dependencies}
+                roles = {d.role: inputs[d.name] for d in compiled.dependencies if d.role in ("MET", "SIT")}
                 fresh, built, points = verify.compile_design(self.files, packet, documents, roles["MET"], roles["SIT"])
                 require(verify.execution(fresh, built, compiled.runtime) == compiled and dict(built.inputs) == inputs,
                         "stored native inputs differ from design")

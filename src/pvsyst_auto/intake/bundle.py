@@ -281,6 +281,8 @@ def _spec(doc, book):
 
 def _component(doc, book):
     snapshot = codecs.decode_component(doc.data, kind=doc.extension.upper())
+    require(snapshot.kind == doc.extension.upper() and snapshot.sha256 == book.source.sha256,
+            f"component identity mismatch for {doc.name}")
     module = snapshot.kind == "PAN"
     scope = "module" if module else "inverter"
     subject = snapshot.model or doc.logical_id

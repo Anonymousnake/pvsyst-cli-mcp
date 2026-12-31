@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -87,6 +88,37 @@ class OfflineServiceTests(unittest.TestCase):
 
 
 class ServiceVerificationTests(unittest.TestCase):
+    def test_subarray_met_revision_and_recompute(self):
+        with TemporaryDirectory() as temporary, patch.dict(os.environ, {}, clear=True):
+            root = Path(temporary)
+            engine = OfflineEngine(root)
+            service = build_service(engine)
+            axis = SimpleNamespace(timestamps_utc=range(1735689600, 1767225600, 3600))
+            met, sit = engine.convert(plant.Station("Mesa", 35, -105, 1500, 0), axis)
+            (root / "Station.MET").write_bytes(met)
+            (root / "Station.SIT").write_bytes(sit)
+            arrays, planes = [], []
+            for i, key in enumerate(("A", "B")):
+                (root / f"{key}.PAN").write_bytes(plant.panel_sample("Panel" + key).data)
+                (root / f"{key}.OND").write_bytes(plant.inverter_sample("Grid" + key).data)
+                planes.append(dict(plane_id=key, origin_m=[60 * i, 0], width_m=40, depth_m=30, tilt_deg=10 + i))
+                arrays.append(dict(id=key, plane_id=key, module=f"{key}.PAN", inverter=f"{key}.OND",
+                                   wiring=dict(modules_per_string=18, string_count=3)))
+            design = dict(family="ci_roof", weather="Station.MET", geometry=planes, subarrays=arrays)
+            result = service.design(root, design=design)
+            self.assertEqual(result["status"], "ok", result.get("errors"))
+            key = result["run_id"]
+            self.assertEqual((result["module_count"], result["ac_kw"]), (108, 40))
+            (root / "A.PAN").unlink()
+            (root / "B.PAN").unlink()
+            revised = [arrays[0], dict(arrays[1], module="A.PAN")]
+            child = service.design(root, design=dict(subarrays=revised), base_run=key, preview_only=True)
+            self.assertEqual(child["status"], "preview", child.get("errors"))
+            self.assertNotIn("B.PAN", {p["source"] for p in child["provenance"]["facts"]})
+            archive = service.export(root, run_id=key, format="zip")["path"]
+            checked = service.verify(root, artifact=archive, mode="recompute")
+            self.assertEqual(checked["status"], "ok", checked.get("errors"))
+
     def test_design_snapshot_comparison_and_handover(self):
         with TemporaryDirectory() as temporary, patch.dict(os.environ, {}, clear=True):
             root = Path(temporary)

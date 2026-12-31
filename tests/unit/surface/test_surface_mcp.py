@@ -48,7 +48,7 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(measured["tools"], list(REGISTRY))
         self.assertEqual(len(listing.tools), 11)
         self.assertEqual(len(wire), measured["bytes"])
-        self.assertLessEqual(len(wire), 18_000)
+        self.assertLessEqual(len(wire), 13_500)
         self.assertLessEqual(measured["schema_depth"], 8)
         self.assertFalse(measured["findings"])
         public = (wire.decode() + SERVER_INSTRUCTIONS).casefold()
@@ -62,7 +62,9 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
     async def test_direct_engineering_scenarios(self):
         """Gate B covers a roof, a tilt comparison, component sourcing and tariff-only pricing."""
         roof = dict(family="ci_roof", site="Mesa.SIT", weather="weather.csv", module="M580", inverter="I50",
-                    geometry={"width_m": 40, "depth_m": 30, "tilt_deg": 10}, target_kwp=60)
+                    geometry={"width_m": 40, "depth_m": 30, "tilt_deg": 10}, target_kwp=60,
+                    obstacles=[], horizon={"enabled": False}, bifacial={"enabled": False},
+                    subarrays=[{"id": "A", "plane_id": "plane-1", "target_kwp": 60}])
         options = [{"name": f"south-{tilt}", "design": {"geometry": {"tilt_deg": tilt}}} for tilt in (10, 15)]
         plate = dict(model="M580", manufacturer="Example", pmax_w=580, voc_v=51.5, isc_a=14.1,
                      vmp_v=43.3, imp_a=13.4, length_m=2.278, width_m=1.134)

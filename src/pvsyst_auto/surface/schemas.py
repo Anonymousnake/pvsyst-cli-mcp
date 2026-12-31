@@ -140,14 +140,18 @@ class DesignInput(Request):
     )
     geometry: Values | list[Values] | None = Field(
         None,
-        description="One plane or a list with tilt_deg, azimuth_deg (0=south, -east/+west), width_m, depth_m and pitch_m (set explicit pitch_m for tilted rows).",
+        description="Plane(s) with tilt_deg, azimuth_deg (0=south, -east/+west), width_m, depth_m and pitch_m for tilted rows.",
     )
+    obstacles: list[Values] | None = Field(None, description="3D objects in ENU metres.")
+    horizon: Values | None = Field(None, description="points_deg or dem.")
+    bifacial: Values | None = Field(None, description="Rear-side settings.")
+    subarrays: list[Values] | None = Field(None, description="Equipment and wiring.")
     wiring: Values | None = Field(None, description="String counts, modules_per_string and inverter_count.")
     target_kwp: Annotated[float, Field(gt=0)] | None = None
     total_quantity: Positive | None = None
     export_limit_kw: Annotated[float, Field(ge=0)] | None = Field(None, description="Zero means no export.")
     approved_capacity_kw: Annotated[float, Field(ge=0)] | None = None
-    losses: Values | None = Field(None, description="Fractional wiring_loss and mismatch.")
+    losses: Values | None = Field(None, description="DC, thermal, soiling and AC losses.")
     temperatures: Values | None = Field(None, description="Cell temperature limits min_cell_c and max_cell_c.")
     load: Text | Values | None = None
     documents: list[File] | None = None

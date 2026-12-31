@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from pvsyst_auto import domain
-from pvsyst_auto.intake import Document, inspect_documents, prepare_design
+from pvsyst_auto.intake import Document, feature_origins, inspect_documents, parse_features, prepare_design
 from pvsyst_auto.intake.claims import scalar
 from tests.support import plant
 
@@ -26,6 +26,35 @@ class PacketTests(unittest.TestCase):
         sample = plant.panel_sample("Mono361") if kind == "PAN" else plant.inverter_sample("Grid20")
         self.assertEqual(data, sample.data)
         return sample.snapshot
+
+    def test_detailed_sources_defaults_and_component_identity(self):
+        geometry = self.design.geometry
+        raw = dict(family="ci_roof", geometry=dict(orientation="landscape", tracking=dict(backtracking=False),
+                   electrical_shading=dict(mode="partition", partitions_x=2, partitions_y=1)),
+                   obstacles=[dict(kind="wall", id="w", start_m=[0, 0, 0], end_m=[2, 0, 0], height_m=2)],
+                   horizon=dict(points_deg=[[-180, 0], [-90, 3], [90, 5], [180, 0]]),
+                   module="Mono361", bifacial=dict(ground_albedo=0.3),
+                   subarrays=[dict(id="A", plane_id="South", inverter=dict(path="Grid20", imax_mppt_a=36),
+                                   target_kwp=20), dict(id="B", plane_id="South", inverter="Other", target_kwp=10)],
+                   losses=dict(albedo=[0.2] * 12, soiling=0, ac_wiring=dict(length_m=10, section_mm2=50),
+                               transformers=dict(mv=dict(nominal_power_kva=100, iron_loss_kw=1, copper_loss_kw=2))))
+        features = parse_features(raw, geometry=geometry, references=())
+        spec = domain.DetailedDesignSpec("Mesa", "ci_roof", site=self.design.site, geometry=geometry,
+                                         features=features, provenance=tuple(feature_origins(features, raw)))
+        other = plant.inverter_sample("Other").snapshot
+        packet = prepare_design(spec, component_snapshots=(other,), **self.inputs)
+        self.assertFalse(features.mounts[0].tracking.backtracking)
+        self.assertEqual(features.subarrays[0].wiring.target_kwp, 20)
+        self.assertEqual(len(packet.components), 3)
+        origins = {p.parameter: p for p in packet.provenance}
+        self.assertEqual(origins["losses.soiling"].kind, "user_assumption")
+        self.assertEqual(origins["losses.ac_wiring.material"].kind, "system_default")
+        self.assertFalse(any("未计入周边" in v for v in packet.unverified_items))
+        with self.assertRaisesRegex(ValueError, "conflicting OND"):
+            prepare_design(spec, component_snapshots=(other, replace(other, sha256="1" * 64)), **self.inputs)
+        raw["losses"]["ac_wiring"]["loss_fraction"] = 0.02
+        with self.assertRaisesRegex(ValueError, "losses.ac_wiring"):
+            parse_features(raw, geometry=geometry, references=())
 
     def test_direct_inputs_keep_zero_distinct_from_missing(self):
         wiring = domain.WiringSpec(modules_per_string=18, string_count=3)

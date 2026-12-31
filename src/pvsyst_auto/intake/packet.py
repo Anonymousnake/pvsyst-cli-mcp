@@ -9,6 +9,7 @@ from .. import domain
 from ..domain import DirectDesignSpec, InputProvenance, fingerprint, require
 from . import bundle, claims, policy, registers
 from .bundle import Decoded, Document, Station
+from .design import feature_origins
 from .tokens import Evidence, Token
 
 
@@ -80,7 +81,7 @@ class Inspection:
 
 @dataclass(frozen=True, slots=True)
 class PreparedDesign:
-    design: DirectDesignSpec
+    design: DirectDesignSpec | domain.DetailedDesignSpec
     ledger: domain.EvidenceLedger
     station: Station
     weather: domain.WeatherSeries
@@ -91,6 +92,7 @@ class PreparedDesign:
     provenance: tuple[InputProvenance, ...] = ()
     unverified_items: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
+    components: tuple[domain.NativeComponentSnapshot, ...] = ()
 
 
 def _table_register(item, scope):
@@ -162,14 +164,73 @@ def _select(label, supplied, matches, *, optional=False):
     return observed, item.document.name
 
 
-def _component(decoded, snapshot, kind):
-    value, name = _select(kind, snapshot, (d for d in decoded if d.component and d.component.kind == kind))
-    require(type(value) is domain.NativeComponentSnapshot and value.kind == kind and value.model,
-            f"invalid {kind} snapshot or missing model")
-    return value, name
+def _inventory(decoded, snapshots):
+    inventory = {}
+    sources = {}
+    for item in decoded:
+        if item.component:
+            snapshot = item.component
+            key = snapshot.kind, snapshot.model
+            require(snapshot.model, f"missing model in {item.document.name}")
+            require(inventory.setdefault(key, snapshot) == snapshot, f"conflicting {snapshot.kind} {snapshot.model}")
+            sources[key] = item.document
+    for snapshot in snapshots:
+        require(type(snapshot) is domain.NativeComponentSnapshot and snapshot.kind in ("PAN", "OND")
+                and snapshot.model, "invalid equipment snapshot")
+        key = snapshot.kind, snapshot.model
+        require(inventory.setdefault(key, snapshot) == snapshot, f"conflicting {snapshot.kind} {snapshot.model}")
+    return inventory, sources
 
 
-def _wiring(design, decoded, module):
+def _bind_arrays(design, inventory, sources, origins):
+    # Source files need not have the same name as the model on the nameplate.
+    aliases = {(kind, f"{model}.{kind}"): model for kind, model in inventory}
+    aliases.update({(kind, doc.name): model for (kind, model), doc in sources.items()})
+    aliases.update({(kind, doc.logical_id): model for (kind, model), doc in sources.items()})
+    arrays = []
+    used = {}
+    for array in design.features.subarrays:
+        refs = {}
+        for label in ("module", "inverter"):
+            ref = getattr(array, label)
+            name = f"subarrays.{array.id}.{label}"
+            model = aliases.get((ref.kind, ref.source_id), ref.source_id)
+            key = ref.kind, model
+            require(key in inventory, f"{name}: missing {ref.kind} source {ref.source_id}")
+            refs[label] = replace(ref, source_id=model)
+            require(used.setdefault(key, refs[label]) == refs[label], f"{name}: conflicting MPPT limits")
+            origins.append(_origin(name, model, document=sources[key].name if key in sources else None))
+            for field in ("imax_mppt_a", "isc_max_mppt_a"):
+                value = getattr(ref, field)
+                if value is not None:
+                    origins.append(_origin(name + "." + field, f"{_number(value)} A"))
+        arrays.append(replace(array, **refs))
+    require(used.keys() == inventory.keys(), "unreferenced equipment in subarray inputs")
+    return replace(design, features=replace(design.features, subarrays=tuple(arrays)))
+
+
+def _equipment(design, decoded, snapshots):
+    inventory, sources = _inventory(decoded, snapshots)
+    origins, books = [], []
+    arrays = isinstance(design, domain.DetailedDesignSpec) and design.features.subarrays
+    if arrays:
+        design = _bind_arrays(design, inventory, sources, origins)
+    components = []
+    for label, kind in (("module", "PAN"), ("inverter", "OND")):
+        selected = [key for key in inventory if key[0] == kind]
+        require(selected, f"missing {kind}")
+        require(arrays or len(selected) == 1, f"conflicting {kind} inputs")
+        for key in selected:
+            snapshot = inventory[key]
+            components.append(snapshot)
+            if not arrays:
+                origins.append(_origin(label, snapshot.model, document=sources[key].name if key in sources else None))
+            if key not in sources:
+                books.append(_component_book(design.scope, label, snapshot, multiple=len(selected) > 1))
+    return design, tuple(components), origins, books
+
+
+def _wiring(design, decoded, components):
     wiring = design.wiring
     item = _one((d for d in decoded if d.register), "circuit register", optional=True)
     if item:
@@ -178,7 +239,8 @@ def _wiring(design, decoded, module):
         require(design.purpose != "as_built" or item.document.kind == "installed", "expected installed wiring")
         wiring = replace(wiring, topology=topology)
     if wiring.topology:
-        require(all(s.module_model == module.model for s in wiring.topology.strings), "wiring model mismatch")
+        models = {c.model for c in components if c.kind == "PAN"}
+        require(all(s.module_model in models for s in wiring.topology.strings), "wiring model mismatch")
     return wiring, item.document.name if item else None
 
 
@@ -217,8 +279,9 @@ def _project_facts(book, design, site_file):
                 book.add(Token(str(value), plane.plane_id + "." + key), key, value, "declared", "plane", plane.plane_id)
 
 
-def _component_book(scope, label, snapshot):
-    book = _direct_book(scope, label, snapshot, snapshot.sha256)
+def _component_book(scope, label, snapshot, *, multiple):
+    source = f"{label}:{snapshot.model}" if multiple else label
+    book = _direct_book(scope, source, snapshot, snapshot.sha256)
     model = snapshot.model
     book.add(Token(model, label), "equipment", model, "declared", label, model)
     if label == "module":
@@ -346,6 +409,21 @@ def _merge_origins(supplied, observed):
     return tuple(dict.fromkeys(result))
 
 
+def _feature_risks(features, shading):
+    if features.obstacles or features.horizon or any(m.parapet_height_m for m in features.mounts):
+        yield "请结合现场照片核实所建遮挡物及地平线的覆盖范围与尺寸"
+    else:
+        yield shading
+    cable = features.losses.ac_wiring
+    if isinstance(cable, domain.ACLossTarget) and cable.loss_fraction:
+        yield "交流电缆由额定损耗比例估算，需核实实际长度与截面"
+    if features.losses.u_wind:
+        yield "请核实气象风速与组件安装处风速的代表性"
+    if any(b and b.enabled and b.height_above_ground_m is None
+           for b in (features.bifacial, *(a.bifacial for a in features.subarrays))):
+        yield "双面模型未单独指定离地高度，请核实实际安装高度"
+
+
 def _unverified(design):
     no_cap = "未提供并网限电参数，本次按无额外限电计算"
     roof = "未核验屋面结构荷载与剖面细节"
@@ -355,8 +433,13 @@ def _unverified(design):
         items.append(no_cap)
     if design.family == "ci_roof":
         items.append(roof)
-    items.append(shading)
-    if design.imax_mppt_a is not None or design.isc_max_mppt_a is not None:
+    features = design.features if isinstance(design, domain.DetailedDesignSpec) else None
+    if features:
+        items.extend(_feature_risks(features, shading))
+    else:
+        items.append(shading)
+    limits = [design] + ([a.inverter for a in features.subarrays] if features else [])
+    if any(v.imax_mppt_a is not None or v.isc_max_mppt_a is not None for v in limits):
         items.append("每路 MPPT 电流上限采用工程假设，需对照逆变器铭牌核实")
     return tuple(dict.fromkeys(items))
 
@@ -374,39 +457,71 @@ def _intervals(decoded, station, weather_series, load_series):
     return weather, weather_file, load, load_file
 
 
-def prepare_design(design: DirectDesignSpec, *, documents: tuple[Document, ...] = (),
+def _assemble(design, decoded, station, site_file, snapshots, intervals, native=()):
+    weather, weather_file, load, load_file = intervals
+    design, components, equipment, books = _equipment(design, decoded, snapshots)
+    wiring, wiring_file = _wiring(design, decoded, components)
+    resolved = _resolved_design(design, station, decoded, wiring)
+    if isinstance(resolved, domain.DetailedDesignSpec):
+        if not resolved.provenance:
+            resolved = replace(resolved, provenance=tuple(feature_origins(resolved.features)))
+        resolved = claims.roof_mounts(resolved, components)
+    origins = list(_design_origins(design, resolved, site_file, wiring_file))
+    origins.extend(equipment)
+    if native:
+        origins.append(_origin("weather", weather_file, document=weather_file))
+        if load is not None and isinstance(design, domain.DetailedDesignSpec):
+            origins.append(_origin("load", f"{len(load.timestamps_utc)} × {load.cadence_seconds} s", document=load_file))
+    else:
+        for label, series, file in (("weather", weather, weather_file), ("load", load, load_file)):
+            if series is not None:
+                description = f"{len(series.timestamps_utc)} × {series.cadence_seconds} s"
+                origins.append(_origin(label, description, document=file))
+                if file is None:
+                    books.append(_direct_book(design.scope, label, series, series.source_sha256))
+    origins.extend(_file_origins(decoded))
+    unverified = _unverified(resolved)
+    origins = _merge_origins(resolved.provenance, origins)
+    resolved = replace(resolved, provenance=origins, unverified_items=unverified)
+    book = _direct_book(design.scope, "design", resolved)
+    _project_facts(book, resolved, site_file)
+    ledger = _ledger(design.scope, design.purpose, decoded, (book, *books))
+    if native:
+        ledger = replace(ledger, sources=ledger.sources + tuple(d.source(design.scope) for d in native),
+                         documents=ledger.documents + tuple(d.source_document() for d in native))
+    warnings = tuple(f"{gap.source_id} ({gap.locator}) {gap.detail}" for gap in ledger.extraction_gaps)
+    inverter = next(c for c in components if c.kind == "OND")
+    return PreparedDesign(resolved, ledger, station, weather, components[0], inverter,
+                          tuple(d.document for d in decoded), load, origins, unverified, warnings, components)
+
+
+def prepare_design(design: DirectDesignSpec | domain.DetailedDesignSpec, *, documents: tuple[Document, ...] = (),
                    weather_series: domain.WeatherSeries | None = None, load_series: domain.LoadSeries | None = None,
                    module_snapshot: domain.NativeComponentSnapshot | None = None,
-                   inverter_snapshot: domain.NativeComponentSnapshot | None = None) -> PreparedDesign:
-    require(type(design) is DirectDesignSpec and type(documents) is tuple, "expected design and documents")
-    scope = design.scope
-    decoded = _decode(scope, documents) if documents else ()
+                   inverter_snapshot: domain.NativeComponentSnapshot | None = None,
+                   component_snapshots: tuple[domain.NativeComponentSnapshot, ...] = ()) -> PreparedDesign:
+    require(isinstance(design, DirectDesignSpec) and type(documents) is tuple, "expected design and documents")
+    decoded = _decode(design.scope, documents) if documents else ()
     station, site_file = _station(design.site, decoded)
-    decoded = bundle.redecode_intervals(scope, decoded, station)
-    weather, weather_file, load, load_file = _intervals(decoded, station, weather_series, load_series)
-    module, module_file = _component(decoded, module_snapshot, "PAN")
-    inverter, inverter_file = _component(decoded, inverter_snapshot, "OND")
-    wiring, wiring_file = _wiring(design, decoded, module)
-    resolved = _resolved_design(design, station, decoded, wiring)
-    origins = list(_design_origins(design, resolved, site_file, wiring_file))
-    books = []
-    for label, snapshot, file in (("module", module, module_file), ("inverter", inverter, inverter_file)):
-        origins.append(_origin(label, snapshot.model, document=file))
-        if file is None:
-            books.append(_component_book(scope, label, snapshot))
-    for label, series, file in (("weather", weather, weather_file), ("load", load, load_file)):
-        if series is not None:
-            description = f"{len(series.timestamps_utc)} × {series.cadence_seconds} s"
-            origins.append(_origin(label, description, document=file))
-            if file is None:
-                books.append(_direct_book(scope, label, series, series.source_sha256))
-    origins.extend(_file_origins(decoded))
-    unverified = _unverified(design)
-    origins = _merge_origins(design.provenance, origins)
-    resolved = replace(resolved, provenance=origins, unverified_items=unverified)
-    book = _direct_book(scope, "design", resolved)
-    _project_facts(book, resolved, site_file)
-    ledger = _ledger(scope, design.purpose, decoded, (book, *books))
-    warnings = tuple(f"{gap.source_id} ({gap.locator}) {gap.detail}" for gap in ledger.extraction_gaps)
-    return PreparedDesign(resolved, ledger, station, weather, module, inverter, tuple(d.document for d in decoded),
-                          load, origins, unverified, warnings)
+    decoded = bundle.redecode_intervals(design.scope, decoded, station)
+    intervals = _intervals(decoded, station, weather_series, load_series)
+    snapshots = list(component_snapshots)
+    for snapshot, kind in ((module_snapshot, "PAN"), (inverter_snapshot, "OND")):
+        if snapshot is not None:
+            require(isinstance(snapshot, domain.NativeComponentSnapshot) and snapshot.kind == kind,
+                    f"invalid {kind} snapshot")
+            snapshots.append(snapshot)
+    return _assemble(design, decoded, station, site_file, snapshots, intervals)
+
+
+def prepare_met_design(design, documents, met, sit, met_inputs):
+    """Use the native time axis without fabricating weather observations."""
+    decoded = _decode(design.scope, documents)
+    station, site_file = _station(design.site, decoded)
+    decoded = bundle.redecode_intervals(design.scope, decoded, station)
+    axis, _, _ = met_inputs(met.data, sit.data, station)
+    load, load_file = _select("load", None, (d for d in decoded if isinstance(d.series, domain.LoadSeries)),
+                              optional=True)
+    if any(d.kind == "load" for d in documents):
+        require(load and load.timestamps_utc == tuple(axis.timestamps_utc), "load and MET coverage differ")
+    return _assemble(design, decoded, station, site_file, (), (axis, met.name, load, load_file), (met, sit))

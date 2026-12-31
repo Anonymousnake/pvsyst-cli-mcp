@@ -26,45 +26,35 @@ class Run:
     def prepared(self, files):
         if self.direct_input is None:
             return None
-        spec = domain.decode_value(domain.DirectDesignSpec, self.metadata["spec"])
+        raw = self.metadata["spec"]
+        require(type(raw) is dict, "invalid stored design")
+        cls = domain.DetailedDesignSpec if raw.get("type") == "DetailedDesignSpec" else domain.DirectDesignSpec
+        spec = domain.decode_value(cls, raw)
         packet = prepare(files, spec, self.documents)
         require(direct_input(packet) == self.direct_input, "saved design input mismatch")
         return packet
 
 
 def prepare(files, spec, documents):
+    docs = tuple(dict.fromkeys(documents.values()))
     if documents["weather"].extension != "met":
-        return intake.prepare_design(spec, documents=tuple(documents.values()))
-    # Native MET supplies its time axis directly. Reuse intake's physical fact
-    # construction and retain both original station files as evidence.
-    from .intake import packet
-
-    docs = tuple(d for k, d in documents.items() if k not in ("weather", "site"))
-    inspection = intake.inspect_documents(spec.scope, docs)
-    station, _ = packet._station(spec.site, inspection.decoded)
-    decoded = packet.bundle.redecode_intervals(spec.scope, inspection.decoded, station)
-    module, panel_name = packet._component(decoded, None, "PAN")
-    inverter, inverter_name = packet._component(decoded, None, "OND")
-    wiring, wiring_file = packet._wiring(spec, decoded, module)
-    resolved = packet._resolved_design(spec, station, decoded, wiring)
+        return intake.prepare_design(spec, documents=docs)
     met, sit = documents["weather"], documents["site"]
-    axis, _, _ = files.met_inputs(met.data, sit.data, station)
-    load = next((d.series for d in decoded if isinstance(d.series, domain.LoadSeries)), None)
-    if "load" in documents:
-        require(load and load.timestamps_utc == tuple(axis.timestamps_utc), "load and MET coverage differ")
-    origins = tuple(packet._design_origins(spec, resolved, None, wiring_file)) + (
-        domain.InputProvenance("module", module.model, "document_fact", panel_name),
-        domain.InputProvenance("inverter", inverter.model, "document_fact", inverter_name),
-        domain.InputProvenance("weather", met.name, "document_fact", met.name),
-        *packet._file_origins(decoded))
-    unchecked = packet._unverified(spec)
-    resolved = replace(resolved, provenance=origins, unverified_items=unchecked)
-    book = packet._direct_book(spec.scope, "design", resolved)
-    packet._project_facts(book, resolved, None)
-    ledger = packet._ledger(spec.scope, spec.purpose, decoded, (book,))
-    ledger = replace(ledger, sources=ledger.sources + (met.source(spec.scope), sit.source(spec.scope)),
-                     documents=ledger.documents + (met.source_document(), sit.source_document()))
-    return intake.PreparedDesign(resolved, ledger, station, axis, module, inverter, docs, load, origins, unchecked)
+    return intake.prepare_met_design(spec, tuple(d for d in docs if d not in (met, sit)), met, sit, files.met_inputs)
+
+
+def component_inputs(packet, documents):
+    """Recover each inspected component by content for ratings and compilation."""
+    bodies = {(d.extension.upper(), sha256(d.data).hexdigest()): d.data
+              for d in set(documents.values()) if d.extension in ("pan", "ond")}
+    inputs = []
+    for snapshot in packet.components or (packet.module, packet.inverter):
+        key = snapshot.kind, snapshot.sha256
+        require(key in bodies, f"{snapshot.model} changed after inspection")
+        inputs.append((snapshot.kind, snapshot.model, bodies[key]))
+    if isinstance(packet.design, domain.DetailedDesignSpec):
+        return dict(components=tuple(inputs))
+    return dict(panel=inputs[0][2], inverter=inputs[1][2])
 
 
 def direct_input(packet):
@@ -92,6 +82,23 @@ def grid_energy(receipt):
     return fsum(grid.samples)
 
 
+def _limited_components(packet):
+    design = packet.design
+    limits = {packet.inverter.model: design}
+    if isinstance(design, domain.DetailedDesignSpec) and design.features.subarrays:
+        limits = {a.inverter.source_id: a.inverter for a in design.features.subarrays}
+    for snapshot in packet.components or (packet.module, packet.inverter):
+        if snapshot.kind == "OND":
+            ref = limits[snapshot.model]
+            for field, limit in (("operating_current_a", ref.imax_mppt_a),
+                                 ("short_circuit_current_a", ref.isc_max_mppt_a)):
+                if limit is not None:
+                    observed = getattr(snapshot, field)
+                    require(observed is None or limit <= observed, f"{snapshot.model}: MPPT {field} exceeds OND limit")
+                    snapshot = replace(snapshot, **{field: limit})
+        yield snapshot
+
+
 def solve(packet, weather_digest):
     from . import modeling
 
@@ -107,19 +114,17 @@ def solve(packet, weather_digest):
         require(min(weather.temperature_c) > -273.15 and (weather.dhi_w_m2 is None or all(
                 d <= g for d, g in zip(weather.dhi_w_m2, weather.ghi_w_m2, strict=True))), "invalid weather observations")
     design = packet.design
-    inverter = packet.inverter
-    # Apply study limits to sizing and validation without editing the source OND.
-    for field, limit in (("operating_current_a", design.imax_mppt_a),
-                         ("short_circuit_current_a", design.isc_max_mppt_a)):
-        if limit is not None:
-            observed = getattr(inverter, field)
-            require(observed is None or limit <= observed, f"MPPT {field} exceeds the OND limit")
-            inverter = replace(inverter, **{field: limit})
-    topology, wiring = modeling.expand_wiring(design, module=packet.module, inverter=inverter)
-    model, fields = modeling.solve(design, ledger=packet.ledger, components=(packet.module, inverter),
+    components = tuple(_limited_components(packet))
+    if isinstance(design, domain.DetailedDesignSpec):
+        topology, wiring = modeling.expand_wiring(design, components=components)
+        _, geometry = modeling.resolve_fields(design, components=components, topology=topology)
+    else:
+        module, inverter = components
+        topology, wiring = modeling.expand_wiring(design, module=module, inverter=inverter)
+        _, geometry = modeling.resolve_fields(design, module=module, topology=topology)
+    model, fields = modeling.solve(design, ledger=packet.ledger, components=components,
                                    topology=topology, weather_digest=weather_digest,
                                    mapped_wind=weather.wind_m_s is not None)
-    _, geometry = modeling.resolve_fields(design, module=packet.module, topology=topology)
     points = modeling.placement(model, fields)
     origins = {p.parameter: p for p in (*geometry, *wiring, *packet.provenance)}
     return model, fields[0] if len(fields) == 1 else fields, points, tuple(origins.values())
@@ -136,11 +141,8 @@ def compile_design(files, packet, documents, met, sit):
                                                          packet.station)
         require((met, sit) == (expected_met, expected_sit), "changed native station inputs")
     model, field, points, _ = solve(packet, sha256(met).hexdigest())
-    panel, inverter = documents["module"].data, documents["inverter"].data
-    require(sha256(panel).hexdigest() == packet.module.sha256 and sha256(inverter).hexdigest() == packet.inverter.sha256,
-            "components changed after inspection")
-    compiled = files.compile(model, field, points, packet.station, packet.weather, met, sit, panel, inverter,
-                             parent_variant=None)
+    compiled = files.compile(model, field, points, packet.station, packet.weather, met, sit, parent_variant=None,
+                             **component_inputs(packet, documents))
     return model, compiled, points
 
 
@@ -164,7 +166,7 @@ def _recompute(files, run):
     plan = run.receipt.execution
     packet = run.prepared(files)
     if packet:
-        roles = {d.role: run.inputs[d.name] for d in plan.dependencies}
+        roles = {d.role: run.inputs[d.name] for d in plan.dependencies if d.role in ("MET", "SIT")}
         model, compiled, points = compile_design(files, packet, run.documents, roles["MET"], roles["SIT"])
         require(execution(model, compiled, plan.runtime) == plan and dict(compiled.inputs) == run.inputs,
                 "independent native compilation mismatch")

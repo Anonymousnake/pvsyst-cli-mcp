@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import date
 from decimal import Context, Decimal, localcontext
 import json
+import math
 import re
 
 from .. import domain
@@ -171,3 +172,36 @@ def geometry_from_drawings(planes, decoded):
         require(not plane.boundary or plane.boundary == ring.vertices_m, "conflicting DXF boundary")
         result.append(replace(plane, boundary=ring.vertices_m, source_file=name, layer=ring.layer))
     return tuple(result)
+
+
+def _projected_depth(plane, mount, panels):
+    dimension = "LongApp" if mount.orientation == "portrait" else "LargApp"
+    lengths = [float(f.raw) for panel in panels for f in panel.fields
+               if f.key.casefold() == dimension.casefold() and len(f.path) <= 1]
+    require(lengths, f"missing PAN {dimension} for {plane.plane_id}")
+    rows = plane.module_rows or 1
+    return (max(lengths) * rows + (rows - 1) * mount.spacing_y_m) * math.cos(math.radians(plane.tilt_deg))
+
+
+def roof_mounts(design, components):
+    """Infer raised rows only once the selected PAN dimensions are known."""
+    features = design.features
+    if design.family != "ci_roof":
+        return design
+    panels = {c.model: c for c in components if c.kind == "PAN"}
+    defaults = {p.parameter for p in design.provenance if p.source == "default_mounting"}
+    mounts, derived = [], {}
+    planes = {p.plane_id: p for p in design.geometry}
+    for mount in features.mounts:
+        plane = planes[mount.plane_id]
+        key = f"geometry.{plane.plane_id}.mounting"
+        if key in defaults and plane.pitch_m and mount.mounting == "flush":
+            models = {a.module.source_id for a in features.subarrays if a.plane_id == plane.plane_id}
+            depth = _projected_depth(plane, mount, (panels[m] for m in models or panels))
+            if plane.pitch_m > depth + 1e-9:
+                mount = replace(mount, mounting="raised")
+            derived[key] = mount.mounting
+        mounts.append(mount)
+    origins = tuple(replace(p, value=derived[p.parameter], source="pitch_and_projected_table_depth")
+                    if p.parameter in derived else p for p in design.provenance)
+    return replace(design, features=replace(features, mounts=tuple(mounts)), provenance=origins)
