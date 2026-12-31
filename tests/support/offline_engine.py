@@ -1,5 +1,7 @@
 """Deterministic transport for public service and replay tests without licensed software."""
 
+from datetime import datetime, timezone
+
 from pvsyst_auto import domain
 from pvsyst_auto.native.engine import WindowsEngine
 
@@ -12,33 +14,43 @@ class OfflineEngine(WindowsEngine):
         self.runtime = domain.Runtime("a" * 64, 1)
         self.starts = []
         self.conversions = 0
+        self.offset = 0
         self.grid = 8
         self.omit_loss = False
         self.import_kwh = None
 
     def convert(self, station, weather):
         self.conversions += 1
-        site = f"Site={station.site}\nTimeZone=-7\nEnd of PVObject pvSite\n".encode()
-        met = (b"PVObject_=pvMeteo\nNomF=Station.MET\nSiteM=Mesa\nTimeShiftTotalMin=0\nPasAccum=60\n"
-               b"DateDebF=01/01/25 00:00\nDateFinF=31/12/25 23:00\nPVObject_SiteMet=pvSite\n"
-               + site + b"End of PVObject pvMeteo\n")
+        site = (f"Site={station.site}\nTimeZone={station.offset / 60:g}\nLatitude={station.latitude}\n"
+                f"Longitude={station.longitude}\nAltitude={station.altitude}\nEnd of PVObject pvSite\n").encode()
         self.weather = weather
-        return met.replace(b"SiteM=Mesa", f"SiteM={station.site}".encode()), b"PVObject_=pvSite\n" + site
+        self.offset = station.offset
+        start, end = (datetime.fromtimestamp(t + self.offset * 60, timezone.utc)
+                      for t in (weather.timestamps_utc[0], weather.timestamps_utc[-1]))
+        met = (f"PVObject_=pvMeteo\nNomF=Station.MET\nSiteM={station.site}\nTimeShiftTotalMin=0\nPasAccum=60\n"
+               f"DateDebF={start:%d/%m/%y %H:%M}\nDateFinF={end:%d/%m/%y %H:%M}\nPVObject_SiteMet=pvSite\n")
+        return met.encode() + site + b"End of PVObject pvMeteo\n", b"PVObject_=pvSite\n" + site
 
-    def validate(self, runtime, *evidence):
-        if evidence:
-            self.weather = evidence[2]
-            return super().validate(runtime, *evidence)
+    def validate(self, runtime):
         domain.require(runtime == self.runtime, "unexpected test runtime")
 
     def dispatch(self, simulation, resumed):
         resumed()
         self.starts.append(simulation.workspace)
-        rows = ["date;E_Grid;EOutInv;EArray;IL_Imax;IL_Pmax;GlobInc;WindVel", ";kWh;kWh;kWh;kWh;kWh;W/m2;m/s"]
+        output = simulation.plan.output
+        site = self.files.inspect_site(simulation.path("SIT").read_bytes())
+        self.offset = site["utc_offset_minutes"]
+        names = list(output.required_variables)
         if self.omit_loss:
-            rows[0] = rows[0].replace("IL_Imax", "EGrdLim")
-        for index, line in enumerate(self.weather.wind_m_s):
-            stamp = self.stamps[index]
-            grid = -self.import_kwh if index == 0 and self.import_kwh is not None else self.grid
-            rows.append(f"{stamp};{grid};9;10;0;0;500;{line}")
+            names.remove("IL_Imax")
+        units = dict(GlobInc="W/m2", WindVel="m/s")
+        rows = ["date;" + ";".join(names), ";" + ";".join(units.get(name, "kWh") for name in names)]
+        for i in range(output.interval_count):
+            epoch = output.start_utc + i * output.cadence_seconds + self.offset * 60
+            stamp = datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M")
+            grid = -self.import_kwh if i == 0 and self.import_kwh is not None else self.grid
+            values = dict(E_Grid=grid, EOutInv=9, EArray=10, IL_Imax=0, IL_Pmax=0, GlobInc=500)
+            if output.mapped_wind:
+                values["WindVel"] = self.weather.wind_m_s[i]
+            rows.append(stamp + ";" + ";".join(str(values[key]) for key in names))
         simulation.result.write_bytes(("\n".join(rows) + "\n").encode())

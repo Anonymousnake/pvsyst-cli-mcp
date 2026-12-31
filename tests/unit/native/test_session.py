@@ -91,29 +91,24 @@ class WorkspaceTests(unittest.TestCase):
             with patch.dict(bootstrap.os.environ, {"ProgramFiles": str(root)}):
                 self.assertIs(bootstrap._provider(root), package.factory.load.return_value.return_value)
 
-    def test_allowance_changes_preserve_starts_and_recover_only_the_locked_case(self):
+    def test_recovery_requires_matching_idle_profile(self):
         with TemporaryDirectory() as temporary, self.assertLogs("pvsyst_auto.native.receipt"):
             ini = Path(temporary) / "PVsystCLI.ini"
             with journal(ini.parent / "native-session") as db:
-                def reserve(case, budget):
-                    return Launch(db, case, budget, case, "plan", "original", "effective")
+                def reserve(case):
+                    return Launch(db, case, None, case, "plan", "original", "effective")
 
                 with profile_queue(ini, 1):
-                    first = reserve("A", 1)
-                    first.started()
-                    first.failed(TimeoutError())
-                    reserve("A", 2).started()
+                    reserve("A").started()
                 with profile_queue(ini.with_name("other.ini"), 1), self.assertRaisesRegex(ValueError, "matching profile"):
-                    reserve("A", None)
+                    reserve("A")
                 with profile_queue(ini, 1):
-                    reserve("B", None)
+                    reserve("B")
                     with self.assertRaisesRegex(ValueError, "active reservation"):
-                        reserve("B", None)
-                    with self.assertRaisesRegex(ValueError, "exhausted"):
-                        reserve("A", 2)
-                    self.assertEqual([a.status for a in reserve("A", None).prior], ["timeout", "post_start_failure"])
+                        reserve("B")
+                    self.assertEqual(reserve("A").prior[0].status, "post_start_failure")
                 with profile_queue(ini, 1):
-                    self.assertFalse(reserve("B", None).prior[0].charged)
+                    self.assertEqual(reserve("B").prior[0].status, "pre_start_failure")
 
     def test_layout_and_digest_bind_role_path_and_bytes(self):
         pan = Dependency("PAN", "Demo.PAN", sha256(b"module").hexdigest(), True)

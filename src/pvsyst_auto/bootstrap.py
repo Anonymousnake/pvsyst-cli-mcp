@@ -1,6 +1,7 @@
 """Composition root for the product CLI and MCP server."""
 
-from importlib.metadata import PackageNotFoundError, distribution
+from functools import cached_property
+from importlib.metadata import EntryPoint, PackageNotFoundError, distribution
 import os
 from pathlib import Path
 
@@ -25,7 +26,7 @@ def build_service(provider: NativeProvider, *, extensions=()) -> StudyService:
             raise ValueError("duplicate maintenance extension")
         enabled[name] = maintenance_extension(name)
 
-    def sessions(inputs, *, case_id, budget, replay):
+    def sessions(inputs, *, case_id, budget=None, replay=False):
         backend = provider.backend(inputs, case_id=case_id, budget=budget, replay=replay)
         return NativeWorkspaceSession(backend)
 
@@ -34,6 +35,28 @@ def build_service(provider: NativeProvider, *, extensions=()) -> StudyService:
 
 class OfflineProvider:
     """Allow source inspection without binding another installation's native runtime."""
+
+    runtime = None
+    version = None
+
+    @cached_property
+    def files(self):
+        # Use the same declared factory as the installed wheel. Source checkouts may
+        # have no distribution metadata or a different wheel on sys.path.
+        project = Path(__file__).resolve().parents[2] / "pyproject.toml"
+        group = "pvsyst_auto.native"
+        if project.is_file():
+            try:
+                import tomllib
+            except ImportError:
+                import tomli as tomllib
+            with project.open("rb") as stream:
+                target = tomllib.load(stream)["project"]["entry-points"][group]["windows"]
+            factory = EntryPoint(name="windows", group=group, value=target)
+        else:
+            package = distribution("pvsyst-cli-mcp")
+            factory, = package.entry_points.select(group=group, name="windows")
+        return factory.load().files
 
     def convert(self, station, weather):
         raise ValueError("Install the V2 Windows wheel to prepare native inputs.")

@@ -1,21 +1,33 @@
 """Windows runtime and independent byte-level checks for a compiled field."""
 
+from collections import Counter
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from functools import cached_property
+import json
 from pathlib import Path
 
+from .. import domain
 from ..domain import Runtime, fingerprint, require
+from . import catalog
 from .cli import NativeBackend, PVsystCLI
-from .compiler import compile_field, verify_scene
+from .compiler import Compilation, compile_field, verify_scene
 from .conversion import convert_station
-from .materialize import RESULT, check_inventory, digest, one, read_regular
+from .materialize import (
+    RESULT, check_inventory, digest, materialization_digest, one, read_regular, relative, safe_name,
+)
+from .outputs import emit_sfi
 from .readback import intervals
-from .variant import lines, number, saved_model, site_offset
+from .variant import (
+    _inverter_nodes, _trackers, blocks, count, lines, number, own_fields, saved_model, single, site_offset, value,
+)
 from .weather import normalize_weather, verify_wind
 
 
 def _check_power(plan, inputs, observed):
     channels = {series.variable: series.samples for series in observed.series}
     limit = float(number(lines(inputs[one(plan, "OND").name]), "PMaxOUT")) * len(plan.model.inverters)
+    limit *= plan.output.cadence_seconds / 3600
     production = "EArray" if plan.model.spec.intent.export_limit_kw == 0 else "E_Grid"
     require(limit > 0 and max(channels[production]) > 0, "inconsistent_results: missing positive production")
     require(all(grid <= output + 0.001 and output <= limit + 0.001
@@ -27,12 +39,19 @@ def check_observations(receipt, inputs, results, weather, origins):
     plan = receipt.execution
     check_inventory(plan, inputs)
     saved = saved_model(plan, inputs)
-    verify_scene(inputs[one(plan, "variant").name], inputs[one(plan, "scene").name], plan.model, origins)
+    if origins is not None:
+        verify_scene(inputs[one(plan, "variant").name], inputs[one(plan, "scene").name], plan.model, origins)
+    else:
+        NativeFiles.validate_project(plan, inputs)
     require(saved == receipt.saved_model and digest(results) == receipt.result_sha256, "saved native evidence changed")
     observed = intervals(results, contract=plan.output, source_sha256=digest(inputs[one(plan, "MET").name]),
                          sfi=inputs[one(plan, "SFI").name], utc_offset_minutes=site_offset(plan, inputs))
     require(observed == receipt.readback, "interval readback mismatch")
-    verify_wind(weather, observed)
+    if isinstance(weather, MetCoverage):
+        require(weather.source_sha256 == observed.source_sha256 and not plan.output.mapped_wind,
+                "MET source mismatch")
+    elif weather is not None:
+        verify_wind(weather, observed)
     _check_power(plan, inputs, observed)
     proofs = {"saved_model": saved.saved_sha256, "dependencies": fingerprint("native-inventory", plan.dependencies),
               "intervals": fingerprint("native-intervals", receipt.result_sha256, observed)}
@@ -40,9 +59,306 @@ def check_observations(receipt, inputs, results, weather, origins):
             "missing or altered verification findings")
 
 
-class WindowsEngine:
+def _workspace_file(root, name, *, folder=None):
+    safe_name(name)
+    if folder:
+        require(Path(name).name == name, "expected a native dependency filename")
+        choices = {path for path in (root / folder / name, root / name) if path.is_file()}
+    else:
+        choices = {root / name} if (root / name).is_file() else set()
+    require(len(choices) == 1, f"missing or ambiguous file {name}")
+    path = choices.pop()
+    require(path.resolve().is_relative_to(root), "native path outside workspace")
+    return path, read_regular(path)
+
+
+def _project_files(root, project, variant):
+    requested = Path(project)
+    if not requested.suffix:
+        requested = requested.with_suffix(".PRJ")
+    require(requested.suffix.lower() == ".prj", "expected PRJ project")
+    prj, data = _workspace_file(root, requested.as_posix(), folder="Projects" if len(requested.parts) == 1 else None)
+    base = prj.parent.parent if prj.parent.name.casefold() == "projects" else prj.parent
+    require(base.is_relative_to(root), "project dependencies outside workspace")
+    if variant:
+        code = Path(variant).suffix or "." + variant
+        require(Path(variant).name.casefold() == (prj.stem + code).casefold() or variant == code[1:],
+                "variant/project mismatch")
+        if len(Path(variant).parts) > 1:
+            require(root / Path(variant).parent == prj.parent, "variant is outside the selected project")
+        require(len(code) == 4 and code.lower().startswith(".vc") and code[-1].isalnum(), "invalid variant")
+        vc = prj.with_suffix(code)
+    else:
+        matches = list(prj.parent.glob(prj.stem + ".VC?"))
+        require(len(matches) == 1, "select one project variant")
+        vc = matches[0]
+    saved = read_regular(vc)
+    body = lines(saved)
+    arrays = [own_fields(array) for array in blocks(body, "pvSubArray")]
+    names = [("MET", "Meteo", value(own_fields(single(lines(data), "pvProject")), "MeteoFileName")),
+             ("scene", "Shadings", prj.with_suffix(".SHD").name)]
+    for role, folder, key in (("PAN", "ComposPV/PVmodules", "PVModule"), ("OND", "ComposPV/Inverters", "GInverter")):
+        refs = {value(array, key) for array in arrays}
+        require(len(refs) == 1, "select a single equipment type per project")
+        names.append((role, folder, refs.pop()))
+    assets = {"PRJ": (prj.name, data), "variant": (vc.name, saved)}
+    for role, folder, name in names:
+        assets[role] = name, _workspace_file(base, name, folder=folder)[1]
+    site = single(lines(data), "pvSite")
+    sit = next((row.partition("=")[2] for row in site if row.startswith("NomF=")), None)
+    if not sit:
+        candidates = list((base / "Sites").glob("*.SIT"))
+        sit = candidates[0].name if len(candidates) == 1 else Path(assets["MET"][0]).with_suffix(".SIT").name
+    assets["SIT"] = sit, _workspace_file(base, sit, folder="Sites")[1]
+    return assets
+
+
+def _native_strings(rows, module, inverter, trackers):
+    arrays = {count(block, "SubArrayId"): own_fields(block) for block in blocks(rows, "pvSubArray")}
+    strings, devices = [], []
+    for node in _inverter_nodes(rows):
+        require(len(devices) + node.size <= 100000, "oversized inverter list")
+        for _ in range(node.size):
+            device = f"INV{len(devices) + 1}"
+            devices.append(domain.Inverter(device, inverter, trackers))
+            for mppt, (identifier, parallel) in enumerate(_trackers(node, 100000), 1):
+                array = arrays[identifier]
+                plane = "plane-" + str(count(array, "NoOrientation"))
+                series = count(array, "NModSerie")
+                require(len(strings) + parallel <= 100000, "oversized string list")
+                for _ in range(parallel):
+                    strings.append(domain.StringAssignment(f"S{len(strings) + 1}", plane, module, series, device, mppt))
+    return domain.Topology("native", tuple(strings)), tuple(devices)
+
+
+def _axis(met, site):
+    rows = lines(met.partition(b"VarMeteo, list of")[0])
+    header = rows[:rows.index("PVObject_SiteMet=pvSite")]
+    require(value(header, "SiteM") == site["name"] and number(header, "TimeShiftTotalMin") == 0
+            and number(header, "PasAccum") == 60, "MET station or time step mismatch")
+    start, end = (datetime.strptime(value(header, key), "%d/%m/%y %H:%M").replace(tzinfo=timezone.utc)
+                  for key in ("DateDebF", "DateFinF"))
+    require((start.month, start.day, start.hour) == (1, 1, 0) and end.year == start.year
+            and (end.month, end.day, end.hour) == (12, 31, 23) and start.minute == end.minute == 0,
+            "expected full-year hourly MET")
+    offset = site["utc_offset_minutes"]
+    require(number(single(rows, "pvSite"), "TimeZone") * 60 == offset, "MET and SIT time zones differ")
+    return start.year, int(start.timestamp()) - 60 * offset, int((end - start).total_seconds() / 3600) + 1
+
+
+def _project_record(assets):
+    rows = lines(assets["variant"][1])
+    site = NativeFiles.inspect_site(assets["SIT"][1])
+    year, start, duration = _axis(assets["MET"][1], site)
+    panel, inverter = (assets[role][1] for role in ("PAN", "OND"))
+    module = value(lines(panel), "Model")
+    device = value(lines(inverter), "Model")
+    topology, devices = _native_strings(rows, module, device, count(lines(inverter), "NbMPPT"))
+    per_plane = Counter()
+    for string in topology.strings:
+        per_plane[string.plane_id] += string.module_count
+    planes = [dict(plane_id=f"plane-{i}", tilt_deg=float(number(block, "FieldTilt")),
+                   azimuth_deg=float(number(block, "FieldAzim")), module_capacity=per_plane[f"plane-{i}"])
+              for i, block in enumerate(blocks(rows, "pvOrient"), 1)]
+    system = own_fields(single(rows, "pvSystem"))
+    limit = float(number(system, "PLimGrid")) if any(row.startswith("PLimGrid=") for row in system) else None
+    record = dict(project=assets["PRJ"][0], variant=assets["variant"][0], site=site["name"], year=year,
+                  utc_offset_minutes=site["utc_offset_minutes"], module=module, inverter=device, geometry=planes,
+                  total_quantity=sum(per_plane.values()), export_limit_kw=limit,
+                  unverified_items=["Native project has no additional export limit"] if limit is None else [])
+    return record, topology, devices, start, duration
+
+
+def _project_model(assets, record, topology, devices):
+    scope = Path(record["project"]).stem
+    payload = json.dumps(record, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()
+    source = domain.Source("project", "1", digest(payload), digest(assets["variant"][1]))
+    facts = []
+
+    def cite(key, field, observed, level="project", subject=scope):
+        unit = domain.FIELD_SPECS[field].unit
+        facts.append(domain.CandidateFact(key, key, "project", "1", field, str(observed), observed, unit, field,
+                                          "declared", subject, level))
+        return key
+
+    cite("site", "site", record["site"])
+    cite("offset", "utc_offset_minutes", record["utc_offset_minutes"])
+    cite("quantity", "total_quantity", record["total_quantity"])
+    limit = record["export_limit_kw"]
+    evidence = cite("limit", "export_limit", limit) if limit is not None else None
+    intent = domain.PhysicalIntent(record["site"], "site", digest(assets["MET"][1]), record["total_quantity"],
+                                   "quantity", False, limit, evidence)
+    planes = []
+    for plane in record["geometry"]:
+        key = plane["plane_id"]
+        citation = cite(key, "geometry", key, "plane", key)
+        planes.append(domain.Plane(**plane, geometry_fact_id=citation))
+    equipment = []
+    for kind, role in (("module", "PAN"), ("inverter", "OND")):
+        name = record[kind]
+        cite(kind, "equipment", name, kind, name)
+        equipment.append(domain.Equipment(kind, name, digest(assets[role][1]), kind))
+    clear = domain.HoldSet(())
+    ledger = domain.EvidenceLedger((source,), tuple(facts), "design", scope, tuple(f.fact_id for f in facts), clear)
+    spec = domain.ProjectSpec(ledger, "fixed_ground", intent, tuple(planes), tuple(equipment),
+                              domain.ProposedWiring(topology), None, clear)
+    first = blocks(lines(assets["variant"][1]), "pvSubArray")[0]
+    losses = tuple(domain.Loss(kind, float(number(first, key) / 100))
+                   for kind, key in (("dc_wiring", "RSCablagePC"), ("mismatch", "PMismMPP")))
+    findings = (domain.Finding("pass", scope, ("quantity",), "Native circuit inventory"),)
+    return domain.ModelPlan(spec, devices, losses, ("E_Grid", "EOutInv", "EArray", "IL_Imax", "IL_Pmax", "GlobInc"),
+                            findings, clear)
+
+
+@dataclass(frozen=True)
+class MetCoverage:
+    """Only the validated native clock is visible. Do not manufacture CSV measurements for MET."""
+
+    source_sha256: str
+    timestamps_utc: range
+    cadence_seconds: int = 3600
+    wind_m_s: None = None
+
+
+def _rename_native(data, filename):
+    header, marker, body = data.partition(b"PVObject_SiteMet=pvSite")
+    rows = header.splitlines(keepends=True)
+    for index, line in enumerate(rows):
+        if line.partition(b"=")[0].strip() == b"NomF":
+            previous = line.partition(b"=")[2].strip()
+            require(previous, "empty native file reference")
+            rows[index] = line.replace(previous, filename, 1)
+    return b"".join(rows) + marker + body
+
+
+class NativeFiles:
+    """Pure file operations shared by installed and source-tree providers."""
+
+    roots = staticmethod(catalog.discover_pvsyst_roots)
+    resolve_component = staticmethod(catalog.resolve_component_path)
+    inspect_component = staticmethod(catalog.inspect_component_file)
+    layout = staticmethod(relative)
     compile = staticmethod(compile_field)
     validate = staticmethod(check_observations)
+
+    @staticmethod
+    def project(root, project, variant, year):
+        assets = _project_files(root, project, variant)
+        record, topology, devices, start, duration = _project_record(assets)
+        require(year is None or year == record["year"], "year differs from MET")
+        require(single(lines(assets["variant"][1]), "pvShading") == single(lines(assets["scene"][1]), "pvShading"),
+                "project shading scene mismatch")
+        model = _project_model(assets, record, topology, devices)
+        output = domain.OutputContract(model.spec.intent.weather_sha256, model.required_observations,
+                                       "gregorian", start, 3600, duration, False)
+        assets["SFI"] = "Export.SFI", emit_sfi(output)
+        deps = tuple(domain.Dependency(role, name, digest(data), True) for role, (name, data) in assets.items())
+        return model, Compilation(deps, output, tuple(assets.values())), record
+
+    @staticmethod
+    def validate_project(plan, inputs):
+        check_inventory(plan, inputs)
+        assets = {d.role: (d.name, inputs[d.name]) for d in plan.dependencies}
+        record, topology, devices, start, duration = _project_record(assets)
+        require(_project_model(assets, record, topology, devices) == plan.model
+                and (start, duration) == (plan.output.start_utc, plan.output.interval_count),
+                "native project or weather changed")
+        require(single(lines(assets["variant"][1]), "pvShading") == single(lines(assets["scene"][1]), "pvShading"),
+                "project shading scene mismatch")
+        saved_model(plan, inputs)
+
+    @staticmethod
+    def ratings(model, panel, inverter):
+        watts = float(number(lines(panel), "PNom"))
+        kw = float(number(lines(inverter), "PNomConv"))
+        require(watts > 0 and kw > 0, "invalid equipment rating")
+        return dict(dc_kwp=model.spec.intent.module_count * watts / 1000, ac_kw=len(model.inverters) * kw)
+
+    @staticmethod
+    def capacity(model, inputs, dependencies):
+        by_role = {dep.role: inputs[dep.name] for dep in dependencies}
+        return NativeFiles.ratings(model, by_role["PAN"], by_role["OND"])
+
+    @staticmethod
+    def discover_catalog(workspace_root, kind, *, query, project, source):
+        roots = catalog.discover_pvsyst_roots(workspace_root)
+        if source == "all":
+            return catalog.search_catalog(workspace_root, kind, query=query, project=project, limit=2**63 - 1)
+        # Restrict roots before deduplication so a local copy cannot hide a library entry.
+        entries = []
+        for index, root in enumerate(roots):
+            builtin = any(part.casefold() == "dataro" for part in root.parts)
+            label = "workspace" if not index else "pvsyst_builtin" if builtin else "pvsyst_user"
+            if label == source:
+                rows = catalog.search_catalog(root, kind, query=query, project=project, extra_roots=(),
+                                              limit=2**63 - 1)
+                for row in rows:
+                    row["source"] = label
+                    if index:
+                        row["path"] = str(root / row["path"])
+                entries.extend(rows)
+        return entries
+
+    @staticmethod
+    def create_component(kind, nameplate):
+        build = {"PAN": catalog.build_pan_text, "OND": catalog.build_ond_text}[kind]
+        return build(**nameplate).encode("utf-8")
+
+    @staticmethod
+    def station_file(root, reference, extension):
+        ref = Path(reference)
+        require(".." not in ref.parts and (ref.is_absolute() or not ref.anchor), "invalid station reference")
+        name = ref if ref.suffix else ref.with_suffix(extension)
+        require(name.suffix.lower() == extension, "wrong station file type")
+        roots = catalog.discover_pvsyst_roots(root)
+        direct = name if name.is_absolute() else root / name
+        if direct.is_file():
+            require(any(direct.resolve().is_relative_to(folder) for folder in roots), "unknown station root")
+            read_regular(direct)
+            return direct
+        matches = [Path(item["path"]) for item in catalog.search_catalog(root, "sites", query=name.name, limit=2**63-1)
+                   if item["name"].casefold() == name.name.casefold()]
+        if not matches:
+            raise FileNotFoundError(name.name)
+        require(len(matches) == 1 and not name.is_absolute(), "ambiguous station name")
+        return root / matches[0]
+
+    @staticmethod
+    def met_inputs(met, sit, station):
+        site = NativeFiles.inspect_site(sit)
+        require(site["name"] == station.site and site["utc_offset_minutes"] == station.offset
+                and abs(site["latitude"] - station.latitude) <= 0.01
+                and abs(site["longitude"] - station.longitude) <= 0.01
+                and abs(site["elevation_m"] - station.elevation_m) <= 2, "station differs from SIT")
+        _, start, count_hours = _axis(met, site)
+        header = lines(met.partition(b"VarMeteo, list of")[0])
+        for key, field, tolerance in (("Latitude", "latitude", 0.01), ("Longitude", "longitude", 0.01),
+                                      ("Altitude", "elevation_m", 2)):
+            require(abs(float(number(single(header, "pvSite"), key)) - site[field]) <= tolerance,
+                    "MET and SIT station coordinates differ")
+        converted = _rename_native(met, b"Station.MET")
+        axis = MetCoverage(digest(converted), range(start, start + count_hours * 3600, 3600))
+        return axis, converted, _rename_native(sit, b"Station.SIT")
+
+    @staticmethod
+    def inspect_site(data):
+        site = single(lines(data), "pvSite")
+        result = {"name": value(site, "Site")}
+        for key, field in (("Latitude", "latitude"), ("Longitude", "longitude"), ("Altitude", "elevation_m"),
+                           ("TimeZone", "utc_offset_minutes")):
+            if any(row.partition("=")[0].strip() == key for row in site):
+                observed = number(site, key)
+                if key == "TimeZone":
+                    require(observed * 60 == int(observed * 60), "invalid time zone")
+                    result[field] = int(observed * 60)
+                else:
+                    result[field] = float(observed)
+        return result
+
+
+class WindowsEngine:
+    files = NativeFiles()
+    version = "8.1.7.49382"
 
     def __init__(self, executable: Path, workspace: Path, *, timeout=120):
         self.workspace = workspace.resolve()
@@ -60,11 +376,11 @@ class WindowsEngine:
                                longitude=station.longitude, altitude=station.altitude, country=station.country,
                                offset=station.offset)
 
-    def backend(self, inputs, *, case_id, budget, replay):
+    def backend(self, inputs, *, case_id, budget=None, replay=False):
         return NativeBackend(inputs=inputs, workspace=self.workspace / ("replay" if replay else "runs"),
                              transport=self.transport, case_sha256=case_id, budget=budget)
 
-    def results(self, receipt, *, replay):
+    def results(self, receipt, *, replay=False):
         launch = receipt.attempts[-1].launch_id
         root = self.workspace / ("replay" if replay else "runs") / launch / "PVsyst8.1_Data"
         return read_regular(root / RESULT)
