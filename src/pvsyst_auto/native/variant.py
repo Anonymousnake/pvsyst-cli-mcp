@@ -1,15 +1,19 @@
 """Verify prepared and saved native objects, not a copy of the requested observations."""
 
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from pathlib import PurePosixPath
+import json
 import re
 from unicodedata import normalize
 
-from ..domain import Inverter, Loss, NativeExecutionPlan, SavedModel, StringAssignment, Topology, require
+from ..domain import DetailedIntent, Inverter, Loss, NativeExecutionPlan, SavedModel, StringAssignment, Topology, require
+from . import effects as native_effects
 from .materialize import digest, native_text, one
+from .circuit import detailed_arrays
+from .scene import orientation_map, verify_detailed_scene
 
 
 def lines(data: bytes) -> list[str]:
@@ -66,7 +70,8 @@ def count(rows, key: str) -> int:
 
 
 def blocks(rows, kind: str) -> list[list[str]]:
-    end = "End of TOrientGroup" if kind == "pvOrient" else "End of PVObject " + kind
+    end = {"pvOrient": "End of TOrientGroup", "pvDomeOrient": "End of TDomeOrientGroup"}.get(
+        kind, "End of PVObject " + kind)
     start = None
     found = []
     for index, line in enumerate(rows):
@@ -129,6 +134,7 @@ def _check_context(plan, inputs, rows):
             require(value(site, "NomF").casefold() == site_name, "native site reference mismatch")
     system = own_fields(single(rows, "pvSystem"))
     _check_limit(system, plan.model.spec.intent.export_limit_kw)
+    return own_fields(project)
 
 
 def _flags(rows):
@@ -147,23 +153,117 @@ def _check_limit(system, limit):
                 "grid limit mismatch")
 
 
-def _orientations(model, rows):
-    orientations = blocks(rows, "pvOrient")
-    require(len(orientations) == len(model.spec.planes), "orientation count mismatch")
-    if len(orientations) > 1 or "End of Orientations" in rows or any(
-            row.partition("=")[0].strip() == "Orientations, list of" for row in rows):
-        require(value(rows, "Orientations, list of") == f"{len(orientations)} TOrientGroup"
+def read_orientations(rows):
+    starts = {"PVObject_=pvOrient": "End of TOrientGroup", "PVObject_=pvDomeOrient": "End of TDomeOrientGroup"}
+    records = []
+    current = None
+    for index, line in enumerate(rows):
+        if line in starts:
+            require(current is None, "nested orientation")
+            current = index
+        elif line in starts.values():
+            require(current is not None and line == starts[rows[current]], "unmatched orientation")
+            record = rows[current + 1:index]
+            dome = value(record, "FieldType") in ("Dome", "DomeBackfaces")
+            require(dome == (line == "End of TDomeOrientGroup"), "orientation type mismatch")
+            records.append(record)
+            current = None
+    require(current is None and records, "missing or incomplete orientation")
+    if len(records) > 1 or "End of Orientations" in rows or any(row.startswith("Orientations, list of") for row in rows):
+        require(value(rows, "Orientations, list of") == f"{len(records)} TOrientGroup"
                 and rows.count("End of Orientations") == 1, "orientation list mismatch")
-        start = next(index for index, row in enumerate(rows) if row.startswith("Orientations, list of"))
-        require(blocks(rows[start:rows.index("End of Orientations")], "pvOrient") == orientations,
-                "misplaced orientation")
+        start = next(i for i, row in enumerate(rows) if row.startswith("Orientations, list of"))
+        contents = rows[start + 1:rows.index("End of Orientations")]
+        require(sum(line in starts for line in contents) == len(records)
+                and sum(line in starts.values() for line in contents) == len(records), "misplaced orientation")
+    return records
+
+
+def _verify_bifacial(rows, spec):
+    nested = [row for row in rows if row.startswith("PVObject_")]
+    if not spec:
+        require(not nested, "unexpected bifacial model")
+        return
+    child = "Tracker" if spec.model == "Trackers2D" else "Shed"
+    kind = f"pvBiFacial{child}s"
+    require(nested == ["PVObject_Bifacial=pvBiFacial", f"PVObject_BiFacial{child}Model={kind}"],
+            "bifacial model type mismatch")
+    parent = single(rows, "pvBiFacial")
+    model = single(parent, kind)
+    parent = own_fields(parent)
+    require(_flags(parent) == _flags(model) == 0 and value(parent, "BifacialModel") == spec.model
+            and value(parent, "ParamOrigin") == spec.param_origin,
+            "bifacial parameters mismatch")
+    for key, expected in (("GroundAlbedo", spec.ground_albedo), ("BiFacialityFactor", spec.bifaciality_factor),
+                          ("RearShdFactor", spec.rear_shading_factor), ("MismatchLossFactor", spec.mismatch_loss_factor)):
+        require(number(parent, key) == Decimal(f"{expected:.3f}"), "bifacial factor mismatch")
+    require(number(model, "HeightGr") == Decimal(f"{spec.height_above_ground_m:.3f}")
+            and number(model, "PitchUser") == number(model, "NShedsUser") == -1
+            and value(model, "ShedPitchComesFromUser") == "False", "bifacial geometry mismatch")
+
+
+def _detailed_orientation(rows, key, orient, plane, pitch):
+    _verify_bifacial(rows, orient.bifacial)
+    fields = own_fields(rows)
+    kind = value(fields, "FieldType")
+    require(count(fields, "NoOrient") == key, "orientation ID mismatch")
+    track = orient.mount.tracking
+    if track:
+        require(kind == "TrackHorizNSAxis" and number(fields, "AxisAzim") == Decimal(str(track.axis_azimuth_deg))
+                and number(fields, "MinPhi") == Decimal(str(track.min_phi_deg))
+                and number(fields, "MaxPhi") == Decimal(str(track.max_phi_deg))
+                and number(fields, "CentralGap") == Decimal(f"{track.central_gap_m:.2f}")
+                and number(fields, "PitchSlope") == Decimal(f"{track.pitch_slope_deg:.1f}")
+                and value(fields, "UsesBacktracking") == str(track.backtracking)
+                and number(fields, "Pitch") == Decimal(f"{pitch:.3f}")
+                and number(fields, "CollectorWidth") == Decimal(f"{orient.chord:.3f}"), "tracking orientation mismatch")
+        return
+    azimuth = plane.azimuth_deg
+    if orient.pair:
+        front = key < orient.pair
+        require(kind == ("Dome" if front else "DomeBackfaces") and count(fields, "NoPairOrient") == orient.pair
+                and value(fields, "IsMainOrient") == str(front), "Dome orientation pair mismatch")
+        if not front:
+            azimuth = -azimuth
+    else:
+        require(kind == "FixedPlane", "fixed orientation mismatch")
+    require(number(fields, "FieldTilt") == Decimal(str(plane.tilt_deg))
+            and number(fields, "FieldAzim") == Decimal(str(azimuth)), "orientation mismatch")
+
+
+def _orientations(model, rows):
+    records = read_orientations(rows)
+    spec = model.spec
     result = {}
-    for index, plane in enumerate(model.spec.planes, 1):
-        observed = orientations[index - 1]
-        require(count(observed, "NoOrient") == index and value(observed, "FieldType") in ("FixedPlane", "Sheds")
-                and -180 < plane.azimuth_deg <= 180 and number(observed, "FieldTilt") == Decimal(str(plane.tilt_deg))
-                and number(observed, "FieldAzim") == Decimal(str(plane.azimuth_deg)), "orientation mismatch")
-        result[index] = plane.plane_id
+    if isinstance(spec.intent, DetailedIntent):
+        expected = orientation_map(spec.intent.plant)
+        planes = {p.plane_id: p for p in spec.planes}
+        require(value(rows, "Orientations, list of") == f"{len(expected)} TOrientGroup"
+                and len(records) == len(expected), "orientation count mismatch")
+        require(sum(row.endswith("=pvBiFacial") for row in rows) == len(spec.intent.plant.bifacial),
+                "bifacial orientation count mismatch")
+        for (key, orient), observed in zip(expected.items(), records, strict=True):
+            plane = planes[orient.mount.plane_id]
+            survey = json.loads(spec.ledger.cite(plane.geometry_fact_id, "geometry").normalized)
+            _detailed_orientation(observed, key, orient, plane, survey["pitch_m"])
+            result[key] = plane.plane_id
+        return result
+    require(len(records) == len(spec.planes), "orientation count mismatch")
+    for index, (plane, observed) in enumerate(zip(spec.planes, records, strict=True), 1):
+        kind = value(observed, "FieldType")
+        key = count(observed, "NoOrient")
+        imported = spec.ledger.cite(plane.geometry_fact_id, "geometry").normalized == plane.plane_id
+        require(key > 0 and key not in result and (plane.plane_id == f"plane-{key}" if imported else key == index),
+                "orientation ID mismatch")
+        if imported and kind in ("TrackHorizNSAxis", "UnlimTracking"):
+            azimuth = number(observed, "AxisAzim")
+        else:
+            require((kind in ("FixedPlane", "Sheds") or imported and kind in ("Dome", "DomeBackfaces"))
+                    and number(observed, "FieldTilt") == Decimal(str(plane.tilt_deg)), "orientation mismatch")
+            azimuth = number(observed, "FieldAzim")
+        require(azimuth == Decimal(str(plane.azimuth_deg)) or imported and azimuth == -180 and plane.azimuth_deg == 180,
+                "azimuth mismatch")
+        result[key] = plane.plane_id
     return result
 
 
@@ -219,9 +319,14 @@ def _circuit(rows):
 
 def _inverter_nodes(rows):
     parents = _circuit(rows)
-    if len(parents) == 1 and parents[0].kind == "TransformerNode":
-        require(parents[0].size == 1, "ambiguous transformer inventory")
-        parents = parents[0].children
+    # A transformer bank wraps its children once, regardless of the number of units.
+    for _ in range(2):
+        if len(parents) != 1 or parents[0].kind != "TransformerNode":
+            break
+        transformer = parents[0]
+        if any(row.partition("=")[0].strip() == "NElements" for row in transformer.fields):
+            require(transformer.size == 1, "ambiguous transformer inventory")
+        parents = transformer.children
     require(parents and all(node.kind == "InverterNode" for node in parents), "invalid inverter circuit")
     return parents
 
@@ -290,51 +395,73 @@ def _equipment(plan, inputs, array, kind):
     return models[0], ports
 
 
-def _observations(plan, inputs, rows, arrays):
+def array_orientations(array):
+    first = count(array, "NStrOrient1")
+    total = count(array, "NStringCh")
+    require(0 < first <= total, "orientation string count mismatch")
+    primary = count(array, "NoOrientation")
+    if first == total:
+        require(not any(row.partition("=")[0].strip() == "NoOrientation2" for row in array),
+                "unexpected second orientation")
+        return (primary,), first
+    secondary = count(array, "NoOrientation2")
+    require(primary != secondary and value(array, "Flags2") == "$0021", "invalid second orientation")
+    return (primary, secondary), first
+
+
+def _observations(plan, inputs, rows, arrays, bindings):
     model = plan.model
     planes = _orientations(model, rows)
     expected = model.spec.wiring.topology.strings
     devices = []
-    slots = defaultdict(list)
+    slots = defaultdict(deque)
     strings, trackers, owners = Counter(), Counter(), defaultdict(set)
     direct = set()
     nodes = _inverter_nodes(rows)
     _sharing(nodes, arrays)
+    components = {key: (_equipment(plan, inputs, array, "module"), _equipment(plan, inputs, array, "inverter"),
+                        count(array, "NModSerie"), *array_orientations(array)) for key, array in arrays.items()}
+    quantity = 0
     for node in nodes:
         require(len(devices) + node.size <= len(model.inverters), "excess inverter count")
-        for ordinal in range(node.size):
+        for _ in range(node.size):
             physical = model.inverters[len(devices)].inverter_id
             evidence = set()
             for mppt, (identifier, size) in enumerate(_trackers(node, len(expected)), 1):
-                require(identifier in arrays, "unknown native subarray")
-                array = arrays[identifier]
-                plane = count(array, "NoOrientation")
-                require(plane in planes, "unknown orientation")
-                module = _equipment(plan, inputs, array, "module")
-                evidence.add(_equipment(plan, inputs, array, "inverter"))
-                strings[identifier] += size
+                module, inverter, series, orientations, first = components[identifier]
+                evidence.add(inverter)
                 trackers[identifier] += 1
                 if node.children[0].kind == "StringNode":
                     direct.add(identifier)
                 owners[identifier].add(physical)
-                require(strings.total() <= len(expected), "excess string count")
-                observed = (planes[plane], module, count(array, "NModSerie"), physical, mppt)
-                slots[physical, mppt].extend([observed] * size)
+                quantity += size
+                require(quantity <= len(expected), "excess string count")
+                for _ in range(size):
+                    orientation = orientations[0] if strings[identifier] < first else orientations[-1]
+                    require(orientation in planes, "unknown orientation")
+                    slots[physical, mppt].append((identifier, planes[orientation], module, series))
+                    strings[identifier] += 1
             require(len(evidence) == 1, "missing or inconsistent native inverter")
             devices.append(Inverter(physical, *evidence.pop()))
             require(node.children[0].kind != "StringNode" or devices[-1].mppt_count == 1,
                     "missing physical MPPT nodes")
     for identifier, array in arrays.items():
         expected_channels = 1 if identifier in direct else trackers[identifier]
-        require(0 < strings[identifier] == count(array, "NStringCh")
-                and expected_channels == count(array, "NInvMPPT")
+        require(0 < strings[identifier] == count(array, "NStringCh") and expected_channels == count(array, "NInvMPPT")
                 and len(owners[identifier]) == count(array, "NInverter"), "subarray multiplicity mismatch")
+    return _topology(model.spec.wiring.topology, slots, bindings), tuple(devices)
+
+
+def _topology(expected, slots, bindings):
+    bound = {s.string_id: key for key, section in bindings.items() for s in section.strings}
     assignments = []
-    for string in expected:
+    for string in expected.strings:
         slot = slots[string.inverter_id, string.mppt]
         require(slot, "mandatory_readback: missing physical string/MPPT")
-        assignments.append(StringAssignment(string.string_id, *slot.pop()))
-    return Topology(model.spec.wiring.topology.name, tuple(assignments)), tuple(devices)
+        identifier, plane, module, series = slot.popleft()
+        require(not bound or bound[string.string_id] == identifier, "physical subarray binding mismatch")
+        assignments.append(StringAssignment(string.string_id, plane, module, series, string.inverter_id, string.mppt))
+    return Topology(expected.name, tuple(assignments))
 
 
 def _losses(model, rows, arrays):
@@ -363,6 +490,23 @@ def _losses(model, rows, arrays):
     return tuple(result)
 
 
+def verify_physical_effects(plant, project, main, arrays, bindings):
+    require(arrays.keys() == bindings.keys(), "saved logical subarray inventory mismatch")
+    logical = defaultdict(list)
+    for key, binding in bindings.items():
+        fields = arrays[key]
+        require(array_orientations(fields) == (binding.orientations, binding.first_count)
+                and value(fields, "Flags2") == ("$0021" if len(binding.orientations) == 2 else "$0020"),
+                "saved subarray orientation mismatch")
+        logical[binding.array_id].append(fields)
+    circuit = single(main, "pvCircuit")
+    header = own_fields(main)
+    # A split binding must pass on every native section, without merging duplicate fields.
+    for index in range(max(map(len, logical.values()))):
+        sections = {key: group[min(index, len(group) - 1)] for key, group in logical.items()}
+        native_effects.verify_effects(plant.effects, project=project, main=header, arrays=sections, circuit=circuit)
+
+
 def saved_model(plan: NativeExecutionPlan, inputs: dict[str, bytes]) -> SavedModel:
     data = inputs[one(plan, "variant").name]
     rows = lines(data)
@@ -371,7 +515,15 @@ def saved_model(plan: NativeExecutionPlan, inputs: dict[str, bytes]) -> SavedMod
     body = single(rows, "pvVCalcul")
     require(body and value(body[:next((index for index, line in enumerate(body) if line.startswith("PVObject_")),
                                        len(body))], "Version") in ("8.1.6", "8.1.7"), "unsupported variant version")
-    _check_context(plan, inputs, body)
+    project = _check_context(plan, inputs, body)
+    intent = plan.model.spec.intent
+    shading = lines(inputs[one(plan, "scene").name])
+    embedded = any(row.endswith("=pvShading") for source in (body, shading) for row in source)
+    if isinstance(intent, DetailedIntent) or embedded:
+        scene = single(shading, "pvShading")
+        require(scene == single(body, "pvShading"), "saved scene differs from bound SHD")
+        if isinstance(intent, DetailedIntent):
+            verify_detailed_scene(plan.model, body, scene)
     main = single(body, "pvMainArray")
     require(single(body, "pvCircuit") == single(main, "pvCircuit") and "PVObject_SystemCircuit=pvCircuit" in main,
             "misplaced native circuit")
@@ -380,11 +532,11 @@ def saved_model(plan: NativeExecutionPlan, inputs: dict[str, bytes]) -> SavedMod
         array = own_fields(array)
         identifier = count(array, "SubArrayId")
         require(identifier > 0 and identifier not in arrays, "duplicate or invalid subarray")
-        require(not any(line.partition("=")[0].strip() == "NoOrientation2" for line in array),
-                "ambiguous string orientation")
-        require(count(array, "NStrOrient1") == count(array, "NStringCh"), "orientation string count mismatch")
         arrays[identifier] = array
-    topology, inverters = _observations(plan, inputs, body, arrays)
+    bindings = detailed_arrays(plan.model) if isinstance(intent, DetailedIntent) else {}
+    topology, inverters = _observations(plan, inputs, body, arrays, bindings)
+    if bindings:
+        verify_physical_effects(intent.plant, project, main, arrays, bindings)
     losses = _losses(plan.model, body, arrays)
     observed = SavedModel(topology, inverters, losses, plan.model.model_id, digest(data))
     observed.validate(plan.model)

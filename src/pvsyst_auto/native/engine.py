@@ -11,22 +11,28 @@ from .. import domain
 from ..domain import Runtime, fingerprint, require
 from . import catalog
 from .cli import NativeBackend, PVsystCLI
-from .compiler import Compilation, compile_field, verify_scene
+from .compiler import Compilation, _component_inputs, compile_field, verify_scene
 from .conversion import convert_station
 from .materialize import (
-    RESULT, check_inventory, digest, guard_path, materialization_digest, one, read_regular, relative, safe_name,
+    RESULT, check_inventory, digest, guard_path, materialization_digest, many, one, read_regular, relative, safe_name,
 )
 from .outputs import emit_sfi
 from .readback import intervals
 from .variant import (
-    _inverter_nodes, _trackers, blocks, count, lines, number, own_fields, saved_model, single, site_offset, value,
+    _inverter_nodes, _trackers, array_orientations, blocks, count, lines, number, own_fields, read_orientations,
+    saved_model, single, site_offset, value,
 )
 from .weather import normalize_weather, verify_wind
 
 
 def _check_power(plan, inputs, observed):
     channels = {series.variable: series.samples for series in observed.series}
-    limit = float(number(lines(inputs[one(plan, "OND").name]), "PMaxOUT")) * len(plan.model.inverters)
+    limits = {}
+    for item in many(plan, "OND"):
+        rows = lines(inputs[item.name])
+        limits[value(rows, "Model")] = float(number(rows, "PMaxOUT"))
+    require(all(limits.get(device.model, 0) > 0 for device in plan.model.inverters), "missing inverter power limit")
+    limit = sum(limits[device.model] for device in plan.model.inverters)
     limit *= plan.output.cadence_seconds / 3600
     production = "EArray" if plan.model.spec.intent.export_limit_kw == 0 else "E_Grid"
     require(limit > 0 and max(channels[production]) > 0, "inconsistent_results: missing positive production")
@@ -98,12 +104,14 @@ def _project_files(root, project, variant):
     names = [("MET", "Meteo", value(own_fields(single(lines(data), "pvProject")), "MeteoFileName")),
              ("scene", "Shadings", prj.with_suffix(".SHD").name)]
     for role, folder, key in (("PAN", "ComposPV/PVmodules", "PVModule"), ("OND", "ComposPV/Inverters", "GInverter")):
-        refs = {value(array, key) for array in arrays}
-        require(len(refs) == 1, "select a single equipment type per project")
-        names.append((role, folder, refs.pop()))
+        refs = sorted({value(array, key) for array in arrays})
+        require(refs, "project has no equipment reference")
+        names.extend((role, folder, reference) for reference in refs)
     assets = {"PRJ": (prj.name, data), "variant": (vc.name, saved)}
+    counts = Counter(role for role, _, _ in names)
     for role, folder, name in names:
-        assets[role] = name, _workspace_file(base, name, folder=folder)[1]
+        key = role if counts[role] == 1 else f"{role}:{name}"
+        assets[key] = name, _workspace_file(base, name, folder=folder)[1]
     site = single(lines(data), "pvSite")
     sit = next((row.partition("=")[2] for row in site if row.startswith("NomF=")), None)
     if not sit:
@@ -113,21 +121,47 @@ def _project_files(root, project, variant):
     return assets
 
 
-def _native_strings(rows, module, inverter, trackers):
-    arrays = {count(block, "SubArrayId"): own_fields(block) for block in blocks(rows, "pvSubArray")}
+def _role_assets(assets, role):
+    direct = assets.get(role)
+    if direct is not None:
+        return (direct,)
+    return tuple(value for key, value in sorted(assets.items()) if key.startswith(role + ":"))
+
+
+def _native_strings(rows, components):
+    equipment = {}
+    for kind, name, data in components:
+        fields = lines(data)
+        model = value(fields, "Model")
+        equipment[kind, name.casefold()] = model if kind == "PAN" else (model, count(fields, "NbMPPT"))
+    arrays = {}
+    for block in blocks(rows, "pvSubArray"):
+        fields = own_fields(block)
+        key = count(fields, "SubArrayId")
+        panel = "PAN", value(fields, "PVModule").casefold()
+        inverter = "OND", value(fields, "GInverter").casefold()
+        require(key > 0 and key not in arrays and panel in equipment and inverter in equipment,
+                "invalid native subarray reference")
+        arrays[key] = equipment[panel], equipment[inverter], count(fields, "NModSerie"), *array_orientations(fields)
     strings, devices = [], []
+    used = Counter()
     for node in _inverter_nodes(rows):
         require(len(devices) + node.size <= 100000, "oversized inverter list")
         for _ in range(node.size):
             device = f"INV{len(devices) + 1}"
-            devices.append(domain.Inverter(device, inverter, trackers))
+            models = set()
             for mppt, (identifier, parallel) in enumerate(_trackers(node, 100000), 1):
-                array = arrays[identifier]
-                plane = "plane-" + str(count(array, "NoOrientation"))
-                series = count(array, "NModSerie")
+                require(identifier in arrays, "unknown native subarray")
+                module, inverter, series, orientations, first = arrays[identifier]
+                models.add(inverter)
                 require(len(strings) + parallel <= 100000, "oversized string list")
                 for _ in range(parallel):
-                    strings.append(domain.StringAssignment(f"S{len(strings) + 1}", plane, module, series, device, mppt))
+                    orientation = orientations[0] if used[identifier] < first else orientations[-1]
+                    strings.append(domain.StringAssignment(f"S{len(strings) + 1}", f"plane-{orientation}",
+                                                           module, series, device, mppt))
+                    used[identifier] += 1
+            require(len(models) == 1, "missing or inconsistent native inverter")
+            devices.append(domain.Inverter(device, *models.pop()))
     return domain.Topology("native", tuple(strings)), tuple(devices)
 
 
@@ -150,20 +184,27 @@ def _project_record(assets):
     rows = lines(assets["variant"][1])
     site = NativeFiles.inspect_site(assets["SIT"][1])
     year, start, duration = _axis(assets["MET"][1], site)
-    panel, inverter = (assets[role][1] for role in ("PAN", "OND"))
-    module = value(lines(panel), "Model")
-    device = value(lines(inverter), "Model")
-    topology, devices = _native_strings(rows, module, device, count(lines(inverter), "NbMPPT"))
+    component_assets = [(role, name, data) for role in ("PAN", "OND")
+                        for name, data in _role_assets(assets, role)]
+    topology, devices = _native_strings(rows, component_assets)
+    components = tuple({"kind": "module" if role == "PAN" else "inverter", "model": value(lines(data), "Model"),
+                        "file": name} for role, name, data in component_assets)
     per_plane = Counter()
     for string in topology.strings:
         per_plane[string.plane_id] += string.module_count
-    planes = [dict(plane_id=f"plane-{i}", tilt_deg=float(number(block, "FieldTilt")),
-                   azimuth_deg=float(number(block, "FieldAzim")), module_capacity=per_plane[f"plane-{i}"])
-              for i, block in enumerate(blocks(rows, "pvOrient"), 1)]
+    planes = []
+    for block in read_orientations(rows):
+        plane = f"plane-{count(block, 'NoOrient')}"
+        tracking = value(block, "FieldType") in ("TrackHorizNSAxis", "UnlimTracking")
+        tilt = 0.0 if tracking else float(number(block, "FieldTilt"))
+        azimuth = float(number(block, "AxisAzim" if tracking else "FieldAzim"))
+        planes.append(dict(plane_id=plane, tilt_deg=tilt, azimuth_deg=180 if azimuth == -180 else azimuth,
+                           module_capacity=per_plane[plane]))
     system = own_fields(single(rows, "pvSystem"))
     limit = float(number(system, "PLimGrid")) if any(row.startswith("PLimGrid=") for row in system) else None
     record = dict(project=assets["PRJ"][0], variant=assets["variant"][0], site=site["name"], year=year,
-                  utc_offset_minutes=site["utc_offset_minutes"], module=module, inverter=device, geometry=planes,
+                  utc_offset_minutes=site["utc_offset_minutes"], module=topology.strings[0].module_model,
+                  inverter=devices[0].model, components=components, geometry=planes,
                   total_quantity=sum(per_plane.values()), export_limit_kw=limit,
                   unverified_items=["Native project has no additional export limit"] if limit is None else [])
     return record, topology, devices, start, duration
@@ -194,10 +235,12 @@ def _project_model(assets, record, topology, devices):
         citation = cite(key, "geometry", key, "plane", key)
         planes.append(domain.Plane(**plane, geometry_fact_id=citation))
     equipment = []
-    for kind, role in (("module", "PAN"), ("inverter", "OND")):
-        name = record[kind]
-        cite(kind, "equipment", name, kind, name)
-        equipment.append(domain.Equipment(kind, name, digest(assets[role][1]), kind))
+    by_name = {name: data for name, data in assets.values()}
+    for item in record["components"]:
+        kind, name = item["kind"], item["model"]
+        fact_id = cite(f"{kind}:{name}", "equipment", name, kind, name)
+        data = by_name[item["file"]]
+        equipment.append(domain.Equipment(kind, name, digest(data), fact_id))
     clear = domain.HoldSet(())
     ledger = domain.EvidenceLedger((source,), tuple(facts), "design", scope, tuple(f.fact_id for f in facts), clear)
     spec = domain.ProjectSpec(ledger, "fixed_ground", intent, tuple(planes), tuple(equipment),
@@ -252,13 +295,16 @@ class NativeFiles:
         output = domain.OutputContract(model.spec.intent.weather_sha256, model.required_observations,
                                        "gregorian", start, 3600, duration, False)
         assets["SFI"] = "Export.SFI", emit_sfi(output)
-        deps = tuple(domain.Dependency(role, name, digest(data), True) for role, (name, data) in assets.items())
+        deps = tuple(domain.Dependency(key.split(":", 1)[0], name, digest(data), True)
+                     for key, (name, data) in assets.items())
         return model, Compilation(deps, output, tuple(assets.values())), record
 
     @staticmethod
     def validate_project(plan, inputs):
         check_inventory(plan, inputs)
-        assets = {d.role: (d.name, inputs[d.name]) for d in plan.dependencies}
+        counts = Counter(item.role for item in plan.dependencies)
+        assets = {item.role if counts[item.role] == 1 else f"{item.role}:{item.name}":
+                  (item.name, inputs[item.name]) for item in plan.dependencies}
         record, topology, devices, start, duration = _project_record(assets)
         require(_project_model(assets, record, topology, devices) == plan.model
                 and (start, duration) == (plan.output.start_utc, plan.output.interval_count),
@@ -268,16 +314,23 @@ class NativeFiles:
         saved_model(plan, inputs)
 
     @staticmethod
-    def ratings(model, panel, inverter):
-        watts = float(number(lines(panel), "PNom"))
-        kw = float(number(lines(inverter), "PNomConv"))
-        require(watts > 0 and kw > 0, "invalid equipment rating")
-        return dict(dc_kwp=model.spec.intent.module_count * watts / 1000, ac_kw=len(model.inverters) * kw)
+    def ratings(model, panel=None, inverter=None, *, components=()):
+        ratings = {}
+        for kind, name, data in _component_inputs(model, panel, inverter, components):
+            rating = number(lines(data), "PNom" if kind == "PAN" else "PNomConv")
+            require(rating > 0, "invalid equipment rating")
+            ratings[kind, name] = rating
+        dc = sum(s.module_count * ratings["PAN", s.module_model] for s in model.spec.wiring.topology.strings)
+        ac = sum(ratings["OND", device.model] for device in model.inverters)
+        return dict(dc_kwp=float(dc / 1000), ac_kw=float(ac))
 
     @staticmethod
     def capacity(model, inputs, dependencies):
-        by_role = {dep.role: inputs[dep.name] for dep in dependencies}
-        return NativeFiles.ratings(model, by_role["PAN"], by_role["OND"])
+        entries = []
+        for dep in dependencies:
+            if dep.role in ("PAN", "OND"):
+                entries.append((dep.role, value(lines(inputs[dep.name]), "Model"), inputs[dep.name]))
+        return NativeFiles.ratings(model, components=tuple(entries))
 
     @staticmethod
     def discover_catalog(workspace_root, kind, *, query, project, source):

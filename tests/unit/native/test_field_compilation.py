@@ -12,11 +12,14 @@ from pvsyst_auto.intake import Station
 from pvsyst_auto.modeling import placement, solve
 from pvsyst_auto.native.compiler import compile_field, verify_scene
 from pvsyst_auto.native.conversion import _label_site, _validate_site
+from pvsyst_auto.native.engine import NativeFiles
 from pvsyst_auto.native.materialize import check_inventory
 from pvsyst_auto.native.session import NativeWorkspaceSession, compile_native_plan
 from pvsyst_auto.native.variant import blocks, lines, own_fields, saved_model, single, site_identifier, value
 from tests.support.electrical import SurveyCase
+from tests.support.native_fixtures import detailed_field
 from tests.support.plant import inverter_sample, panel_sample
+from tests.support.workspace import temporary_workspace
 
 
 class FieldCompilationTests(SurveyCase):
@@ -72,13 +75,16 @@ class FieldCompilationTests(SurveyCase):
         origins = placement(model, field)
         compiled = compile_field(model, field, origins, self.station, self.weather, self.met, self.sit,
                                  self.panel.data, self.inverter.data, parent_variant=previous)
+        return self.roundtrip(model, origins, compiled)
+
+    def roundtrip(self, model, origins, compiled):
         plan = compile_native_plan(model, dependencies=compiled.dependencies, output=compiled.output,
                                    runtime=domain.Runtime("2" * 64, 1), materialization_sha256=compiled.materialization_sha256)
         inputs = dict(compiled.inputs)
         check_inventory(plan, inputs)
-        variant = inputs["Field.VC1" if parent else "Field.VC0"]
+        variant = inputs["Field.VC1" if model.spec.parent else "Field.VC0"]
         observed = saved_model(plan, inputs)
-        self.assertEqual(observed.topology.strings, topology.strings)
+        self.assertEqual(observed.topology, model.spec.wiring.topology)
         self.assertEqual(observed.inverters, model.inverters)
         self.assertEqual(observed.losses, model.losses)
         self.assertEqual(observed.saved_sha256, sha256(variant).hexdigest())
@@ -119,6 +125,40 @@ class FieldCompilationTests(SurveyCase):
                 self.assertEqual(len(result.origins), 2)
                 self.assertAlmostEqual(result.origins[0][1] - result.origins[1][1], 6)
                 self.assertNotIn(b"MPPTNode Start;", result.variant)
+
+    def test_detailed_field_and_native_inventory(self):
+        for wiring in ("dual_mppt", "mixed"):
+            model, fields, components = detailed_field(self.met, wiring)
+            compiled = compile_field(model, fields, (), self.station, self.weather, self.met, self.sit, components=components)
+            result = self.roundtrip(model, (), compiled)
+            rows = lines(result.variant)
+            arrays = {value(block, "SubArrayId"): block for block in blocks(rows, "pvSubArray")}
+            if wiring == "dual_mppt":
+                self.assertEqual([value(arrays[i], "NoOrientation") for i in ("3", "5")], ["3", "4"])
+            else:
+                self.assertEqual([value(own_fields(arrays["3"]), k) for k in ("NoOrientation2", "NStrOrient1", "Flags2")],
+                                 ["4", "1", "$0021"])
+        self.assertEqual([value(b, "CollectorWidth") for b in blocks(rows, "pvOrient")[:2]], ["3.830", "4.230"])
+        tracker = blocks(rows, "pvShdArrayTracking")[0]
+        self.assertEqual([value(tracker, k) for k in ("LongShed", "LargShed", "DXModule", "TypeOrigine")],
+                         ["3.830000", "6.100000", "1.915000", "2"])
+        self.assertEqual(value(single(rows, "pvBiFacial"), "ParamOrigin"), "RegularSheds")
+        self.assertEqual([value(b, "NoPairField") for b in blocks(rows, "pvShdArrayDome")], ["5", "4"])
+        self.assertEqual(value(single(rows, "pvShdArrayTable"), "PanneauPVName"), "Wide;1.1;2")
+        self.assertEqual(NativeFiles.ratings(model, components=components), dict(dc_kwp=22.596, ac_kw=65))
+        with temporary_workspace() as work:
+            for name, data in compiled.inputs:
+                (work.root / name).write_bytes(data)
+            imported, inventory, _ = NativeFiles.project(work.root, "Field", "VC0", 2027)
+            plan = compile_native_plan(imported, dependencies=inventory.dependencies, output=inventory.output,
+                                       runtime=result.plan.runtime, materialization_sha256=inventory.materialization_sha256)
+            NativeFiles.validate_project(plan, dict(inventory.inputs))
+            self.assertEqual(NativeFiles.capacity(imported, dict(inventory.inputs), inventory.dependencies),
+                             NativeFiles.ratings(model, components=components))
+        for old, new in ((b"CollectorWidth=4.230", b"CollectorWidth=6.700"), (b"Faces=-1,0,1,2", b"Faces=-1,0,2,1"),
+                         (b"Point_3=0.0,8.0", b"Point_3=0.0,9.0")):
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                verify_scene(result.variant.replace(old, new), result.inputs["Field.SHD"].replace(old, new), model, ())
 
     def test_saved_limit_and_signed_interval_exceedance_on_reuse(self):
         self.limit = 3.5
@@ -164,6 +204,8 @@ class FieldCompilationTests(SurveyCase):
         self.roof()
         result = self.compile()
         self.assertEqual(result.origins, (((12., 5., 7.),), ((40., 13., 8.),)))
+        self.assertEqual(NativeFiles.ratings(result.plan.model, panel=self.panel.data, inverter=self.inverter.data),
+                         dict(dc_kwp=36.822, ac_kw=60))
         rows = lines(result.variant)
         self.assertEqual(value(rows, "Orientations, list of"), "2 TOrientGroup")
         self.assertEqual([value(item, "FieldAzim") for item in blocks(rows, "pvOrient")], ["-77.000000", "93.000000"])
