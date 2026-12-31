@@ -9,6 +9,7 @@ import unittest
 
 
 DOCS = Path(__file__).resolve().parents[3] / "docs/v2"
+EVIDENCE_SECTIONS = ("capabilities", "v1_tools", "rust_exports", "rust_classes")
 CORE = """
 surface evidence components weather load fixed_ground ci_roof scene electrical physical_effects
 workspace native jobs authorized_revision comparison settlement diagnostics handover
@@ -93,7 +94,7 @@ class CapabilityLedgerTests(unittest.TestCase):
         self.assertEqual(set(self.ledger["status_rules"]), {
             "pending_v2", "verified", "intentionally_removed", "approved_correction",
         })
-        for section in ("capabilities", "v1_tools", "rust_exports", "rust_classes"):
+        for section in EVIDENCE_SECTIONS:
             for item in self.ledger[section]:
                 with self.subTest(section=section, item=item):
                     self.assertNotEqual(item["status"], "pending_v2")
@@ -101,16 +102,16 @@ class CapabilityLedgerTests(unittest.TestCase):
                     self.assertIn(item["status"], self.ledger["status_rules"])
                     self.assertEqual(item["status"] == "intentionally_removed", item["bucket"] == "C")
                     self.assertEqual(item["status"] == "approved_correction", item.get("id") in CORRECTIONS)
-                    if item["status"] == "verified":
+                    if section == "capabilities" or item["status"] == "verified":
                         self.assertTrue(item.get("gate"))
                         self.assertTrue(item.get("evidence"))
 
     def test_capability_evidence_names_existing_test_methods(self):
         methods = {}
-        for row in self.ledger["capabilities"]:
-            self.assertTrue(row["gate"])
-            self.assertTrue(row["evidence"])
-            for reference in row["evidence"]:
+        rows = (row for section in EVIDENCE_SECTIONS for row in self.ledger[section])
+        for row in rows:
+            references = row.get("evidence", ())
+            for reference in (references,) if isinstance(references, str) else references:
                 path, suite, test = reference.split("::")
                 self.assertRegex(path, r"^tests/(?:unit|integration|live)/(?:\w+/)*test_\w+\.py$")
                 if path not in methods:
@@ -118,7 +119,7 @@ class CapabilityLedgerTests(unittest.TestCase):
                     methods[path] = {(node.name, method.name) for node in tree.body if isinstance(node, ast.ClassDef)
                                      for method in node.body if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef))
                                      and method.name.startswith("test_")}
-                self.assertIn((suite, test), methods[path], row["id"])
+                self.assertIn((suite, test), methods[path], reference)
 
     def test_exact_engineering_owner_cuts(self):
         rows = self.ledger["capabilities"]

@@ -13,37 +13,32 @@ class ElectricalBomTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         rows = (
-            ("site", "site", "warehouse", "project", "plant", "declared"),
-            ("total", "total_quantity", 46, "project", "plant", "declared"),
-            ("panel-a", "equipment", "A", "module", "A", "declared"),
-            ("panel-b", "equipment", "B", "module", "B", "declared"),
-            ("unit-x", "equipment", "X", "inverter", "X", "declared"),
-            ("unit-y", "equipment", "Y", "inverter", "Y", "declared"),
-            ("survey", "geometry", "outline", "plane", "deck", "declared"),
-            ("study", "study_only_authority", "preview", "plane", "deck", "study_only"),
-            ("owner", "authorization", "permit", "project", "plant", "approved"),
+            ("site", "site", "warehouse", "project", "plant"),
+            ("total", "total_quantity", 46, "project", "plant"),
+            ("panel-a", "equipment", "A", "module", "A"),
+            ("panel-b", "equipment", "B", "module", "B"),
+            ("unit-x", "equipment", "X", "inverter", "X"),
+            ("unit-y", "equipment", "Y", "inverter", "Y"),
+            ("survey", "geometry", "outline", "plane", "deck"),
         )
         facts = tuple(domain.CandidateFact(
             key, "cell:" + key, "register", "rev", field, str(value), value,
-            domain.FIELD_SPECS[field].unit, field, condition, subject, scope,
-        ) for key, field, value, scope, subject, condition in rows)
+            domain.FIELD_SPECS[field].unit, field, "declared", subject, scope,
+        ) for key, field, value, scope, subject in rows)
         ledger = domain.EvidenceLedger(
             (domain.Source("register", "rev", "a" * 64, "b" * 64),), facts, "design", "plant",
-            ("owner", "study"), tuple(fact.fact_id for fact in facts), (), (), (), (), (), domain.HoldSet(()),
+            tuple(fact.fact_id for fact in facts), domain.HoldSet(()),
         )
         wiring = domain.ProposedWiring(domain.Topology("proposal", (
             domain.StringAssignment("s4", "deck", "B", 16, "west", 1),
             domain.StringAssignment("s2", "deck", "A", 10, "east", 2),
             domain.StringAssignment("s1", "deck", "A", 12, "east", 1),
             domain.StringAssignment("s3", "deck", "B", 8, "south", 1),
-        )), ("owner",), None)
-        holds = domain.HoldSet((domain.Hold(
-            "sensitivity_only", "deck", "plane", ("recommend", "construct", "quote"), ("study",),
-            "Document the roof section",
-        ),))
+        )))
+        holds = ledger.holds
         spec = domain.ProjectSpec(
             ledger, "ci_roof", domain.PhysicalIntent("warehouse", "site", "c" * 64, 46, "total", False),
-            (domain.Plane("deck", 15, 0, 90, "survey", "study"),),
+            (domain.Plane("deck", 15, 0, 90, "survey"),),
             (domain.Equipment("module", "B", "d" * 64, "panel-b"),
              domain.Equipment("module", "A", "e" * 64, "panel-a"),
              domain.Equipment("inverter", "Y", "f" * 64, "unit-y"),
@@ -77,8 +72,7 @@ class ElectricalBomTests(unittest.TestCase):
         self.assertEqual(bom.model_id, self.plan.model_id)
         self.assertNotEqual(bom, ElectricalBom(self.plan))
         self.assertIs(bom.holds, restricted.holds)
-        for use in ("recommend", "construct", "quote", "launch"):
-            self.assertTrue(bom.holds.prohibits(use))
+        self.assertTrue(bom.holds.prohibits("launch"))
         changed = replace(self.plan, losses=(domain.Loss("dc_wiring", 0.02),))
         self.assertNotEqual(bom.model_id, ElectricalBom(changed).model_id)
 

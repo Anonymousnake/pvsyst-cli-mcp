@@ -31,12 +31,10 @@ class BomKernelTests(unittest.TestCase):
             key, "sheet:" + key, "record", "rev", field, str(value), value, domain.FIELD_SPECS[field].unit,
             field, "installed" if key == "wiring" else "declared", subject, scope,
         ) for key, field, value, scope, subject in rows)
-        holds = domain.HoldSet((domain.Hold(
-            "quotation_restricted", "field", "plane", ("quote",), ("survey",), "Confirm cable survey",
-        ),))
+        holds = domain.HoldSet(())
         ledger = domain.EvidenceLedger(
-            (domain.Source("record", "rev", "a" * 64, "b" * 64),), facts, "as_built", "site", (),
-            tuple(fact.fact_id for fact in facts), (), (), (), (), (), holds,
+            (domain.Source("record", "rev", "a" * 64, "b" * 64),), facts, "as_built", "site",
+            tuple(fact.fact_id for fact in facts), holds,
         )
         spec = domain.ProjectSpec(
             ledger, "fixed_ground", domain.PhysicalIntent("farm", "site", "c" * 64, 32, "count", False),

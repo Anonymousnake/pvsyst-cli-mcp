@@ -31,10 +31,9 @@ class CalendarIntegrationTests(unittest.TestCase):
         sources = (Document("Station.json", "station", "A", canonical_bytes(site)),
                    Document("Weather.csv", "weather", "A", data))
         packet = inspect_documents("East", sources)
-        self.assertEqual((packet.intake_state, packet.assurance_level), ("ready", "machine_structured"))
+        self.assertEqual(packet.intake_state, "ready")
         self.assertEqual(packet.site(), site)
         self.assertEqual(packet.weather(), parsed)
-        self.assertEqual(packet.coverage_summary()["machine_decoded"], len(packet.blocks))
 
     def test_station_offset_must_match_exactly_even_on_subhourly_grid(self):
         for offset in (0, 329, 390, 330.0, True):

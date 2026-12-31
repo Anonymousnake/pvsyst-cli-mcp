@@ -48,7 +48,7 @@ class OfflineProvider:
         if project.is_file():
             try:
                 import tomllib
-            except ImportError:
+            except ModuleNotFoundError:
                 import tomli as tomllib
             with project.open("rb") as stream:
                 target = tomllib.load(stream)["project"]["entry-points"][group]["windows"]

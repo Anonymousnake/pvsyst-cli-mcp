@@ -136,8 +136,8 @@ class ComponentKernelTests(unittest.TestCase):
                       for key, field, value, scope, subject in rows)
         source = domain.Source("register", "A", domain.fingerprint("fixture", facts), "a" * 64)
         clear = domain.HoldSet(())
-        ledger = domain.EvidenceLedger((source,), facts, "as_built", "plant", (), tuple(item.fact_id for item in facts),
-                                       (), (), (), (), (), clear)
+        ledger = domain.EvidenceLedger((source,), facts, "as_built", "plant",
+                                       tuple(item.fact_id for item in facts), clear)
         equipment = (domain.Equipment("module", pan.model, pan.sha256, "pan"),
                      domain.Equipment("inverter", ond.model, ond.sha256, "ond"))
         intent = domain.PhysicalIntent("farm", "site", "b" * 64, 192, "total", False)

@@ -14,8 +14,9 @@ from pvsyst_auto.decision import TariffSchedule, adjudicate, settle_columnar_yea
 from pvsyst_auto.delivery.archive import build_archive
 from pvsyst_auto.delivery.integrity import verify_archive
 from pvsyst_auto.delivery.manifest import build_manifest
-from pvsyst_auto.delivery.render import render_report
+from pvsyst_auto.delivery.render import render_csv, render_report
 from pvsyst_auto.delivery.views import build_views
+from pvsyst_auto.verify import read_runs
 
 
 REGISTER = b"synthetic roof survey, revision 2\n"
@@ -113,7 +114,8 @@ def seal(decision):
         runs.append(plan.baseline)
     for receipt in runs:
         prefix = f"runs/{receipt.run_id}/native/"
-        assets[prefix + "result.csv"] = result_csv(receipt.attempts[-1].launch_id, receipt.readback.series[-1].samples[0])
+        assets[prefix + "UserHourly/Intervals.csv"] = result_csv(
+            receipt.attempts[-1].launch_id, receipt.readback.series[-1].samples[0])
         for dependency in receipt.execution.dependencies:
             if dependency.redistributable:
                 assets[prefix + dependency.name] = NATIVE.get(dependency.role, dependency.role.encode())
@@ -157,7 +159,7 @@ class DeliveryTests(unittest.TestCase):
             settlements = replace(decision.settlement[0], run_id=run.run_id), decision.settlement[1]
             altered = replace(decision, receipts=(replace(first, receipt=run), second), settlement=settlements)
             artifact, assets = seal(altered)
-            path = f"runs/{run.run_id}/native/result.csv"
+            path = f"runs/{run.run_id}/native/UserHourly/Intervals.csv"
             inventory = tuple(replace(item, sha256=digest(data)) if item.name == path else item for item in artifact.assets)
             artifact = replace(artifact, assets=inventory)
             archive = build_archive(artifact, assets=assets | {path: data})
@@ -205,11 +207,17 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(sum(name.endswith("/receipt.json") for name in self.members), 3)
         self.assertNotRegex(report + str(list(self.members)), "[0-9a-fA-F]{64}")
 
+    def single_run(self, name, grid):
+        execution = roof_execution()
+        inputs = tuple(item for item in execution.dependencies if item.redistributable)
+        execution = replace(execution, dependencies=inputs)
+        policy = domain.ConstraintPolicy(execution.model.spec.ledger, (name,), CLEAR)
+        plan = domain.StudyPlan("8" * 64, policy, (domain.CandidatePlan(name, execution),))
+        binding = domain.ReceiptBinding(name, native_receipt(execution, name, grid))
+        return seal(adjudicate(plan, (binding,)))
+
     def test_single_run_archive_uses_bound_inputs_and_cashflows(self):
-        original = self.artifact.adjudication
-        policy = replace(original.plan.policy, candidate_ids=("east",))
-        plan = replace(original.plan, policy=policy, candidates=original.plan.candidates[:1], baseline=None)
-        study, assets = seal(adjudicate(plan, original.receipts[:1]))
+        study, assets = self.single_run("east", 7.0)
         origin = domain.InputProvenance("tilt", "12°", "user_assumption", "site team")
         design = domain.DirectDesignSpec("test", "ci_roof", provenance=(origin,), unverified_items=("roof",))
         run = dict(run_id="east", study_id="survey", name="East roof", dc_kwp=6, ac_kw=5, diagnostics=dict(grid_kwh=7),
@@ -225,6 +233,35 @@ class DeliveryTests(unittest.TestCase):
             self.assertIn(label, members["report.md"].decode())
         self.assertEqual(json.loads(members["assumptions.json"])["unverified_items"], ["roof"])
         self.assertIn(b"-100", members["cashflow.csv"])
+
+    def test_reindexed_comparison_cannot_replace_the_measured_winner(self):
+        files = {}
+        rows = []
+        ranking = []
+        for name, grid in (("east", 7.0), ("west", 5.0)):
+            study, assets = self.single_run(name, grid)
+            run = dict(run_id=name, name=name, documents={}, diagnostics=dict(grid_kwh=grid),
+                       provenance=dict(facts=[], assumptions=[], defaults=[]))
+            rows.append(run)
+            path = "evidence/run.json"
+            assets[path] = json.dumps(run).encode()
+            record = domain.Asset(path, digest(assets[path]), "evidence")
+            files[f"runs/{name}.zip"] = build_archive(replace(study, assets=(*study.assets, record)), assets=assets)
+            ranking.append(dict(name=name, run_id=name, value=grid))
+        for winner in ("east", "west"):
+            comparison = dict(run_ids=["east", "west"], objective="energy", reference=None, ranking=ranking,
+                              selected_id=winner, recommendation=winner, tied=[])
+            views = build_views(runs=tuple(rows), comparison=comparison)
+            files["report.md"] = render_report(views).encode()
+            files["summary.csv"] = render_csv(views)
+            files["comparison.json"] = json.dumps(comparison).encode()
+            manifest = dict(files={name: digest(data) for name, data in files.items()})
+            archive = repack(files | {"manifest.json": json.dumps(manifest).encode()})
+            if winner == "east":
+                self.assertEqual([run.metadata["run_id"] for run in read_runs(archive)], comparison["run_ids"])
+            else:
+                with self.assertRaisesRegex(ValueError, "comparison differs from verified metrics"):
+                    read_runs(archive)
 
     def test_reindexed_projections_and_changed_evidence_fail(self):
         for name in ("report.md", "runs/02/receipt.json", SOURCE, "monthly.csv", "assumptions.json"):

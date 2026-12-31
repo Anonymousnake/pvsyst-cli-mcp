@@ -651,7 +651,7 @@ class RegistryTests(SourceTree):
         return {"tools": [{"name": name, "inputSchema": {"type": "object"}} for name in names], "_meta": ""}
 
     def test_full_compact_utf8_including_metadata_and_exact_limits(self):
-        for size, level in ((30000, None), (30001, "notice"), (32000, "notice"), (32001, "error")):
+        for size, level in ((15000, None), (15001, "notice"), (18000, "notice"), (18001, "error")):
             with self.subTest(size=size):
                 payload = self.registry()
                 payload["_meta"] = "\u96ea"
@@ -663,7 +663,7 @@ class RegistryTests(SourceTree):
 
     def test_depth_boundaries_both_input_and_output(self):
         for schema in ("inputSchema", "outputSchema"):
-            for depth in (10, 11):
+            for depth in (8, 9):
                 with self.subTest(schema=schema, depth=depth):
                     payload = self.registry()
                     value = {"type": "string"}
@@ -672,7 +672,7 @@ class RegistryTests(SourceTree):
                     payload["tools"][-1][schema] = value
                     result = arch_report.evaluate_mcp(payload)
                     self.assertEqual(result["schema_depth"], depth)
-                    self.assertEqual(codes(result), {"mcp-depth"} if depth == 11 else set())
+                    self.assertEqual(codes(result), {"mcp-depth"} if depth == 9 else set())
 
     def test_registry_missing_extra_duplicate_unknown_malformed_in_memory(self):
         tools = self.registry()["tools"]

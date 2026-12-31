@@ -5,7 +5,7 @@ from unittest.mock import patch
 import unittest
 
 from pvsyst_auto import domain
-from pvsyst_auto.bootstrap import build_service, maintenance_extension
+from pvsyst_auto.bootstrap import OfflineProvider, build_service, maintenance_extension
 from pvsyst_auto.extensions import BessInputs as PublicInputs, ElectricalBom
 from pvsyst_auto.extensions import bess
 
@@ -83,15 +83,16 @@ class ExtensionCompositionTests(unittest.TestCase):
     def test_only_explicit_maintenance_extensions_are_wired(self):
         self.assertIs(maintenance_extension("bess").BessInputs, PublicInputs)
         self.assertIs(maintenance_extension("bom").ElectricalBom, ElectricalBom)
-        self.assertFalse(build_service(object()).extensions)
-        enabled = build_service(object(), extensions=("bess", "bom"))
+        provider = OfflineProvider()
+        self.assertFalse(build_service(provider).extensions)
+        enabled = build_service(provider, extensions=("bess", "bom"))
         self.assertEqual(set(enabled.extensions), {"bess", "bom"})
         with self.assertRaises(TypeError):
             enabled.extensions["extra"] = None
         with self.assertRaisesRegex(ValueError, "unknown"):
-            build_service(object(), extensions=("trading",))
+            build_service(provider, extensions=("trading",))
         with self.assertRaisesRegex(ValueError, "duplicate"):
-            build_service(object(), extensions=("bom", "bom"))
+            build_service(provider, extensions=("bom", "bom"))
 
 
 if __name__ == "__main__":

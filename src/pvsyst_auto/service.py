@@ -12,6 +12,7 @@ import re
 import sqlite3
 import stat
 from tempfile import NamedTemporaryFile
+from types import MappingProxyType
 from uuid import uuid4
 from zipfile import BadZipFile
 
@@ -581,7 +582,7 @@ class StudyService:
         self.provider = provider
         self.sessions = sessions
         self.files = provider.files
-        self.extensions = extensions or {}
+        self.extensions = MappingProxyType(dict(extensions or {}))
 
     @_operation
     def status(self, workspace_root: Path) -> dict[str, object]:
