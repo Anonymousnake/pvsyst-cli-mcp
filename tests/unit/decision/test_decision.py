@@ -24,7 +24,7 @@ CLEAR = domain.HoldSet(())
 
 class DiagnosticsTests(unittest.TestCase):
     def setUp(self):
-        keys = ("E_Grid", "EArray", "IL_Imax", "IL_Pmax", "EGrdLim", "GlobInc", "WindVel")
+        keys = ("E_Grid", "EArray", "IL_Imax", "IL_Pmax", "EGrdLim", "GlobInc", "WindVel", "GlobShd")
         self.contract = domain.OutputContract(WEATHER, keys, "gregorian", START, 1800, 2, True)
         self.data = (
             "PVsyst simulation\r\n\r\n"
