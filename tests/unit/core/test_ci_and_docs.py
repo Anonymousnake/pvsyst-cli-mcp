@@ -217,11 +217,13 @@ class WorkflowTests(unittest.TestCase):
 class DocumentationTests(unittest.TestCase):
     def test_public_tool_names_and_cli_spellings_follow_the_contract(self):
         expected = tool_rows(CONTRACT)
-        self.assertEqual(len(expected), 16)
-        self.assertEqual(len(dict(expected)), 16)
+        self.assertEqual(len(expected), 11)
+        self.assertEqual(len(dict(expected)), 11)
         for path in READMES:
             self.assertCountEqual(tool_rows(path), expected, path.name)
-        for path in (*READMES, GUIDE):
+        for path in (*READMES, GUIDE, CONTRACT, CONTRACT.with_name("w2-interfaces.md")):
+            for key in ("provenance", "facts", "assumptions", "defaults", "unverified_items"):
+                self.assertIn(f"`{key}`", read(path), path.name)
             documented = set(re.findall(r"`(pv_\w+)`", read(path)))
             self.assertSetEqual(documented, set(dict(expected)), path.name)
 

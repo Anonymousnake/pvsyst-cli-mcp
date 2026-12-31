@@ -24,13 +24,6 @@ class _SingleValue(argparse.Action):
         setattr(namespace, self.dest, True if self.nargs == 0 else values)
 
 
-class _AppendRecord(argparse.Action):
-    def __call__(self, parser, namespace, values, option_string=None):
-        records = getattr(namespace, self.dest, [])
-        records.append(dict(zip(self.metavar, values, strict=True)))
-        setattr(namespace, self.dest, records)
-
-
 def _integer(value: str) -> int:
     if not re.fullmatch(r"-?(?:0|[1-9][0-9]*)", value):
         raise argparse.ArgumentTypeError("expected a decimal integer")
@@ -44,36 +37,24 @@ def _json_object(value: str) -> dict[str, JsonValue]:
         raise argparse.ArgumentTypeError(str(error)) from error
 
 
-def _flag_shape(field: JsonSchemaValue, definitions: JsonSchemaValue) -> JsonSchemaValue:
-    if "$ref" in field:
-        field = definitions.get(field["$ref"].split("/")[-1], field)
-    for keyword in ("anyOf", "oneOf"):
-        if keyword in field:
-            options = [item for item in field[keyword] if item.get("type") != "null"]
-            if len(options) == 1:
-                return _flag_shape(options[0], definitions)
-    return field
+def _object_or_file(value: str) -> str | dict[str, JsonValue]:
+    return _json_object(value) if value.lstrip().startswith("{") else value
 
 
 def _flags(parser: argparse.ArgumentParser, schema: JsonSchemaValue) -> None:
-    definitions = schema.get("$defs", {})
     for name, field in schema["properties"].items():
         flag = "--" + name.replace("_", "-")
-        shape = _flag_shape(field, definitions)
+        options = [item for item in field.get("anyOf", [field]) if item.get("type") != "null"]
+        shape = options[0]
         kind = shape.get("type")
-        help_text = "required" if name in schema.get("required", ()) else "optional"
+        help_text = field.get("description") or ("required" if name in schema.get("required", ()) else "optional")
         if kind == "array":
-            item = _flag_shape(shape["items"], definitions)
-            fields = item.get("properties", {})
-            if fields and all(part.get("type") == "string" for part in fields.values()):
-                parser.add_argument(flag, action=_AppendRecord, nargs=len(fields), metavar=tuple(fields),
-                                    help=f"{help_text}; repeat per record")
-            else:
-                parser.add_argument(flag, action="append", type=str if item.get("type") == "string" else _json_object,
-                                    help=f"{help_text}; repeat per item")
-        elif kind == "object" or any(key in shape for key in ("$ref", "oneOf", "anyOf")):
-            parser.add_argument(flag, action=_SingleValue, type=_json_object, metavar="JSON",
-                                help=f"{help_text}; one JSON object")
+            item = str if shape["items"].get("type") == "string" else _json_object
+            parser.add_argument(flag, action="append", type=item, help=f"{help_text} Repeat for each item.")
+        elif len(options) > 1:
+            parser.add_argument(flag, action=_SingleValue, type=_object_or_file, metavar="JSON_OR_PATH", help=help_text)
+        elif kind == "object" or "$ref" in shape:
+            parser.add_argument(flag, action=_SingleValue, type=_json_object, metavar="JSON", help=help_text)
         elif kind == "boolean":
             parser.add_argument(flag, action=_SingleValue, nargs=0, help=help_text)
         else:
@@ -130,11 +111,7 @@ def main(service: ServiceProtocol, argv: Sequence[str] | None = None) -> int:
             return 0
         result = invoke(service, operation, arguments)
         print(json.dumps(result, allow_nan=False, separators=(",", ":")))
-    except Exception as error:
+    except OSError as error:
         print(f"pvsyst: {type(error).__name__}", file=sys.stderr)
         return 4
-    if result["status"] == "invalid":
-        return 2
-    if result["status"] in ("blocked", "withheld", "conflict"):
-        return 3
-    return 4 if result["status"] == "error" else 0
+    return {"ok": 0, "preview": 0, "invalid": 2, "error": 4}.get(result["status"], 3)

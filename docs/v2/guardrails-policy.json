@@ -94,9 +94,8 @@
     }
   },
   "mcp": {
-    "max_tools": 16, "target_bytes": 30000, "max_bytes": 32000, "max_schema_depth": 10,
-    "tools": ["pv_status", "pv_catalog", "pv_inspect", "pv_component", "pv_weather", "pv_load",
-              "pv_plan_design", "pv_plan_revision", "pv_plan_comparison", "pv_run", "pv_execute", "pv_job",
-              "pv_results", "pv_price", "pv_export", "pv_verify"]
+    "max_tools": 11, "target_bytes": 15000, "max_bytes": 18000, "max_schema_depth": 8,
+    "tools": ["pv_status", "pv_catalog", "pv_inspect", "pv_component", "pv_design", "pv_compare",
+              "pv_run", "pv_results", "pv_price", "pv_export", "pv_verify"]
   }
 }

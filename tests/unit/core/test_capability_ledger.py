@@ -53,21 +53,19 @@ sweep_multi_constraint_bess_batch_rs sweep_spot_bess_batch_rs synthesize_tmy_mul
 """.split()
 
 TOOL_TARGETS = {
-    "pv_status": "capabilities license_info license_activate license_deactivate license_sync",
+    "pv_status": "capabilities license_info",
     "pv_catalog": "list_projects list_components resolve_location",
     "pv_inspect": "get_variant_parameters",
     "pv_component": "build_sourced_component update_component",
-    "pv_weather": "acquire_weather prepare_weather",
-    "pv_load": "prepare_load_profile",
-    "pv_plan_design": "simulate_design suggest_sizing build_sfi create_grid_storage_system",
-    "pv_plan_revision": "update_variant_parameters",
-    "pv_plan_comparison": "run_batch_sweep compare_design_options optimize_variant optimize_bess_sizing",
+    "pv_design": ("acquire_weather prepare_weather prepare_load_profile simulate_design suggest_sizing "
+                  "build_sfi create_grid_storage_system update_variant_parameters"),
+    "pv_compare": "run_batch_sweep compare_design_options optimize_variant optimize_bess_sizing",
     "pv_run": "run_simulation",
     "pv_results": "read_results diagnose_results",
     "pv_price": "evaluate_economics",
     "pv_export": "export_engineering_delivery project_handoff export_logs",
     "split_by_intent": "run_engineering_task",
-    "removed": "run_house_task generate_report run_feasibility_study",
+    "removed": "run_house_task generate_report run_feasibility_study license_activate license_deactivate license_sync",
 }
 
 
@@ -131,7 +129,7 @@ class CapabilityLedgerTests(unittest.TestCase):
             self.assertTrue(row["description"].strip(), row["id"])
         descriptions = {row["id"]: row["description"] for row in rows}
         self.assertIn("verified zero", descriptions["D3"])
-        self.assertIn("construction and quotation holds", descriptions["D5"])
+        self.assertIn("unverified_items", descriptions["D5"])
         self.assertIn("viWindVel", descriptions["mapped_wind"])
         self.assertIn("Manhattan", descriptions["basic_bom"])
         self.assertIn("AC/DC", descriptions["bess"])
@@ -157,10 +155,10 @@ class CapabilityLedgerTests(unittest.TestCase):
         for row in rows:
             self.assertEqual(row["target"] == "removed", row["bucket"] == "C")
         tools = self.policy["mcp"]["tools"]
-        self.assertEqual(len(tools), 16)
-        self.assertEqual(self.policy["mcp"]["max_tools"], 16)
+        self.assertEqual(len(tools), 11)
+        self.assertEqual(self.policy["mcp"]["max_tools"], 11)
         self.assertEqual(set(tools), (set(TOOL_TARGETS) - {"removed", "split_by_intent"}) |
-                         {"pv_execute", "pv_job", "pv_verify"})
+                         {"pv_verify"})
         contract = (DOCS / "v2-contracts.md").read_text(encoding="utf-8")
         commands = re.findall(r"^\| `(pv_\w+)` \| `([^`]+)`", contract, re.MULTILINE)
         self.assertCountEqual(commands, [(name, name[3:].replace("_", "-")) for name in tools])

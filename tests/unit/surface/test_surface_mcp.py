@@ -1,277 +1,143 @@
-"""Request, evidence projection and SDK discovery boundaries."""
+"""Mechanical checks on the actual SDK listing and direct study requests."""
 
+from importlib.metadata import PackageNotFoundError, version
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from mcp import Client
-from pydantic import ValidationError
 
-from pvsyst_auto.domain import ConflictRecord, Hold, HoldSet, NeedsVerification, Recommended, Tie, Withheld
-from pvsyst_auto.surface import OPERATIONS, REGISTRY, invoke, schemas, serialize
+from pvsyst_auto.surface import REGISTRY, StudyOperations, invoke
 from pvsyst_auto.surface.mcp_server import SERVER_INSTRUCTIONS, create_server
 from scripts import arch_report
 
 
-class RequestTests(unittest.TestCase):
-    def setUp(self):
-        self.service = Mock()
-        self.service.invoke.return_value = {"status": "ok", "holds": HoldSet(()), "conflicts": ()}
-
-    def assert_invalid(self, name, arguments):
-        with self.subTest(name=name, arguments=arguments):
-            result = invoke(self.service, name, arguments)
-            self.assertEqual(result["status"], "invalid")
-            self.assertTrue(result["message"])
-            self.service.invoke.assert_not_called()
-
-    def test_unknown_names_fields_and_untyped_payloads_fail_closed(self):
-        for name in ("pv_audit", "pv_prepare_series", "pv_size", "status", "pv_plan_run"):
-            self.assert_invalid(name, {})
-        for operation in OPERATIONS:
-            self.assert_invalid(operation.name, {"payload": "{}"})
-        for arguments in (None, [], "{}", {"detail": "brief"}, {"action": 123}):
-            self.assert_invalid("pv_status", arguments)
-
-    def test_source_binding_is_exclusive_and_nonempty(self):
-        for arguments in ({}, {"sources": []}, {"sources": [" "]}, {"sources": "source"},
-                          {"sources": [{"path": "file"}]}, {"evidence_id": "e" * 63},
-                          {"sources": ["doc"], "evidence_id": "a" * 64}):
-            self.assert_invalid("pv_inspect", arguments)
-        self.assert_invalid("pv_results", {"study_id": "a" * 64, "run_id": "a" * 64})
-        self.assert_invalid("pv_results", {})
-
-    def test_duplicate_references_and_control_characters_never_reach_service(self):
-        source_shape = schemas.Inspect.model_json_schema()["properties"]["sources"]["items"]
-        for value in ("\x00", "file\nother", "site\x7f", "\tfile", "file\r", "file\n"):
-            self.assertRegex(value, source_shape["not"]["pattern"])
-            self.assert_invalid("pv_inspect", {"sources": [value]})
-            self.assert_invalid("pv_execute", {"plan_sha256": "a" * 64, "request_id": value})
-        self.assert_invalid("pv_inspect", {"sources": ["drawing", "drawing"]})
-        self.assert_invalid("pv_plan_comparison", {
-            "case_id": "case", "authority_id": "owner", "budget": 2, "evidence_id": "b" * 64,
-            "candidate_ids": ["same", "same"], "policy_id": "c" * 64,
-        })
-        self.assert_invalid("pv_verify", {
-            "mode": "plan_replay", "artifact": "package", "run_ids": ["e" * 64, "e" * 64],
-            "budget": 2, "authority_id": "owner", "case_id": "case",
-        })
-        result = invoke(self.service, "pv_status", {"unexpected\nfield": "private"})
-        self.assertEqual(result["status"], "invalid")
-        self.assertNotIn("unexpected", result["message"])
-        self.service.invoke.assert_not_called()
-
-    def test_direct_run_cannot_be_budgeted_changed_or_implicitly_approved(self):
-        binding = {"project": "roof", "variant": "VC0", "year": 2025, "evidence_id": "c" * 64, "request_id": "one"}
-        self.assert_invalid("pv_run", binding)
-        for approval in (0, 1, False, 1.0, None, "true", "yes"):
-            self.assert_invalid("pv_run", dict(binding, allow_single_launch=approval))
-        approved = dict(binding, allow_single_launch=True)
-        for override in ({"budget": 1}, {"changes": []}, {"year": True}, {"year": "2025"},
-                         {"force": True}, {"variant": ["VC0", "VC1"]}, {"request_id": " "}):
-            self.assert_invalid("pv_run", approved | override)
-        self.assert_invalid("pv_run", schemas.Run.model_construct(**binding))
-        result = invoke(self.service, "pv_run", schemas.Run(**approved))
-        self.assertEqual(result["status"], "ok")
-        self.service.invoke.assert_called_once_with("pv_run", **approved)
-
-    def test_replay_requires_one_target_and_never_accepts_budget_or_launch_set(self):
-        replay = {"artifact": "package", "mode": "replay", "request_id": "one", "run_id": "a" * 64}
-        self.assert_invalid("pv_verify", replay)
-        approved = dict(replay, allow_single_launch=True)
-        for override in ({"budget": 0}, {"run_ids": ["b" * 64]}, {"workspace": "existing"}, {"mode": "integrity"},
-                         {"mode": "plan_replay"}, {"run_id": None}, {"allow_single_launch": 1}):
-            self.assert_invalid("pv_verify", approved | override)
-        self.assert_invalid("pv_verify", {"mode": "reference", "artifact": "package"})
-        invoke(self.service, "pv_verify", approved)
-        self.service.invoke.assert_called_once_with("pv_verify", **approved)
-
-    def test_verify_checks_values_even_when_model_field_tracking_is_incomplete(self):
-        offline = {"mode": "integrity", "artifact": "package"}
-        direct = dict(offline, mode="replay", run_id="a" * 64, request_id="one", allow_single_launch=True)
-        for valid, extra in ((offline, {"allow_single_launch": True}), (direct, {"budget": 2}),
-                             (direct, {"run_ids": ["b" * 64]})):
-            forged = schemas.Verify.model_construct(_fields_set=set(valid), **valid, **extra)
-            self.assert_invalid("pv_verify", forged)
-        self.assert_invalid("pv_verify", dict(offline, allow_single_launch=None))
-
-    def test_verify_modes_round_trip_without_inactive_fields_or_implicit_starts(self):
-        modes = {
-            "integrity": {}, "audit": {}, "reference": {"reference": "independent"},
-            "replay": {"run_id": "a" * 64, "request_id": "one", "allow_single_launch": True},
-            "plan_replay": {"case_id": "case", "authority_id": "owner", "run_ids": ["b" * 64], "budget": 1},
-        }
-        schema = schemas.Verify.model_json_schema()
-        self.assertEqual(set(schema["properties"]["mode"]["enum"]), set(modes))
-        for mode, values in modes.items():
-            with self.subTest(mode=mode):
-                expected = dict(values, mode=mode, artifact="package", detail="compact")
-                request = schemas.Verify.model_validate(expected)
-                self.assertEqual(json.loads(request.model_dump_json()), expected)
-                self.assertEqual(schemas.Verify.model_validate_json(request.model_dump_json()), request)
-                branch, = [item for item in schema["oneOf"] if item["properties"]["mode"]["const"] == mode]
-                self.assertEqual(set(branch["required"]), {"mode", *values})
-                self.assertTrue(all(branch["properties"][key] is False for key in schema["properties"].keys() - expected.keys()))
-
-    def test_preview_and_execute_are_disjoint(self):
-        design = {"family": "ci_roof", "purpose": "design", "sources": ["survey"], "case_id": "one",
-                  "authority_id": "owner", "budget": 2}
-        for override in ({"allow_single_launch": True}, {"execute": True}, {"plan_sha256": "e" * 64},
-                         {"budget": -1}, {"budget": "1"}, {"budget": True}, {"baseline_run_id": "f" * 64}):
-            self.assert_invalid("pv_plan_design", design | override)
-        for digest in ("A" * 64, "x" * 64, "f" * 63, "f" * 65, "f" * 64 + "\n", True, None):
-            self.assert_invalid("pv_execute", {"plan_sha256": digest})
-        self.assert_invalid("pv_execute", {"plan_sha256": "a" * 64, "budget": 2})
-        self.assert_invalid("pv_execute", {})
-        invoke(self.service, "pv_execute", {"plan_sha256": "e" * 64})
-        self.service.invoke.assert_called_once_with("pv_execute", plan_sha256="e" * 64)
-
-    def test_revision_changes_are_closed_records(self):
-        base = {"project": "p", "variant": "v", "year": 2024, "case_id": "c", "authority_id": "owner",
-                "budget": 1, "sources": ["survey"]}
-        change = {"key": "equipment", "authorization_id": "permit", "change_sha256": "f" * 64}
-        for changes in ([], [change, change], [dict(change, other=1)], [{"key": "equipment"}], [dict(change, key="invented")],
-                        [dict(change, change_sha256="bad")], [json.dumps(change)]):
-            self.assert_invalid("pv_plan_revision", dict(base, changes=changes))
-
-    def test_missing_restrictions_and_service_failures_are_not_retried(self):
-        self.service.invoke.side_effect = [{"status": "ok", "conflicts": ()}, ValueError("private path")]
-        for count in (1, 2):
-            result = invoke(self.service, "pv_status", {})
-            self.assertEqual(result["status"], "error")
-            self.assertNotIn("private path", str(result))
-            self.assertEqual(self.service.invoke.call_count, count)
-
-    def test_unusable_continuations_fail_closed(self):
-        for status, fields in (("pending", {}), ("planned", {"required_starts": 1}),
-                               ("planned", {"plan_sha256": "f" * 64}),
-                               ("planned", {"plan_sha256": "invalid", "required_starts": 1})):
-            with self.subTest(status=status, fields=fields):
-                reply = dict(status=status, holds=HoldSet(()), conflicts=(), **fields)
-                with self.assertRaises(ValidationError):
-                    serialize(reply, "compact")
-
-
-class ProjectionTests(unittest.TestCase):
-    def test_reply_rejects_inconsistent_decision_metadata_without_rejudging_it(self):
-        empty = HoldSet(())
-        restriction = Hold("recommendation_restricted", "scope", "project", ("recommend",), ("doc",), "Survey")
-        reply = {"status": "ok", "scope": "roof", "holds": empty, "conflicts": (),
-                 "outcome": Recommended("one", "roof", 1, holds=empty)}
-        for override in ({"holds": HoldSet((restriction,))}, {"scope": "ground"}, {"status": "withheld"},
-                         {"status": "pending", "job_id": "job"}, {"outcome": Withheld(("doc",))}):
-            with self.subTest(override=override), self.assertRaises(ValidationError):
-                serialize(reply | override, "compact")
-
-    def test_tie_and_needs_verification_remain_distinct_without_winners(self):
-        for outcome in (Tie(("one", "two"), 0.25), NeedsVerification(("two",), 1)):
-            reply = dict(status="ok", outcome=outcome, holds=HoldSet(()), conflicts=(), permitted_uses=("compare",))
-            compact = serialize(reply, "compact")
-            self.assertEqual(compact, serialize(reply, "full"))
-            self.assertEqual(compact["outcome"]["type"], type(outcome).__name__)
-            self.assertNotIn("selected_id", compact["outcome"])
-            self.assertEqual(compact["permitted_uses"], ["compare"])
-
-    def test_only_supplementary_tables_can_disappear(self):
-        hold = Hold("quotation_restricted", "rate", "commercial", ("quote",), ("schedule",), "Obtain rate")
-        holds = HoldSet((hold,))
-        conflict = ConflictRecord("grid", "grid_authority", ("grid-a",), ("construct", "quote"), "Cite consent")
-        reply = {
-            "status": "ok", "evidence_id": "d" * 64, "scope": "roof", "remedy": "Obtain rate",
-            "conflicts": (conflict,), "holds": holds, "outcome": Recommended("option-a", "roof", 1.0, holds=holds),
-            "tables": ({"title": "intervals", "columns": ("kWh",), "rows": ((12.5,),)},),
-        }
-        self.assertNotIn("missing_inputs", serialize(dict(reply, missing_inputs=None), "compact"))
-        self.assertEqual(serialize(dict(reply, missing_inputs=()), "compact")["missing_inputs"], [])
-        gap = dict(key="rate", category="fact", required_for=("quote",), ask_user="Supply the tariff.")
-        with self.assertRaises(ValidationError):
-            schemas.MissingInput(**dict(gap, required_for=()))
-        reply["missing_inputs"] = (gap,)
-        compact = serialize(reply, "compact")
-        self.assertEqual(compact["missing_inputs"], [dict(gap, required_for=["quote"])])
-        full = serialize(reply, "full")
-        self.assertEqual(full.pop("tables")[0]["rows"], [[12.5]])
-        self.assertEqual(compact, full)
-        self.assertEqual(compact["conflicts"][0]["conflict_code"], "grid_authority")
-        self.assertEqual(compact["conflicts"][0]["affected_actions"], ["construct", "quote"])
-        self.assertEqual(compact["conflicts"][0]["remedy"], "Cite consent")
-        self.assertEqual(compact["holds"][0]["prohibited_uses"], ["quote"])
-        self.assertEqual(compact["outcome"]["selected_id"], "option-a")
-        self.assertEqual(compact["outcome"]["type"], "Recommended")
-        self.assertEqual(compact["evidence_id"], "d" * 64)
-        self.assertEqual(compact["scope"], "roof")
-        self.assertEqual(compact["remedy"], "Obtain rate")
-
-    def test_withheld_does_not_sprout_a_selected_id(self):
-        reply = {"status": "withheld", "outcome": Withheld(("readback",)), "holds": HoldSet(()), "conflicts": ()}
-        for detail in ("compact", "full"):
-            result = serialize(reply, detail)
-            self.assertEqual(result["outcome"], {"type": "Withheld", "required_evidence": ["readback"]})
-            self.assertNotIn("selected_id", result)
-        with self.assertRaises(ValidationError):
-            serialize(dict(reply, selected_id="unexpected"), "compact")
+FORBIDDEN = """
+sha256 authority_id owner_grant policy_id evidence_id weather_id load_id tariff_id
+allow_single_launch start_limit bind.v1 review.v1 offer_status roof_authority grid_permit
+authorizedchange remaining_budget budget_used plan_sha256
+""".split()
 
 
 class SdkTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        workspace = TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        self.service = Mock()
+        self.root = Path(workspace.name).resolve()
+        self.operations = StudyOperations(self.service, self.root)
+
     async def test_real_default_listing_respects_frozen_policy(self):
-        service = Mock()
-        async with Client(create_server(service)) as client:
+        """Gate A measures the full tools/list result, including descriptions and metadata."""
+        try:
+            expected_version = version("pvsyst-cli-mcp")
+        except PackageNotFoundError:
+            expected_version = "0.0.0-dev"
+        async with Client(create_server(self.operations)) as client:
+            self.assertEqual(client.server_info.version, expected_version)
             self.assertEqual(client.instructions, SERVER_INSTRUCTIONS)
+            for term in ("pv_catalog", "pv_inspect", "pv_design", "pv_compare", "provenance",
+                         "facts", "assumptions", "defaults", "unverified_items"):
+                self.assertIn(term, SERVER_INSTRUCTIONS)
             listing = await client.list_tools()
-            checklist = {"action": "checklist"}
-            design = dict(checklist, family="ci_roof", purpose="design")
-            partial = dict(design, evidence_id="a" * 64)
-            for name, args in (("pv_inspect", dict(checklist, sources=["survey"])),
-                               ("pv_plan_design", dict(design, budget=0)),
-                               ("pv_plan_design", dict(partial, sources=["survey"])),
-                               ("pv_plan_design", dict(partial, action="preview"))):
-                self.assertTrue((await client.call_tool(name, args)).is_error)
-            service.invoke.assert_not_called()
         wire = listing.model_dump_json(by_alias=True, exclude_none=True).encode("utf-8")
         measured = arch_report.evaluate_mcp(json.loads(wire))
-        policy = arch_report.load_policy()["mcp"]
-        self.assertEqual(measured["findings"], [])
-        self.assertEqual(measured["tools"], policy["tools"])
-        self.assertEqual(list(REGISTRY), policy["tools"])
-        self.assertEqual(len(OPERATIONS), 16)
+        self.assertEqual(measured["tools"], list(REGISTRY))
+        self.assertEqual(len(listing.tools), 11)
         self.assertEqual(len(wire), measured["bytes"])
-        self.assertLessEqual(len(wire), 25_500)
+        self.assertLessEqual(len(wire), 18_000)
         self.assertLessEqual(measured["schema_depth"], 8)
+        self.assertFalse(measured["findings"])
+        public = (wire.decode() + SERVER_INSTRUCTIONS).casefold()
+        self.assertEqual([token for token in FORBIDDEN if token in public], [])
         for tool in listing.tools:
             self.assertEqual(tool.input_schema, REGISTRY[tool.name].request.model_json_schema())
             self.assertIs(tool.input_schema["additionalProperties"], False)
-            self.assert_closed_objects(tool.input_schema)
-            for field in tool.input_schema["properties"].values():
-                shape = field["anyOf"][0] if "anyOf" in field else field
-                if "$ref" in shape:
-                    shape = tool.input_schema["$defs"][shape["$ref"].split("/")[-1]]
-                if "oneOf" in shape:
-                    self.assertEqual([item["$ref"] for item in shape["oneOf"]],
-                                     ["#/$defs/BindSubmission", "#/$defs/ReviewSubmission"])
-                elif shape["type"] == "array":
-                    self.assertEqual(shape["minItems"], 1)
-                    self.assertIs(shape["uniqueItems"], True)
+        with patch("pvsyst_auto.surface.mcp_server.version", side_effect=PackageNotFoundError):
+            self.assertEqual(create_server(self.operations).version, "0.0.0-dev")
 
-    def assert_closed_objects(self, node):
-        if isinstance(node, dict):
-            if node.get("type") == "object":
-                self.assertIs(node["additionalProperties"], False)
-            for child in node.values():
-                self.assert_closed_objects(child)
-        elif isinstance(node, list):
-            for child in node:
-                self.assert_closed_objects(child)
+    async def test_direct_engineering_scenarios(self):
+        """Gate B covers a roof, a tilt comparison, component sourcing and tariff-only pricing."""
+        roof = dict(family="ci_roof", site="Mesa.SIT", weather="weather.csv", module="M580", inverter="I50",
+                    geometry={"width_m": 40, "depth_m": 30, "tilt_deg": 10}, target_kwp=60)
+        options = [{"name": f"south-{tilt}", "design": {"geometry": {"tilt_deg": tilt}}} for tilt in (10, 15)]
+        plate = dict(model="M580", manufacturer="Example", pmax_w=580, voc_v=51.5, isc_a=14.1,
+                     vmp_v=43.3, imp_a=13.4, length_m=2.278, width_m=1.134)
+        origins = dict(facts=["weather.csv"], assumptions=["tilt 10°"], defaults=["mismatch 2%"])
+        risks = ["Check roof bearing capacity"]
+        scenarios = (
+            ("pv_design", self.service.design, {"design": roof}, {"preview_only": False}),
+            ("pv_compare", self.service.compare, dict(base=roof, candidates=options),
+             dict(objective="energy", preview_only=False)),
+            ("pv_catalog", self.service.catalog, dict(kind="modules", query="580"),
+             dict(source="all", limit=50, offset=0)),
+            ("pv_component", self.service.component, dict(action="create", kind="PAN", nameplate=plate), {}),
+            ("pv_price", self.service.reprice, dict(run_id="south-10", pricing={"export_rate": 0.42}), {}),
+        )
+        async with Client(create_server(self.operations)) as client:
+            for name, method, request, defaults in scenarios:
+                with self.subTest(tool=name):
+                    method.return_value = dict(status="ok", provenance=origins, unverified_items=risks,
+                                               internal_sha256="a" * 64, notes=["ref=" + "B" * 64])
+                    result = await client.call_tool(name, request)
+                    expected = dict(request, **defaults)
+                    if name == "pv_compare":
+                        expected["candidates"] = tuple(options)
+                    method.assert_called_once_with(self.root, **expected)
+                    self.assertFalse(result.is_error)
+                    data = result.structured_content
+                    self.assertEqual((data["provenance"], data["unverified_items"]), (origins, risks))
+                    self.assertEqual(json.loads(result.content[0].text), data)
+                    self.assertNotRegex(result.content[0].text, r"[0-9a-fA-F]{64}")
 
-    async def test_sdk_invalid_request_and_runtime_error_return_structured_errors(self):
-        service = Mock()
-        service.invoke.side_effect = RuntimeError("private")
-        async with Client(create_server(service)) as client:
-            invalid = await client.call_tool("pv_execute", {"plan_sha256": "wrong"})
-            self.assertTrue(invalid.is_error)
-            self.assertEqual(invalid.structured_content["status"], "invalid")
-            service.invoke.assert_not_called()
+    async def test_all_bad_fields_and_service_failures_are_actionable(self):
+        self.service.status.side_effect = TimeoutError("Runtime busy at C:\\private folder\\profile\ntrace")
+        async with Client(create_server(self.operations)) as client:
+            bad = await client.call_tool("pv_results", dict(offset=-1, limit=0, unknown=True))
+            self.assertTrue(bad.is_error)
+            self.assertEqual(bad.structured_content["status"], "invalid")
+            self.assertCountEqual([item["field"] for item in bad.structured_content["errors"]],
+                                  ["run_id", "offset", "limit", "unknown"])
+            self.assertFalse(self.service.mock_calls)
             failure = await client.call_tool("pv_status", {})
             self.assertTrue(failure.is_error)
             self.assertEqual(failure.structured_content["status"], "error")
-            self.assertNotIn("private", failure.content[0].text)
-            service.invoke.assert_called_once_with("pv_status")
+            self.assertEqual(failure.structured_content["errors"], [
+                dict(code="TimeoutError", stage="status", field="request", message="Runtime busy at [path]",
+                     retryable=True)])
+            self.service.status.assert_called_once_with(self.root)
+            self.service.inspect_files.return_value = dict(status="error", errors=[
+                dict(code="missing", stage="inspect_files", field="paths.0", message="Missing file at /private/input")])
+            missing = await client.call_tool("pv_inspect", {"paths": ["input"]})
+            item, = missing.structured_content["errors"]
+            self.assertEqual((item["message"], item["retryable"]), ("Missing file at [path]", False))
+
+    def test_invalid_targets_and_ambiguous_candidates_never_dispatch(self):
+        for name, args in (
+            ("pv_results", {}), ("pv_export", dict(study_id="s", run_id="r")),
+            ("pv_component", dict(action="edit", kind="PAN")), ("pv_inspect", {"paths": []}),
+            ("pv_design", {"design": {"target_kwp": -1}}),
+            ("pv_compare", {"candidates": [{"name": "one", "run_id": "r"}]}),
+            ("pv_compare", {"candidates": [{"name": "one"}, {"name": "two", "design": {}, "run_id": "r"}]}),
+        ):
+            with self.subTest(tool=name):
+                self.assertEqual(invoke(self.operations, name, args)["status"], "invalid")
+        self.assertFalse(self.service.mock_calls)
+
+    def test_workspace_rejects_escape_linked_files_and_overwrite(self):
+        workspace = self.operations.workspace
+        workspace.write_study("屋顶-1", "summary.json", b"{}")
+        target = workspace.root / ".pvsyst/studies/屋顶-1/summary.json"
+        with self.assertRaises(FileExistsError):
+            workspace.write_study("屋顶-1", "summary.json", b"changed")
+        self.assertEqual(target.read_bytes(), b"{}")
+        self.assertEqual(list(target.parent.iterdir()), [target])
+        (workspace.root / "link.json").hardlink_to(target)
+        for path in ("../file", "C:/file", "folder/../file", "a:stream", ".pvsyst/file", "nul.txt", "link.json"):
+            with self.subTest(path=path):
+                self.assertEqual(invoke(self.operations, "pv_inspect", dict(paths=[path]))["status"], "invalid")
+        with self.assertRaises(ValueError):
+            workspace.study_path("east/west", "summary.json")
+        self.assertFalse(self.service.mock_calls)
