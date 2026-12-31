@@ -2,6 +2,13 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## [0.230.0]
+
+- **External 3D shading and far horizon**: `pv_design` and `pv_compare` now model external buildings, walls, trees and triangle meshes (`obstacles`), automatic roof parapets (`parapet_height_m`), explicit or DEM-derived far horizons (`horizon`), and optional partition electrical shading (`electrical_shading`).
+- **Mounting, orientation and bifacial**: Support portrait and landscape module layouts with X/Y spacing (`orientation`, `spacing_x_m`, `spacing_y_m`), 2D bifacial rear-side modeling (`bifacial` for fixed sheds and trackers), east-west gable `dome` (`dual_mppt` and `mixed`), and horizontal single-axis `tracking` with `backtracking`.
+- **Heterogeneous multi-model subarrays**: Mix distinct `.PAN` modules, `.OND` inverters, tilts, orientations and shared or independent MPPTs in a single `pv_design` via `subarrays`, while preserving full backward compatibility for single-model requests.
+- **Granular physical losses, SFI channels and IRR/LCOE**: Configure scalar or monthly `albedo` and `soiling`, thermal `u_const`/`u_wind`, `lid_loss`, `module_quality_loss`, physical or target-loss `ac_wiring`, and MV/HV `transformers`. On-demand native SFI channels (`GlobShd`, `ShdElec`, `GlobSlg`, `SlgLoss`, `GlobBak`, `PhiAng`, `PlTilt`, `EACOhmL`, `EMVTrfL`, `EHVTrfL`, `EMVOhmL`, `EHVOhmL`, `GlobHrz`) feed energy diagnostics and AC balance checks. Economic evaluation now reports project `irr_pct` and `lcoe`.
+
 ## [0.220.1]
 
 - Modules created from nameplate data now include the PVsyst incidence angle modifier (`PVObject_IAM=pvIAM`). Choose coated or plain glass, or supply your own curve.

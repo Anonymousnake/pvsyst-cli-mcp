@@ -1,4 +1,4 @@
-# Migrate from v0.109.0 to v0.220.0
+# Migrate from v0.109.0 to v0.230.0
 
 The CLI and MCP server use [one registry of 11 operations](v2-contracts.md). Remove legacy wrappers and client-managed workflow state. Supply ordinary design values, local names or workspace paths. No input requires a content hash. A simulation starts directly unless you request `preview_only=true`.
 

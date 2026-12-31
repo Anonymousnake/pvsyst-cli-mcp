@@ -1,4 +1,4 @@
-# W2 interfaces for v0.220.0
+# W2 interfaces for v0.230.0
 
 ## Public requests and Python dispatch
 
@@ -28,7 +28,7 @@ Only `bootstrap` assembles the runtime. The surface imports no native implementa
 
 `intake.inspect_documents(scope, documents)` reads workspace material into an `Inspection`. Preserve source names, raw document blocks, extraction gaps and conflicts. Typed readers handle tables, component files, site data and metering. Free text alone cannot establish a numeric fact. A blank rating remains missing across adjacent model columns.
 
-`intake.prepare_design(design, ...)` combines a `DirectDesignSpec` with documents, component snapshots and aligned series. `PreparedDesign` conveys inputs, provenance and risks. Use `SiteSpec` for coordinates and local time, `GeometrySpec` for each plane and `WiringSpec` for string assignments. Keep an explicit zero distinct from an absent value. An unverified roof section appears in the risk list. Only unresolved physical requirements need follow-up.
+`intake.prepare_design(design, ...)` combines a `DirectDesignSpec` or `DetailedDesignSpec` with documents, component snapshots and aligned series. `PreparedDesign` conveys inputs, provenance and risks. Use `SiteSpec` for coordinates and local time, `GeometrySpec` and `PlaneMount` for each plane, `DesignFeatures` for 3D obstacles, horizon, bifacial, multi-model `subarrays` and granular physical losses, and `WiringSpec` for string assignments. Keep an explicit zero distinct from an absent value. An unverified roof section appears in the risk list. Only unresolved physical requirements need follow-up.
 
 ## Weather and load
 
@@ -73,6 +73,6 @@ Use metres for polygons and XYZ coordinates and degrees for `tilt_deg` and `azim
 
 ## Decision and delivery
 
-`energy` uses measured grid energy. Evaluate `year1_revenue`, `npv` and `incremental_npv` from the declared price inputs, calendar, costs and reference where relevant. Keep missing or inconsistent channels separate from measured zero. Report ties and incomplete calculations explicitly. A single completed design needs no competing candidate.
+`energy` uses measured grid energy. Evaluate `year1_revenue`, `npv`, `incremental_npv`, `irr_pct` and `lcoe` from the declared price inputs, calendar, costs and reference where relevant. Keep missing or inconsistent channels separate from measured zero. Report ties and incomplete calculations explicitly. A single completed design needs no competing candidate.
 
 Persist studies under `.pvsyst/studies/<study_id>/`. Use ordinary relative paths for source documents, rate files and export destinations. Publish new files atomically and reject accidental replacement. Results page through saved data. Pricing reuses physical intervals. Delivery renders Markdown, CSV, native files or ZIP without starting a simulation. Verification checks archive integrity or recomputes engineering results. Keep internal integrity identifiers out of the public response.
