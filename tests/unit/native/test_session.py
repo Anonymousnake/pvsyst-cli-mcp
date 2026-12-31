@@ -80,25 +80,21 @@ class WorkspaceTests(unittest.TestCase):
         with patch.object(bootstrap, "distribution") as distribution, patch.dict(bootstrap.os.environ, {}, clear=True):
             package = distribution.return_value
             package.locate_file.return_value = bootstrap.__file__
-            select = package.entry_points.select
-            factory = package.factory
             root = Path(bootstrap.__file__).parent
-            for entries, env in (((factory,), {}), ((factory,), {"ProgramFiles": "."}),
-                                 ((factory,), {"PVSYST_CLI": "cli.exe", "ProgramFiles": str(root)}),
-                                 ((), {"ProgramFiles": str(root)}), ((factory, factory), {"ProgramFiles": str(root)})):
-                select.return_value = entries
+            for count, env in ((1, {}), (1, {"ProgramFiles": "."}), (1, {"PVSYST_CLI": "cli.exe", "ProgramFiles": str(root)}),
+                               (0, {"ProgramFiles": str(root)}), (2, {"ProgramFiles": str(root)})):
+                package.entry_points.select.return_value = (package.factory,) * count
                 with patch.dict(bootstrap.os.environ, env):
                     self.assertIsInstance(bootstrap._provider(root), bootstrap.OfflineProvider)
-            factory.load.assert_not_called()
-            select.return_value = (factory,)
+            package.factory.load.assert_not_called()
+            package.entry_points.select.return_value = (package.factory,)
             with patch.dict(bootstrap.os.environ, {"ProgramFiles": str(root)}):
-                self.assertIs(bootstrap._provider(root), factory.load.return_value.return_value)
+                self.assertIs(bootstrap._provider(root), package.factory.load.return_value.return_value)
 
     def test_allowance_changes_preserve_starts_and_recover_only_the_locked_case(self):
         with TemporaryDirectory() as temporary, self.assertLogs("pvsyst_auto.native.receipt"):
-            root = Path(temporary)
-            ini = root / "PVsystCLI.ini"
-            with journal(root / "native-session") as db:
+            ini = Path(temporary) / "PVsystCLI.ini"
+            with journal(ini.parent / "native-session") as db:
                 def reserve(case, budget):
                     return Launch(db, case, budget, case, "plan", "original", "effective")
 
@@ -107,15 +103,17 @@ class WorkspaceTests(unittest.TestCase):
                     first.started()
                     first.failed(TimeoutError())
                     reserve("A", 2).started()
-                with profile_queue(root / "other.ini", 1), self.assertRaisesRegex(ValueError, "matching profile"):
+                with profile_queue(ini.with_name("other.ini"), 1), self.assertRaisesRegex(ValueError, "matching profile"):
                     reserve("A", None)
                 with profile_queue(ini, 1):
-                    reserve("B", 1)
+                    reserve("B", None)
+                    with self.assertRaisesRegex(ValueError, "active reservation"):
+                        reserve("B", None)
                     with self.assertRaisesRegex(ValueError, "exhausted"):
                         reserve("A", 2)
                     self.assertEqual([a.status for a in reserve("A", None).prior], ["timeout", "post_start_failure"])
                 with profile_queue(ini, 1):
-                    self.assertFalse(reserve("B", 1).prior[0].charged)
+                    self.assertFalse(reserve("B", None).prior[0].charged)
 
     def test_layout_and_digest_bind_role_path_and_bytes(self):
         pan = Dependency("PAN", "Demo.PAN", sha256(b"module").hexdigest(), True)
@@ -139,10 +137,9 @@ class WorkspaceTests(unittest.TestCase):
             root = Path(temporary)
             ini = root / "PVsystCLI.ini"
             ini.write_bytes(b"[System]\nDataPath=old\nOther=before\n[Working]\nProject=old\n")
-            with self.assertRaises(TimeoutError):
-                with protect_profile(ini, root):
-                    ini.write_bytes(f"[System]\nDataPath={root}\nOther=after\n[Working]\nProject=temp\n".encode())
-                    raise TimeoutError()
+            with self.assertRaises(TimeoutError), protect_profile(ini, root):
+                ini.write_bytes(f"[System]\nDataPath={root}\nOther=after\n[Working]\nProject=temp\n".encode())
+                raise TimeoutError()
             self.assertEqual(ini.read_bytes(), b"[System]\nDataPath=old\nOther=after\n[Working]\nProject=old\n")
             self.assertFalse(ini.with_suffix(".ini.pending").exists())
 
@@ -150,21 +147,23 @@ class WorkspaceTests(unittest.TestCase):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             ini = root / "PVsystCLI.ini"
-            ini.write_bytes(b"[System]\nDataPath=old\n")
-            with self.assertRaisesRegex(ValueError, "foreign workspace"):
-                with protect_profile(ini, root):
-                    ini.write_bytes(b"[System]\nDataPath=unrelated\n")
+            original = b"[System]\nDataPath=old\n"
+            ini.write_bytes(original)
+            with self.assertRaisesRegex(ValueError, "foreign workspace"), protect_profile(ini, root):
+                ini.write_bytes(b"[System]\nDataPath=unrelated\n")
             pending = ini.with_suffix(".ini.pending")
+            backup = pending.read_bytes()
             with patch("pvsyst_auto.native.windows._cli_running", return_value=True):
                 with self.assertRaisesRegex(ValueError, "is running"), protect_profile(ini, root):
                     self.fail("external process must prevent dispatch")
             with self.assertLogs("pvsyst_auto.native.windows"), protect_profile(ini, root):
-                self.assertEqual(ini.read_bytes(), b"[System]\nDataPath=old\n")
+                self.assertEqual(ini.read_bytes(), original)
             self.assertFalse(pending.exists())
-            pending.write_bytes(b"present\n\0")
-            with self.assertRaisesRegex(ValueError, "damaged"), protect_profile(ini, root):
-                self.fail("damaged backup must prevent dispatch")
-            self.assertEqual(pending.read_bytes(), b"present\n\0")
+            for damaged in (b"", b"present\n", b"present\n\0", backup.replace(b"old", b"bad")):
+                pending.write_bytes(damaged)
+                with self.assertRaisesRegex(ValueError, "damaged"), protect_profile(ini, root):
+                    self.fail("damaged backup must prevent dispatch")
+                self.assertEqual((ini.read_bytes(), pending.read_bytes()), (original, damaged))
 
     def test_first_run_removes_transient_selection_not_new_unrelated_settings(self):
         with TemporaryDirectory() as temporary:

@@ -111,35 +111,46 @@ def _cli_running() -> bool:
         close(handle)
 
 
+def _require_idle():
+    require(not _cli_running(), "PVsystCLI.exe is running. Close it before retrying")
+
+
 @contextmanager
 def profile_queue(path: Path, timeout: float):
     require(not hasattr(_profile, "path"), "nested native profile queue")
     with _profile_lock(path, timeout):
-        require(not _cli_running(), "PVsystCLI.exe is running. Close it before retrying")
+        _require_idle()
         _recover_profile(path)
         _profile.path = path.resolve()
+        _profile.reservations = set()
         try:
             yield
         finally:
-            del _profile.path
+            del _profile.reservations, _profile.path
 
 
-def check_recovery_lock(directory: Path) -> None:
+def track_reservation(launch_id: str) -> None:
+    if hasattr(_profile, "reservations"):
+        _profile.reservations.add(launch_id)
+
+
+def check_recovery_lock(directory: Path, launch_id: str) -> None:
     path = getattr(_profile, "path", None)
     require(path is not None and path.name.casefold() == "pvsystcli.ini"
             and path.parent / "native-session" == directory.resolve(), "pending launch requires the matching profile queue")
-    require(not _cli_running(), "cannot recover launch while PVsystCLI.exe is running")
+    require(launch_id not in _profile.reservations, "active reservation in this profile queue")
+    _require_idle()
 
 
 _SELECTION = {"system": "datapath", "working": "project", "last used": "region", "database": "nb pvmodules|nb inverters",
               "recentworkspaces": r"workspace[0-9]+"}
 
 
-def _settings(data):
+def _settings(data, *, errors="surrogateescape"):
     formats = ((codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be"),
                (codecs.BOM_UTF8, "utf-8"), (b"", "utf-8"))
     bom, encoding = next(pair for pair in formats if data.startswith(pair[0]))
-    text = data[len(bom):].decode(encoding, errors="surrogateescape")
+    text = data[len(bom):].decode(encoding, errors=errors)
     require("\0" not in text, "unsupported profile encoding")
     rows = text.splitlines(keepends=True)
     selected = {}
@@ -203,6 +214,7 @@ def _replace(path, data, expected):
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
+        _require_idle()
         guard_path(path)
         require((read_regular(path) if path.exists() else None) == expected, "profile changed during restore")
         os.replace(temporary, path)
@@ -214,10 +226,16 @@ class ProcessNotStopped(UncertainLaunch):
     """Profile restoration must wait for proof of process-tree exit."""
 
 
+def _profile_backup(original):
+    if original is None:
+        return b"absent\n"
+    return b"present-sha256=" + sha256(original).hexdigest().encode("ascii") + b"\n" + original
+
+
 def verify_profile(path: Path) -> None:
     guard_path(path)
     saved = read_regular(path.with_suffix(".ini.pending"))
-    actual = b"present\n" + read_regular(path) if path.exists() else b"absent\n"
+    actual = _profile_backup(read_regular(path) if path.exists() else None)
     require(actual == saved, "profile changed before process resume")
 
 
@@ -225,13 +243,39 @@ def _restore_profile(path, pending, backup, current, restored):
     require(read_regular(pending) == backup, "profile backup changed during restore")
     if restored != current:
         if restored is None:
+            _require_idle()
             require(read_regular(path) == current, "profile changed during restore")
             path.unlink()
         else:
             _replace(path, restored, current)
     require((read_regular(path) if path.exists() else None) == restored, "cannot verify restored profile")
+    _require_idle()
     require(read_regular(pending) == backup, "profile backup changed during restore")
     pending.unlink()
+
+
+def _backup_contents(backup):
+    if backup == b"absent\n":
+        return None
+    marker, separator, original = backup.partition(b"\n")
+    # Older releases wrote an unchecksummed "present" header.
+    require(separator and (marker == b"present" or _profile_backup(original) == backup),
+            "invalid profile backup marker or checksum")
+    _, rows, _ = _settings(original, errors="strict")
+    section = False
+    has_setting = False
+    for line in map(str.strip, rows):
+        if not line or line.startswith((";", "#")):
+            continue
+        if line.startswith("["):
+            require(line.endswith("]") and line[1:-1].strip() and "]" not in line[1:-1], "invalid profile section")
+            section = True
+        else:
+            key, equals, _ = line.partition("=")
+            require(section and equals and key.strip(), "invalid profile setting")
+            has_setting = True
+    require(has_setting, "empty profile backup")
+    return original
 
 
 def _recover_profile(path):
@@ -241,15 +285,7 @@ def _recover_profile(path):
         return
     try:
         backup = read_regular(pending)
-        if backup == b"absent\n":
-            original = None
-        else:
-            require(backup.startswith(b"present\n"), "invalid profile backup marker")
-            original = backup.removeprefix(b"present\n")
-            _, rows, _ = _settings(original)
-            require(all(not line or line.startswith((";", "#")) or "=" in line
-                        or line.startswith("[") and line.endswith("]") for line in map(str.strip, rows)),
-                    "invalid profile backup contents")
+        original = _backup_contents(backup)
     except (OSError, ValueError) as error:
         raise ValueError("unreadable or damaged pending profile backup preserved for review") from error
     guard_path(path)
@@ -273,7 +309,7 @@ def _protect_selection(path, workspace):
     guard_path(pending)
     original = read_regular(path) if path.exists() else None
     _settings(original or b"")
-    backup = b"absent\n" if original is None else b"present\n" + original
+    backup = _profile_backup(original)
     _replace(pending, backup, None)
     stopped = True
     try:

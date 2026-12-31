@@ -11,7 +11,7 @@ from ..domain import (
     Attempt, NativeExecutionPlan, NativeReceipt, VerificationFinding, fingerprint, require,
 )
 from .materialize import guard_path, inventory
-from .windows import UncertainLaunch, check_recovery_lock
+from .windows import UncertainLaunch, check_recovery_lock, track_reservation
 
 
 @contextmanager
@@ -92,8 +92,8 @@ def _recover_stale(database, case_id):
         require(rows and rows[-1]["launch_id"] == pending["launch_id"]
                 and rows[-1]["status"] in ("reserved", "started"), "pending launch changed during recovery")
         directory = Path(database.execute("PRAGMA database_list").fetchone()["file"]).parent
-        check_recovery_lock(directory)
         row = rows[-1]
+        check_recovery_lock(directory, row["launch_id"])
         status = "post_start_failure" if row["status"] == "started" else "pre_start_failure"
         evidence = fingerprint("recovered_interrupted", row["status"], row["checksum"])
         _transition(database, row, status, evidence)
@@ -150,6 +150,7 @@ class Launch:
         database.execute("INSERT INTO attempts VALUES (NULL, ?, ?, 'reserved', NULL, ?)",
                          (self.launch_id, self.request_id, checksum))
         _advance(database, self.case_id, self.previous, checksum)
+        track_reservation(self.launch_id)
 
     def _current(self):
         rows = _history(self.database, self.case_id)
