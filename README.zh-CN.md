@@ -2,7 +2,7 @@
 
 [English](README.md) · **简体中文** · [从 v0.109.0 迁移](docs/v2/migration-guide.md) · [MIT 许可证](LICENSE)
 
-**V2 (0.211.4)**
+**V2 (0.212.0)**
 
 CLI 和 MCP 共用同一个研究服务，负责结构化资料录入、仿真和复核。[V2 工程约定](docs/v2/v2-contracts.md)说明本版架构，[能力清单](docs/v2/capability-ledger.json)记录验证进度。
 
@@ -25,7 +25,7 @@ Windows x64 的 `cp310-abi3` wheel 包含 Rust 内核。持续集成使用 CPyth
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install ".\pvsyst_cli_mcp-0.211.4-cp310-abi3-win_amd64.whl[pdf]"
+python -m pip install ".\pvsyst_cli_mcp-0.212.0-cp310-abi3-win_amd64.whl[pdf]"
 pvsyst status
 pvsyst catalog --kind components
 pvsyst inspect --action read --sources survey.txt --project campus
