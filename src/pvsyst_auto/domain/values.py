@@ -42,8 +42,6 @@ def logical_name_key(name: str) -> str:
 
 class Value:
     __slots__ = ()
-    # A schema may add a group of defaulted fields. Partial groups remain invalid.
-    wire_defaults = frozenset()
 
     def __post_init__(self) -> None:
         for member in _members(type(self)):
@@ -55,9 +53,6 @@ class Value:
 
     def _check(self) -> None:
         """Validate relationships after strict per-field validation."""
-
-    def _check_wire(self, authenticated: tuple["Value", ...]) -> None:
-        """Check any assertions which require independent host authentication."""
 
 
 def _text(value: str, expected) -> str:
@@ -75,14 +70,14 @@ def _shape(expected):
     return get_origin(expected), get_args(expected)
 
 
-def _variant(args, value, decoding, authenticated):
+def _variant(args, value, decoding):
     for option in args:
         if get_origin(option) is tuple and type(value) is (list if decoding else tuple):
-            return _convert(option, value, decoding, authenticated)
+            return _convert(option, value, decoding)
         if decoding and type(value) is dict and getattr(option, "__name__", None) == value.get("type"):
-            return _convert(option, value, True, authenticated)
+            return _convert(option, value, True)
         if type(value) is option or (get_origin(option) in (Annotated, Literal) and value is not None):
-            return _convert(option, value, decoding, authenticated)
+            return _convert(option, value, decoding)
     if type(value) is int and float in args:
         return _convert(float, value, decoding)
     raise ValueError("unknown variant")
@@ -98,7 +93,7 @@ def finite_number(value: int | float) -> float:
     return number if number else 0.0
 
 
-def _sequence(args, value, decoding, authenticated):
+def _sequence(args, value, decoding):
     require(type(value) is (list if decoding else tuple), "expected immutable sequence")
     if not decoding and len(args) == 2 and args[1] is Ellipsis:
         if args[0] is float:
@@ -106,40 +101,40 @@ def _sequence(args, value, decoding, authenticated):
         if args[0] is int:
             require(all(type(item) is int for item in value), "expected int")
             return value
-    return tuple(_convert(args[0], item, decoding, authenticated) for item in value)
+    if args[-1] is Ellipsis:
+        return tuple(_convert(args[0], item, decoding) for item in value)
+    require(len(args) == len(value), "wrong tuple length")
+    return tuple(_convert(kind, item, decoding) for kind, item in zip(args, value))
 
 
-def _convert(expected, value, decoding: bool, authenticated=()):
+def _convert(expected, value, decoding: bool):
     if decoding and type(value) not in (dict, list):
         return value
     origin, args = _shape(expected)
     if origin in (UnionType, Union):
-        return _variant(args, value, decoding, authenticated)
+        return _variant(args, value, decoding)
     if origin is Literal:
         require(any(type(value) is type(tag) and value == tag for tag in args), "unknown tag")
         return value
     if origin is tuple:
-        return _sequence(args, value, decoding, authenticated)
+        return _sequence(args, value, decoding)
     if origin is Annotated or expected is str:
         require(type(value) is str, "expected text")
         return _text(value, expected)
     if expected is float:
         return finite_number(value)
     if decoding and issubclass(expected, Value):
-        return decode_value(expected, value, authenticated=authenticated)
+        return decode_value(expected, value)
     require(type(value) is expected, f"expected {expected.__name__}")
     return value
 
 
-def decode_value(expected, data, *, authenticated: tuple[Value, ...] = ()):
+def decode_value(expected, data):
     require(type(data) is dict and data.get("type") == expected.__name__, "wrong record tag")
     members = _members(expected)
     names = {"type", *(member.name for member in members)}
-    require(data.keys() == names or data.keys() == names - expected.wire_defaults, "wrong record fields")
-    result = expected(**{m.name: _convert(m.type, data[m.name], True, authenticated)
-                         for m in members if m.name in data})
-    result._check_wire(authenticated)
-    return result
+    require(data.keys() == names, "wrong record fields")
+    return expected(**{m.name: _convert(m.type, data[m.name], True) for m in members})
 
 
 def _tagged(value):
@@ -174,11 +169,10 @@ def fingerprint(namespace: str, *values) -> str:
 
 
 HoldCode = Literal[
-    "missing_identity", "missing_coverage", "incompatible_units", "safety", "grid_authority",
+    "missing_identity", "missing_coverage", "incompatible_units", "safety", "grid_conflict",
     "installed_contradiction", "mandatory_readback", "commercial_gap", "unresolved_conflict",
     "baseline_loss_not_observed", "required_channel_missing", "inconsistent_results",
-    "roof_authority_missing", "sensitivity_only", "recommendation_restricted",
-    "construction_restricted", "quotation_restricted", "commercial_dispute", "limited_replay",
+    "commercial_dispute", "limited_replay",
     "hard_infeasible",
 ]
 
@@ -199,16 +193,9 @@ class Hold(Value):
             require(self.scope == "commercial", "commercial gap outside commercial scope")
         if self.code == "commercial_dispute":
             require(self.scope == "commercial", "commercial dispute outside commercial scope")
-        if self.code == "roof_authority_missing":
-            require(self.scope == "plane", "roof authority requires plane scope")
         minimum = {
-            "sensitivity_only": ("recommend", "construct", "quote"),
-            "recommendation_restricted": ("recommend",),
-            "construction_restricted": ("construct",),
-            "quotation_restricted": ("quote",),
             "commercial_gap": ("quote",),
             "commercial_dispute": ("compare", "recommend", "quote"),
-            "roof_authority_missing": ("launch",),
             "hard_infeasible": ("launch",),
             "baseline_loss_not_observed": ("compare", "recommend"),
             "required_channel_missing": ("compare", "recommend"),

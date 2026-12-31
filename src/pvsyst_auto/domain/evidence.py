@@ -1,7 +1,7 @@
 """Cited observations, field semantics and auditable resolution history."""
 
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from decimal import Decimal
 import json
@@ -11,11 +11,7 @@ import re
 from types import MappingProxyType
 from typing import Literal
 
-from .claims import (
-    AssuranceLevel, BlockDisposition, ExtractionGap, GrantClaim, Instrument, MeterScope,
-    OptionDeltaSpec, RestrictionClaim, ReviewAttestation, SourceBlock, SourceDocument, TariffBand,
-    TypedDiagnostic,
-)
+from .claims import ExtractionGap, MeterScope, SourceDocument, TariffBand, TypedDiagnostic
 from .values import (
     Digest, HoldSet, Purpose, Scope, Use, Value, Version, distinct, finite_number, fingerprint,
     logical_name_key, require,
@@ -24,12 +20,11 @@ from .values import (
 
 Condition = Literal[
     "declared", "installed", "energized", "disconnected", "locked_open", "STC", "operating",
-    "approved", "study_only",
+    "approved",
 ]
-Authority = Literal["manufacturer", "owner", "grid", "installer", "surveyor", "commercial"]
 ConflictCode = Literal[
-    "selectable", "equivalent", "missing_identity", "missing_coverage", "incompatible_units",
-    "safety", "grid_authority", "installed_contradiction", "commercial_dispute", "mandatory_readback",
+    "equivalent", "missing_identity", "missing_coverage", "incompatible_units",
+    "safety", "grid_conflict", "installed_contradiction", "commercial_dispute", "mandatory_readback",
 ]
 
 
@@ -44,8 +39,6 @@ class FieldSpec(Value):
     scopes: tuple[Scope, ...]
     conditions: tuple[Condition, ...]
     tolerance: float
-    authority: Authority
-    conflict_policy: Literal["strict", "selectable"] = "strict"
 
     def _check(self):
         distinct((self.key, *self.aliases), "field aliases")
@@ -71,47 +64,64 @@ def _study_fields():
     project = ("project",)
     commercial = ("commercial",)
     declared = ("declared",)
-    approved = ("approved",)
     return (
-        FieldSpec("candidate", "text", "id", None, None, (), project, approved, 0, "owner"),
-        FieldSpec("start_limit", "count", "count", 0, None, (), project, approved, 0, "owner"),
-        FieldSpec("objective", "text", "id", None, None, (), project, approved, 0, "owner"),
-        FieldSpec("reference_candidate", "text", "id", None, None, (), project, approved, 0, "owner"),
-        FieldSpec("absolute_tolerance", "number", "objective", 0, None, (), project, approved, 0, "owner"),
-        FieldSpec("relative_tolerance", "number", "fraction", 0, 1, (), project, approved, 0, "owner"),
+        FieldSpec("candidate", "text", "id", None, None, (), project, declared, 0),
+        FieldSpec("objective", "text", "id", None, None, (), project, declared, 0),
+        FieldSpec("reference_candidate", "text", "id", None, None, (), project, declared, 0),
+        FieldSpec("absolute_tolerance", "number", "objective", 0, None, (), project, declared, 0),
+        FieldSpec("relative_tolerance", "number", "fraction", 0, 1, (), project, declared, 0),
         FieldSpec("plane_origin", "text", "m", None, None, (), ("plane",),
-                  ("declared", "installed"), 0, "surveyor"),
-        FieldSpec("capital_cost", "number", "currency", 0, None, (), commercial, declared, 0, "commercial"),
-        FieldSpec("incremental_cost", "number", "currency", None, None, (), commercial, declared, 0, "commercial"),
-        FieldSpec("annual_opex", "number", "currency/year", 0, None, (), commercial, declared, 0, "commercial"),
-        FieldSpec("incremental_opex", "number", "currency/year", None, None, (), commercial, declared, 0, "commercial"),
-        FieldSpec("quote_id", "text", "id", None, None, (), commercial, declared, 0, "commercial"),
-        FieldSpec("effective_date", "text", "date", None, None, (), commercial, declared, 0, "commercial"),
-        FieldSpec("currency", "text", "ISO4217", None, None, (), commercial, declared, 0, "commercial"),
-        FieldSpec("offer_status", "text", "state", None, None, (), commercial, declared, 0, "commercial"),
-        FieldSpec("issue_date", "text", "date", None, None, (), commercial, declared, 0, "commercial"),
-        FieldSpec("valid_until", "text", "date", None, None, (), commercial, declared, 0, "commercial"),
-        FieldSpec("valuation_date", "text", "date", None, None, (), commercial, declared, 0, "owner"),
-        FieldSpec("discount_rate", "number", "fraction", 0, None, (), commercial, declared, 0, "owner"),
-        FieldSpec("study_years", "count", "year", 1, 100, (), commercial, declared, 0, "owner"),
-        FieldSpec("degradation", "number", "fraction", 0, 1, (), commercial, declared, 0, "commercial"),
-        FieldSpec("tariff_escalation", "number", "fraction", -1, None, (), commercial, declared, 0, "owner"),
-        FieldSpec("opex_escalation", "number", "fraction", -1, None, (), commercial, declared, 0, "owner"),
-        FieldSpec("controller_limit", "number", "kW", 0, None, (), project, ("installed",), 0, "installer"),
+                  ("declared", "installed"), 0),
+        FieldSpec("capital_cost", "number", "currency", 0, None, (), commercial, declared, 0),
+        FieldSpec("incremental_cost", "number", "currency", None, None, (), commercial, declared, 0),
+        FieldSpec("annual_opex", "number", "currency/year", 0, None, (), commercial, declared, 0),
+        FieldSpec("incremental_opex", "number", "currency/year", None, None, (), commercial, declared, 0),
+        FieldSpec("quote_id", "text", "id", None, None, (), commercial, declared, 0),
+        FieldSpec("effective_date", "text", "date", None, None, (), commercial, declared, 0),
+        FieldSpec("currency", "text", "ISO4217", None, None, (), commercial, declared, 0),
+        FieldSpec("offer_status", "text", "state", None, None, (), commercial, declared, 0),
+        FieldSpec("issue_date", "text", "date", None, None, (), commercial, declared, 0),
+        FieldSpec("valid_until", "text", "date", None, None, (), commercial, declared, 0),
+        FieldSpec("valuation_date", "text", "date", None, None, (), commercial, declared, 0),
+        FieldSpec("discount_rate", "number", "fraction", 0, None, (), commercial, declared, 0),
+        FieldSpec("study_years", "count", "year", 1, 100, (), commercial, declared, 0),
+        FieldSpec("degradation", "number", "fraction", 0, 1, (), commercial, declared, 0),
+        FieldSpec("tariff_escalation", "number", "fraction", -1, None, (), commercial, declared, 0),
+        FieldSpec("opex_escalation", "number", "fraction", -1, None, (), commercial, declared, 0),
+        FieldSpec("controller_limit", "number", "kW", 0, None, (), project, ("installed",), 0),
     )
 
 
-def _certificate_fields():
-    declared = ("declared",)
+def _component_fields():
+    declared = ("declared", "installed")
+    ratings = ("declared",)
     inverter = ("inverter",)
     return (
-        FieldSpec("terminal_current", "number", "A", 0, None, (), inverter, declared, 0, "manufacturer"),
-        FieldSpec("terminal_short_circuit", "number", "A", 0, None, (), inverter, declared, 0, "manufacturer"),
-        FieldSpec("mppt_min_voltage", "number", "V", 0, None, (), inverter, declared, 0, "manufacturer"),
-        FieldSpec("mppt_max_voltage", "number", "V", 0, None, (), inverter, declared, 0, "manufacturer"),
-        FieldSpec("absolute_voltage", "number", "V", 0, None, (), inverter, declared, 0, "manufacturer"),
-        FieldSpec("cell_min_temperature", "number", "degC", -273.15, None, (), ("module",), declared, 0, "manufacturer"),
-        FieldSpec("cell_max_temperature", "number", "degC", -273.15, None, (), ("module",), declared, 0, "manufacturer"),
+        FieldSpec("terminal_current", "number", "A", 0, None, (), inverter, ratings, 0),
+        FieldSpec("terminal_short_circuit", "number", "A", 0, None, (), inverter, ratings, 0),
+        FieldSpec("mppt_min_voltage", "number", "V", 0, None, (), inverter, ratings, 0),
+        FieldSpec("mppt_max_voltage", "number", "V", 0, None, (), inverter, ratings, 0),
+        FieldSpec("absolute_voltage", "number", "V", 0, None, (), inverter, ratings, 0),
+        FieldSpec("cell_min_temperature", "number", "degC", -273.15, None, (), ("module",), ratings, 0),
+        FieldSpec("cell_max_temperature", "number", "degC", -273.15, None, (), ("module",), ratings, 0),
+        FieldSpec("rated_power", "number", "W", 0, None, ("Pmax", "Pmpp"), ("module",),
+                  ("STC",), 0.01),
+        FieldSpec("module_width", "number", "m", 0, None, ("width",), ("module",),
+                  declared, 0),
+        FieldSpec("operating_voltage", "number", "V", 0, None, ("Vmp", "Vmpp"), ("module",),
+                  ("STC", "operating"), 0.01),
+        FieldSpec("open_circuit_voltage", "number", "V", 0, None, ("Voc",), ("module",),
+                  ("STC",), 0.01),
+        FieldSpec("operating_current", "number", "A", 0, None, ("Imp",), ("module", "mppt"),
+                  ("STC", "operating"), 0.01),
+        FieldSpec("short_circuit_current", "number", "A", 0, None, ("Isc",), ("module", "mppt"),
+                  ("STC",), 0.01),
+        FieldSpec("mppt_count", "count", "count", 1, None, ("trackers",), ("inverter",),
+                  declared, 0),
+        FieldSpec("terminal_count", "count", "count", 1, None, ("terminals",), ("inverter", "mppt"),
+                  declared, 0),
+        FieldSpec("equipment", "text", "id", None, None, (), ("module", "inverter"),
+                  declared, 0),
     )
 
 
@@ -121,81 +131,60 @@ def _station_and_survey_fields():
     losses = ("project", "plane")
     conditions = ("declared", "installed")
     return (
-        FieldSpec("latitude", "number", "deg", -90, 90, (), project, conditions, 0, "surveyor"),
-        FieldSpec("longitude", "number", "deg", -180, 180, (), project, conditions, 0, "surveyor"),
-        FieldSpec("elevation_m", "number", "m", -500, 9000, (), project, conditions, 0, "surveyor"),
-        FieldSpec("utc_offset_minutes", "count", "count", -720, 840, (), project, conditions, 0, "surveyor"),
-        FieldSpec("calendar", "text", "id", None, None, (), project, conditions, 0, "surveyor"),
-        FieldSpec("cadence_seconds", "count", "s", 300, 3600, (), project, conditions, 0, "surveyor"),
-        FieldSpec("tilt_deg", "number", "deg", 0, 90, (), plane, conditions, 0, "surveyor"),
-        FieldSpec("azimuth_deg", "number", "deg", -180, 180, (), plane, conditions, 0, "surveyor"),
-        FieldSpec("pitch_m", "number", "m", 0, None, (), plane, conditions, 0, "surveyor"),
-        FieldSpec("wiring_loss", "number", "fraction", 0, 1, (), losses, conditions, 0, "installer"),
-        FieldSpec("mismatch", "number", "fraction", 0, 1, (), losses, conditions, 0, "installer"),
-        FieldSpec("dxf_ring", "text", "m", None, None, (), plane, conditions, 0, "surveyor"),
-        FieldSpec("roof_footprint", "text", "m", None, None, (), plane, conditions, 0, "surveyor"),
+        FieldSpec("latitude", "number", "deg", -90, 90, (), project, conditions, 0),
+        FieldSpec("longitude", "number", "deg", -180, 180, (), project, conditions, 0),
+        FieldSpec("elevation_m", "number", "m", -500, 9000, (), project, conditions, 0),
+        FieldSpec("utc_offset_minutes", "count", "count", -720, 840, (), project, conditions, 0),
+        FieldSpec("calendar", "text", "id", None, None, (), project, conditions, 0),
+        FieldSpec("cadence_seconds", "count", "s", 300, 3600, (), project, conditions, 0),
+        FieldSpec("tilt_deg", "number", "deg", 0, 90, (), plane, conditions, 0),
+        FieldSpec("azimuth_deg", "number", "deg", -180, 180, (), plane, conditions, 0),
+        FieldSpec("pitch_m", "number", "m", 0, None, (), plane, conditions, 0),
+        FieldSpec("wiring_loss", "number", "fraction", 0, 1, (), losses, conditions, 0),
+        FieldSpec("mismatch", "number", "fraction", 0, 1, (), losses, conditions, 0),
+        FieldSpec("dxf_ring", "text", "m", None, None, (), plane, conditions, 0),
+        FieldSpec("roof_footprint", "text", "m", None, None, (), plane, conditions, 0),
     )
 
 
-def _registry():
+def _registry(components):
     declared = ("declared", "installed")
     project = ("project",)
     specs = (
         *_study_fields(),
-        *_certificate_fields(),
+        *components,
         *_station_and_survey_fields(),
-        FieldSpec("rated_power", "number", "W", 0, None, ("Pmax", "Pmpp"), ("module",),
-                  ("STC",), 0.01, "manufacturer"),
-        FieldSpec("module_width", "number", "m", 0, None, ("width",), ("module",),
-                  declared, 0, "manufacturer"),
-        FieldSpec("operating_voltage", "number", "V", 0, None, ("Vmp", "Vmpp"), ("module",),
-                  ("STC", "operating"), 0.01, "manufacturer"),
-        FieldSpec("open_circuit_voltage", "number", "V", 0, None, ("Voc",), ("module",),
-                  ("STC",), 0.01, "manufacturer"),
-        FieldSpec("operating_current", "number", "A", 0, None, ("Imp",), ("module", "mppt"),
-                  ("STC", "operating"), 0.01, "manufacturer"),
-        FieldSpec("short_circuit_current", "number", "A", 0, None, ("Isc",), ("module", "mppt"),
-                  ("STC",), 0.01, "manufacturer"),
-        FieldSpec("mppt_count", "count", "count", 1, None, ("trackers",), ("inverter",),
-                  declared, 0, "manufacturer"),
-        FieldSpec("terminal_count", "count", "count", 1, None, ("terminals",), ("inverter", "mppt"),
-                  declared, 0, "manufacturer"),
         FieldSpec("approved_capacity", "number", "kW", 0, None, ("approved_kw",), project,
-                  ("approved",), 0, "grid"),
+                  ("declared", "approved"), 0),
         FieldSpec("export_limit", "number", "kW", 0, None, ("export_kw",), project,
-                  ("approved",), 0, "grid"),
+                  ("declared", "approved"), 0),
         FieldSpec("local_quantity", "count", "count", 1, None, ("modules_per_string",),
-                  ("string", "plane", "mppt"), declared, 0, "installer"),
+                  ("string", "plane", "mppt"), declared, 0),
         FieldSpec("total_quantity", "count", "count", 1, None, ("total_modules",), project,
-                  declared, 0, "installer"),
-        FieldSpec("site", "text", "id", None, None, (), project, declared, 0, "owner"),
-        FieldSpec("weather_file", "text", "id", None, None, (), project, declared, 0, "owner"),
-        FieldSpec("equipment", "text", "id", None, None, (), ("module", "inverter"),
-                  declared, 0, "manufacturer"),
-        FieldSpec("geometry", "text", "id", None, None, (), ("plane",), declared, 0, "surveyor", "selectable"),
-        FieldSpec("roof_section", "text", "id", None, None, (), ("plane",), declared, 0, "surveyor"),
-        FieldSpec("study_only_authority", "text", "id", None, None, (), ("plane",),
-                  ("study_only",), 0, "owner"),
+                  declared, 0),
+        FieldSpec("site", "text", "id", None, None, (), project, declared, 0),
+        FieldSpec("weather_file", "text", "id", None, None, (), project, declared, 0),
+        FieldSpec("geometry", "text", "id", None, None, (), ("plane",), declared, 0),
+        FieldSpec("roof_section", "text", "id", None, None, (), ("plane",), declared, 0),
         FieldSpec("installed_wiring", "text", "id", None, None, (), project,
-                  ("installed", "energized", "disconnected", "locked_open"), 0, "installer"),
+                  ("installed", "energized", "disconnected", "locked_open"), 0),
         FieldSpec("string_state", "text", "state", None, None, (), ("string",),
-                  ("declared",), 0, "installer"),
-        FieldSpec("authorization", "text", "id", None, None, (), project, ("approved",), 0, "owner"),
-        FieldSpec("zero_loss_comparison_basis", "text", "id", None, None, (), project,
-                  ("approved",), 0, "owner"),
+                  ("declared",), 0),
         FieldSpec("tariff", "number", "currency/kWh", None, None, (), ("commercial",),
-                  ("declared",), 0, "commercial", "selectable"),
+                  ("declared",), 0),
         FieldSpec("settlement_boundary", "text", "channel", None, None, (), ("commercial",),
-                  ("declared",), 0, "commercial"),
+                  ("declared",), 0),
         FieldSpec("settlement_deduction", "text", "term", None, None,
                   ("deduction_inclusion", "settlement_inclusion"), ("commercial",),
-                  ("declared",), 0, "commercial"),
+                  ("declared",), 0),
     )
     distinct((name for spec in specs for name in (spec.key, *spec.aliases)), "registry key")
     return MappingProxyType({spec.key: spec for spec in specs})
 
 
-FIELD_SPECS = _registry()
+_COMPONENTS = _component_fields()
+COMPONENT_RATING_FIELDS: frozenset[str] = frozenset(spec.key for spec in _COMPONENTS)
+FIELD_SPECS = _registry(_COMPONENTS)
 SETTLEMENT_FIELDS = ("settlement_boundary", "settlement_deduction")
 ISOLATED = ("disconnected", "locked_open")
 
@@ -281,7 +270,7 @@ class CandidateFact(Value):
         if self.field == "settlement_boundary":
             require(self.normalized in ("E_Grid", "EOutInv"), "invalid settlement boundary")
         if self.field == "objective":
-            require(self.normalized in ("E_Grid", "year1_revenue", "incremental_npv"), "unknown objective")
+            require(self.normalized in ("E_Grid", "year1_revenue", "npv", "incremental_npv"), "unknown objective")
         if self.field == "currency":
             require(re.fullmatch("[A-Z]{3}", self.normalized), "expected three-letter currency")
         if self.field == "offer_status":
@@ -308,6 +297,8 @@ class CandidateFact(Value):
         axis = self.model_column
         if self.field in SETTLEMENT_FIELDS:
             axis = _settlement_axes(axis)
+        elif self.field == "dxf_ring":
+            axis = self.source_id, self.locator
         elif self.field == "installed_wiring":
             endpoint = self.endpoint
             axis = endpoint[0] if endpoint else None
@@ -341,7 +332,7 @@ class ConflictRecord(Value):
         distinct(self.affected_actions, "affected actions")
         object.__setattr__(self, "candidate_ids", tuple(sorted(self.candidate_ids)))
         object.__setattr__(self, "affected_actions", tuple(sorted(self.affected_actions)))
-        if self.code in ("selectable", "equivalent"):
+        if self.code == "equivalent":
             require(len(self.candidate_ids) >= 2, "no alternatives")
 
 
@@ -381,7 +372,7 @@ class GridInterval(Value):
         distinct(self.fact_ids, "interval evidence")
 
 
-def _legacy_limits(facts):
+def _fact_limits(facts):
     for fact in facts:
         if fact.field in ("approved_capacity", "export_limit", "controller_limit"):
             point, start, end, direction = meter_scope(fact)
@@ -440,7 +431,7 @@ def _grid_intervals(rows, *, uncovered):
 
 
 def uncovered_controller_intervals(limits: Iterable[GridLimit]) -> tuple[GridInterval, ...]:
-    """Return every interval where controllers lack an applicable permit."""
+    """Return every interval where controllers lack an export setpoint."""
     rows = ((item.meter.meter_id, item) for item in limits)
     return tuple(interval for _, interval in _grid_intervals(rows, uncovered=True))
 
@@ -452,36 +443,22 @@ def conflicting_grid_intervals(limits: Iterable[GridLimit]) -> tuple[GridInterva
 
 
 def unbound_controllers(facts: Iterable[CandidateFact]) -> Iterator[str]:
-    gaps = _grid_intervals(_legacy_limits(facts), uncovered=True)
+    gaps = _grid_intervals(_fact_limits(facts), uncovered=True)
     yield from sorted({fact_id for _, gap in gaps for fact_id in gap.fact_ids})
 
 
 def grid_conflicts(facts: Iterable[CandidateFact]) -> Iterator[ConflictRecord]:
-    """Preserve each distinct conflict set, including subsets after a permit expires."""
+    """Preserve each distinct conflict set, including subsets across meter periods."""
     seen = set()
-    for capacity, interval in _grid_intervals(_legacy_limits(facts), uncovered=False):
+    for capacity, interval in _grid_intervals(_fact_limits(facts), uncovered=False):
         ids = interval.fact_ids
         if ids in seen:
             continue
         seen.add(ids)
-        remedy = "Provide a single applicable utility capacity approval" if capacity else (
-            "Reconcile the utility export approval and all commissioned controller settings at "
-            + interval.meter.meter_id)
-        yield ConflictRecord(fingerprint("intake.grid_authority", ids), "grid_authority", ids,
-                             ("launch", "compare", "recommend", "construct", "quote"),
-                             remedy + " for " + interval.project_id
-                             + ". Cite the effective period and any signed supersession.")
-
-
-@dataclass(frozen=True, slots=True)
-class EvidenceChoice(Value):
-    decision_id: str
-    conflict_id: str
-    candidate_id: str
-    scope: Scope
-    authority_id: str
-    rationale: str
-    supersedes: str | None = None
+        subject = "capacity" if capacity else "export and controller settings"
+        remedy = f"Reconcile {subject} at {interval.meter.meter_id} for {interval.project_id}."
+        yield ConflictRecord(fingerprint("intake.grid_conflict", ids), "grid_conflict", ids,
+                             ("launch", "compare", "recommend", "construct", "quote"), remedy)
 
 
 @dataclass(frozen=True, slots=True)
@@ -496,37 +473,21 @@ class Derivation(Value):
 
 @dataclass(frozen=True, slots=True)
 class EvidenceLedger(Value):
-    wire_defaults = frozenset((
-        "assurance_level", "blocks", "grants", "restrictions", "deltas", "dispositions", "reviews",
-        "extraction_gaps", "typed_diagnostics", "documents", "instruments", "tariffs",
-    ))
-
     sources: tuple[Source, ...]
     facts: tuple[CandidateFact, ...]
     purpose: Purpose
     scope: str
-    authority_ids: tuple[str, ...]
     resolved_ids: tuple[str, ...]
-    conflicts: tuple[ConflictRecord, ...]
-    choices: tuple[EvidenceChoice, ...]
-    derivations: tuple[Derivation, ...]
-    gaps: tuple[str, ...]
-    diagnostics: tuple[str, ...]
     holds: HoldSet
-    rules_version: Version = "1.0.0"
-    assurance_level: AssuranceLevel = "machine_structured"
-    blocks: tuple[SourceBlock, ...] = ()
-    grants: tuple[GrantClaim, ...] = ()
-    restrictions: tuple[RestrictionClaim, ...] = ()
-    deltas: tuple[OptionDeltaSpec, ...] = ()
-    dispositions: tuple[BlockDisposition, ...] = ()
-    reviews: tuple[ReviewAttestation, ...] = ()
+    conflicts: tuple[ConflictRecord, ...] = ()
+    derivations: tuple[Derivation, ...] = ()
+    gaps: tuple[str, ...] = ()
+    diagnostics: tuple[str, ...] = ()
     extraction_gaps: tuple[ExtractionGap, ...] = ()
     typed_diagnostics: tuple[TypedDiagnostic, ...] = ()
     documents: tuple[SourceDocument, ...] = ()
-    instruments: tuple[Instrument, ...] = ()
     tariffs: tuple[TariffBand, ...] = ()
-    schema_version: Literal[1] = field(default=1, kw_only=True)
+    schema_version: Literal[2] = field(default=2, kw_only=True)
 
     def _check(self):
         require(self.sources, "missing sources")
@@ -534,48 +495,33 @@ class EvidenceLedger(Value):
         sources = {(item.source_id, item.revision) for item in self.sources}
         for name, key in (("facts", "fact_id"), ("derivations", "fact_id"), ("conflicts", "conflict_id")):
             object.__setattr__(self, name, tuple(sorted(getattr(self, name), key=attrgetter(key))))
-        for name in ("authority_ids", "resolved_ids", "gaps"):
+        for name in ("resolved_ids", "gaps"):
             object.__setattr__(self, name, tuple(sorted(getattr(self, name))))
         distinct((fact.fact_id for fact in self.facts), "facts", required=False)
-        distinct(self.authority_ids, "authority", required=False)
         distinct(self.resolved_ids, "resolved facts", required=False)
         distinct(self.gaps, "gaps", required=False)
         facts = {fact.fact_id: fact for fact in self.facts}
         require(all((fact.source_id, fact.revision) in sources for fact in self.facts), "stale source")
         require(set(self.resolved_ids) <= facts.keys(), "unknown resolution")
-        for citation in self.authority_ids:
-            self.cite(citation, "authorization", "study_only_authority", "zero_loss_comparison_basis")
         for gap in self.gaps:
             spec = FIELD_SPECS.get(gap)
             require(any(hold.subject == gap and (spec is None or hold.scope in spec.scopes)
                         for hold in self.holds.holds), "unrestricted gap")
-        self._check_sources(sources)
-        self._check_claims()
-        self._check_reviews()
+        self._check_sources()
         self._check_diagnostics()
-        self._check_grid(facts)
+        require(not any(grid_conflicts(facts[key] for key in self.resolved_ids)), "conflicting grid limits")
         self._check_dependencies(facts)
-        self._check_choices(facts)
+        distinct((item.conflict_id for item in self.conflicts), "conflicts", required=False)
+        for conflict in self.conflicts:
+            self._check_conflict(conflict, facts)
         self._check_resolutions(facts)
 
-    def _check_grid(self, facts):
-        resolved = tuple(facts[key] for key in self.resolved_ids
-                         if facts[key].field in ("approved_capacity", "export_limit", "controller_limit"))
-        require(not any(grid_conflicts(resolved)), "conflicting grid limits cannot be resolved")
-        for controller in unbound_controllers(resolved):
-            require(any(hold.code == "grid_authority" and hold.scope == "project"
-                        and controller in hold.evidence_ids and "launch" in hold.prohibited_uses
-                        for hold in self.holds.holds), "uncovered controller requires grid authority hold")
-
-    def _check_sources(self, sources):
+    def _check_sources(self):
         manifest = {(s.source_id, s.revision): s.sha256 for s in self.sources}
         distinct((doc.logical_id.casefold() for doc in self.documents), "logical IDs", required=False)
         distinct((logical_name_key(doc.display_name) for doc in self.documents), "display names", required=False)
         for doc in self.documents:
             require(manifest.get((doc.logical_id, doc.revision)) == doc.sha256, "stale source document")
-        distinct((b.block_id for b in self.blocks), "block IDs", required=False)
-        for block in self.blocks:
-            require((block.source_id, block.revision) in sources, "unknown block source")
 
     def _check_diagnostics(self):
         if has_incompatible_units(self.typed_diagnostics) or has_incompatible_units(self.diagnostics):
@@ -590,88 +536,9 @@ class EvidenceLedger(Value):
             require(set(item.source_ids) <= source_ids, "unknown diagnostic source")
             require(all(self.holds.prohibits(use) for use in item.prohibited_uses), "unrestricted diagnostic")
 
-    def _check_claims(self):
-        distinct((i.instrument_id for i in self.instruments), "instrument IDs", required=False)
-        distinct((c.claim_id for c in self.grants + self.restrictions), "claim IDs", required=False)
-        distinct((d.delta_id for d in self.deltas), "delta IDs", required=False)
-        self._check_history(self.grants, attrgetter("project_id", "purpose"))
-        self._check_history(self.restrictions, attrgetter("subject", "scope", "candidate_id"))
-        blocks = {block.block_id: block for block in self.blocks}
-        for item in self.instruments + self.grants + self.restrictions + self.deltas:
-            for anchor in item.anchors:
-                block = self._cited_block(blocks, anchor)
-                require(anchor.source_id == block.source_id, "wrong anchor source")
-                if anchor.whole_block:
-                    require((anchor.start_utf8, anchor.end_utf8, anchor.quote_sha256) ==
-                            (block.start_utf8, block.end_utf8, block.content_sha256), "wrong whole block")
-        for disposition in self.dispositions:
-            self._cited_block(blocks, disposition)
-        for claim in self.active_restrictions:
-            require(all(self.holds.prohibits(use) for use in claim.prohibited_uses),
-                    "unrestricted prohibition")
-
-    @staticmethod
-    def _cited_block(blocks, span):
-        block = blocks.get(span.block_id)
-        require(block and block.start_utf8 <= span.start_utf8 < span.end_utf8 <= block.end_utf8,
-                "invalid block reference")
-        return block
-
-    @staticmethod
-    def _check_history(claims, context):
-        # A successor must cite a retained, still current predecessor in the same scope.
-        current = {}
-        for item in claims:
-            if item.supersedes is not None:
-                prior = current.pop(item.supersedes, None)
-                require(prior and context(prior) == context(item), "invalid claim supersession")
-            current[item.claim_id] = item
-
-    @property
-    def active_grants(self) -> tuple[GrantClaim, ...]:
-        replaced = {item.supersedes for item in self.grants}
-        return tuple(item for item in self.grants if item.claim_id not in replaced)
-
-    @property
-    def active_restrictions(self) -> tuple[RestrictionClaim, ...]:
-        replaced = {item.supersedes for item in self.restrictions}
-        return tuple(item for item in self.restrictions if item.claim_id not in replaced)
-
     @property
     def bundle_id(self) -> Digest:
-        return fingerprint("source-bundle", self.sources, self.documents, self.blocks, self.extraction_gaps)
-
-    @property
-    def claim_set_sha256(self) -> Digest:
-        """Bind the review target independently of the attestations that cite it."""
-        return fingerprint("claim-set", self.bundle_id, self.sources, self.facts, self.derivations,
-                           self.diagnostics, self.typed_diagnostics, self.purpose, self.scope, self.authority_ids,
-                           self.resolved_ids, self.conflicts, self.choices, self.gaps, self.holds,
-                           self.rules_version, self.instruments, self.grants, self.restrictions,
-                           self.deltas, self.tariffs)
-
-    @property
-    def disposition_sha256(self) -> Digest:
-        return fingerprint("block-dispositions", self.dispositions)
-
-    def _check_reviews(self):
-        distinct((review.review_id for review in self.reviews), "review IDs", required=False)
-        if self.reviews:
-            target = self.bundle_id, self.claim_set_sha256, self.disposition_sha256
-            for item in self.reviews:
-                require((item.bundle_id, item.claim_set_sha256, item.disposition_sha256) == target,
-                        "wrong review target")
-        if self.assurance_level == "independently_reviewed":
-            require(self.trusted_uses, "independent review required")
-
-    @property
-    def trusted_uses(self) -> frozenset[Use]:
-        agreed = set()
-        disputed = set()
-        for item in self.reviews:
-            if item.trusted:
-                (agreed if item.verdict == "agree" else disputed).update(item.reviewed_uses)
-        return frozenset(agreed - disputed)
+        return fingerprint("source-bundle", self.sources, self.documents, self.extraction_gaps)
 
     def _check_dependencies(self, facts):
         distinct((link.fact_id for link in self.derivations), "derived facts", required=False)
@@ -688,32 +555,12 @@ class EvidenceLedger(Value):
                 known.add(key)
                 del pending[key]
 
-    def _check_choices(self, facts):
-        distinct((item.conflict_id for item in self.conflicts), "conflicts", required=False)
-        distinct((choice.decision_id for choice in self.choices), "decisions", required=False)
-        conflicts = {item.conflict_id: item for item in self.conflicts}
-        latest = {}
-        for choice in self.choices:
-            conflict = conflicts.get(choice.conflict_id)
-            require(conflict and conflict.code == "selectable", "non-waivable conflict")
-            require(choice.candidate_id in conflict.candidate_ids and choice.candidate_id in facts,
-                    "ineligible candidate")
-            require(choice.scope == facts[choice.candidate_id].scope, "wrong choice scope")
-            require(choice.authority_id in self.authority_ids, "uncited authority")
-            require(self.cite(choice.authority_id, "authorization").applicability == self.scope,
-                    "choice authority outside scope")
-            prior = latest.get(choice.conflict_id)
-            require(choice.supersedes == (prior.decision_id if prior else None), "broken supersession")
-            latest[choice.conflict_id] = choice
-        for conflict in self.conflicts:
-            self._check_conflict(conflict, latest.get(conflict.conflict_id), facts)
-
-    def _check_conflict(self, conflict, choice, facts):
+    def _check_conflict(self, conflict, facts):
         ids = set(conflict.candidate_ids)
         require(ids <= facts.keys(), "unknown conflict fact")
         resolved = ids.intersection(self.resolved_ids)
         group = tuple(facts[key] for key in conflict.candidate_ids)
-        if conflict.code in ("selectable", "equivalent", "commercial_dispute"):
+        if conflict.code in ("equivalent", "commercial_dispute"):
             require(len({item.context for item in group}) == 1, "different field contexts")
         if conflict.code == "commercial_dispute":
             require(group[0].field in SETTLEMENT_FIELDS and not equivalent(group), "invalid settlement dispute")
@@ -722,19 +569,8 @@ class EvidenceLedger(Value):
         if conflict.code == "equivalent":
             require(resolved == ids and equivalent(group), "lost or unequal citations")
             return
-        if conflict.code == "selectable":
-            spec = FIELD_SPECS[group[0].field]
-            require(spec.conflict_policy == "selectable" and group[0].condition != "installed",
-                    "not an arbitrable field")
-            require(not equivalent(group), "preserve equivalent citations")
-        if choice:
-            selected = facts[choice.candidate_id]
-            equivalents = {item.fact_id for item in group if equivalent((selected, item))}
-            require(resolved == equivalents, "choice disagrees with equivalent citations")
-            return
         require(not resolved, "unresolved conflict")
-        code = "unresolved_conflict" if conflict.code == "selectable" else conflict.code
-        self._require_conflict_holds(code, conflict, group)
+        self._require_conflict_holds(conflict.code, conflict, group)
 
     def _require_conflict_holds(self, code, conflict, group):
         required = set(conflict.affected_actions)
@@ -776,17 +612,21 @@ class EvidenceLedger(Value):
 
     @property
     def evidence_id(self) -> str:
-        inputs = (self.schema_version, self.sources, self.facts, self.derivations, self.diagnostics)
-        bindings = (self.typed_diagnostics, self.instruments, self.grants, self.restrictions,
-                    self.deltas, self.tariffs, self.dispositions, self.reviews)
-        if self.assurance_level == "machine_structured" and not any((
-                self.documents, self.blocks, self.extraction_gaps, *bindings)):
-            return fingerprint("evidence", *inputs)
-        return fingerprint("evidence", *inputs, self.bundle_id, *bindings, self.assurance_level)
+        return fingerprint("evidence", self.schema_version, self.bundle_id, self.facts, self.derivations,
+                           self.diagnostics, self.typed_diagnostics, self.tariffs)
 
     @property
     def ledger_id(self) -> str:
         return fingerprint("ledger", self)
+
+
+def with_derived_facts(ledger: EvidenceLedger, facts: tuple[CandidateFact, ...],
+                       derivations: tuple[Derivation, ...]) -> EvidenceLedger:
+    """Append resolved derived observations with one dependency record per new fact."""
+    ids = tuple(fact.fact_id for fact in facts)
+    require(set(ids) == {link.fact_id for link in derivations}, "missing or unrelated derivation")
+    return replace(ledger, facts=ledger.facts + facts, resolved_ids=ledger.resolved_ids + ids,
+                   derivations=ledger.derivations + derivations)
 
 
 def equivalent(group):

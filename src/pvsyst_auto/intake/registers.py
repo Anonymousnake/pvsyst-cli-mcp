@@ -1,4 +1,4 @@
-"""Decode exact UTF-8 circuit and conductor registers without assigning installation status."""
+"""Decode UTF-8 circuit and conductor registers without assigning installation status."""
 
 from dataclasses import dataclass
 from hashlib import sha256
@@ -32,6 +32,7 @@ class CircuitRow:
     locator: str
     assignment: domain.StringAssignment
     conductor: Conductor | None = None
+    terminal: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,16 +56,28 @@ def _register(data, required, optional=()):
     rows = extract_table_rows(data.decode('utf-8'))
     require(len(rows) > 1, 'missing_register_rows')
     headers = rows[0]
-    names = tuple('area_mm2' if cell.raw == 'area_mm²' else cell.raw for cell in headers)
-    require(len(names) == len(set(names)) and set(required) <= set(names), 'ambiguous_headers')
-    require(set(names) <= set(required) | set(optional), 'unknown_register_column')
+    names = tuple('area_mm2' if cell.raw.strip() == 'area_mm²' else cell.raw.strip() for cell in headers)
+    keys = set(names)
+    require(len(names) == len(keys) and set(required) <= keys, 'ambiguous_headers')
     if required == _CIRCUIT:
-        require(names[:len(required)] == required, 'expected_explicit_circuit_header')
-        require(len(names) == len(required) or _CONDUCTOR <= set(names), 'incomplete_conductor')
+        require('state' not in keys, 'unsupported_circuit_state')
+        if keys & (_CONDUCTOR | {'cable_id'}):
+            require(_CONDUCTOR <= keys, 'incomplete_conductor')
+    selected = set(required) | set(optional)
     for row in rows[1:]:
         require(len(row) == len(headers), f'incomplete_row at {row[0].locator}')
         yield {name: cited(Token(cell.raw, cell.locator), Token(head.raw, head.locator))
-               for name, cell, head in zip(names, row, headers)}
+               for name, cell, head in zip(names, row, headers) if name in selected}
+
+
+def register_format(text):
+    """Identify registers in tables with reordered or additional columns."""
+    names = {cell.raw.strip().replace('area_mm²', 'area_mm2') for cell in extract_table_rows(text)[0]}
+    if set(_CIRCUIT) <= names:
+        return 'register'
+    if set(_LEAD) <= names:
+        return 'leads'
+    return None
 
 
 def _identifier(value):
@@ -98,7 +111,8 @@ def _circuit(row, source_id, revision, digest):
     require(model and model.isprintable() and model == model.strip(), 'invalid_module_model')
     assignment = domain.StringAssignment(_identifier(run), _identifier(plane), model, _positive_int(count),
                                          _identifier(inverter), _positive_int(tracker))
-    return CircuitRow(source_id, revision, digest, cited(*row.values()).locator, assignment, conductor)
+    terminal = _identifier(row['terminal'].text) if 'terminal' in row else None
+    return CircuitRow(source_id, revision, digest, cited(*row.values()).locator, assignment, conductor, terminal)
 
 
 def extract_circuit_register(data: bytes, *, source_id: str,
@@ -114,8 +128,11 @@ def extract_circuit_register(data: bytes, *, source_id: str,
             'invalid_revision')
     require(type(data) is bytes, 'expected_register_bytes')
     digest = sha256(data).hexdigest()
-    register = _register(data, _CIRCUIT, _CONDUCTOR | {'cable_id'})
+    register = _register(data, _CIRCUIT, _CONDUCTOR | {'cable_id', 'terminal'})
     rows = tuple(_circuit(row, source_id, revision, digest) for row in register)
+    sockets = [domain.Socket(row.assignment.inverter_id, row.assignment.mppt, row.terminal)
+               for row in rows if row.terminal is not None]
+    require(len(sockets) == len(set(sockets)), 'duplicate_termination')
     topology = domain.Topology(f'{source_id}:{revision}', tuple(row.assignment for row in rows))
     return topology, rows
 

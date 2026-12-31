@@ -171,10 +171,6 @@ class Attempt(Value):
     status: Literal["pre_start_failure", "post_start_failure", "timeout", "success"]
     journal_sha256: Digest
 
-    @property
-    def charged(self) -> bool:
-        return self.status != "pre_start_failure"
-
 
 @dataclass(frozen=True, slots=True)
 class SavedModel(Value):
@@ -208,7 +204,7 @@ class NativeReceipt(Value):
     readback: IntervalReadback
     findings: tuple[VerificationFinding, ...]
     holds: HoldSet
-    schema_version: Literal[1] = field(default=1, kw_only=True)
+    schema_version: Literal[2] = field(default=2, kw_only=True)
 
     def _check(self):
         self.holds.includes(self.execution.model.holds)
