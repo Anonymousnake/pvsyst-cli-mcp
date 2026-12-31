@@ -563,6 +563,8 @@ class StudyService:
         domain.require(not comparison or len(names) >= 2, "provide all signed comparison options")
         inclusive = budget + parent_charges(parent) if comparison else budget
         check_budget(packet, inclusive)
+        if inclusive > parent_charges(parent):
+            check_launch_authority(packet, purpose, names or ("field",), inclusive)
         loss, basis = loss_terms(packet, authority_id, parent, purpose=purpose)
         inventory = self.component_inventory(packet)
         choices = tuple((name, self._pair(packet, inventory, name, purpose=purpose)) for name in names or (None,))

@@ -450,9 +450,11 @@ class ReconstructionTests(unittest.TestCase):
             bind_submission(read, bad)
 
     def test_compare_only_grant_blocks_launch_planning(self):
-        bound = plant.bound_inspection("P", plant.documents(), granted_uses=("compare",))
+        sub = submission()
+        sub["claims"][0]["body"]["uses"] = ["compare"]
+        bound = bind_submission(packet(), sub)
         with self.assertRaisesRegex(ValueError, "owner grant for launch"):
-            StudyService(Mock(), Mock()).plan_evidence(bound, authority_id=approved_owner(bound), purpose="as_built", budget=1)
+            StudyService(Mock(), Mock()).plan_evidence(bound, authority_id=approved_owner(bound), purpose="design", budget=1)
 
     def test_investment_questions_preserve_zero_reference_and_registry_hints(self):
         sub = submission()
