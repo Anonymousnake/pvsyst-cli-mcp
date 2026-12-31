@@ -12,20 +12,20 @@ from ..domain.values import Value, distinct, require
 
 @dataclass(frozen=True, slots=True)
 class RatePeriod(Value):
-    """An explicit local standard-time override of both per-kWh rates."""
+    """Local standard-time override. Omitted directions inherit the flat rate."""
 
     months: tuple[int, ...]
     hours: tuple[int, ...]
     day_type: Literal["all", "weekday", "weekend"]
-    import_rate: float
-    export_rate: float
+    import_rate: float | None = None
+    export_rate: float | None = None
 
     def _check(self):
         distinct(self.months, "TOU months")
         distinct(self.hours, "TOU hours")
         require(set(self.months) <= set(range(1, 13)), "invalid TOU month")
         require(set(self.hours) <= set(range(24)), "invalid TOU hour")
-        require(self.import_rate >= 0 and self.export_rate >= 0, "negative TOU rate")
+        require(all(rate is None or rate >= 0 for rate in (self.import_rate, self.export_rate)), "negative TOU rate")
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,8 +39,8 @@ class TariffSchedule(Value):
 
     currency: str
     utc_offset_minutes: int
-    import_rate: float
-    export_rate: float
+    import_rate: float | None = None
+    export_rate: float | None = None
     periods: tuple[RatePeriod, ...] = ()
     demand_rate_per_kw: float | None = None
     coincident_peak_utc: tuple[int, ...] = ()
@@ -52,7 +52,7 @@ class TariffSchedule(Value):
                 and self.currency.isupper(), "expected three-letter currency")
         require(0 <= self.minor_digits <= 4, "invalid currency precision")
         require(-840 <= self.utc_offset_minutes <= 840, "invalid standard UTC offset")
-        require(self.import_rate >= 0 and self.export_rate >= 0, "negative flat rate")
+        require(all(rate is None or rate >= 0 for rate in (self.import_rate, self.export_rate)), "negative flat rate")
         require(self.export_limit_kw is None or self.export_limit_kw >= 0, "negative export limit")
         require(self.demand_rate_per_kw is None or self.demand_rate_per_kw >= 0, "negative demand rate")
         require(not self.coincident_peak_utc or self.demand_rate_per_kw is not None,
@@ -61,7 +61,7 @@ class TariffSchedule(Value):
         _rate_table(self.import_rate, self.export_rate, self.periods)
 
     def terms_sha256(self, load: LoadSeries | None) -> str:
-        """Bind the load too: W1 settlements have a single comparable terms ID."""
+        """Bind the tariff and aligned load to one comparison identity."""
         require(load is None or type(load) is LoadSeries, "expected load observations")
         return fingerprint("year-one-tariff", self, load)
 
@@ -79,7 +79,8 @@ def _rate_table(buy, sell, periods):
                     slot = (month - 1) * 48 + day_index * 24 + hour
                     require(slot not in claimed, "overlapping TOU periods")
                     claimed.add(slot)
-                    table[slot] = period.import_rate, period.export_rate
+                    table[slot] = (buy if period.import_rate is None else period.import_rate,
+                                   sell if period.export_rate is None else period.export_rate)
     return tuple(table)
 
 
@@ -166,6 +167,23 @@ def _peak_columns(schedule, stamps, slots, demand):
     return tuple(months), tuple(maxima)
 
 
+class MissingRate(ValueError):
+    """A required tariff direction has no rate for a priced interval."""
+
+
+def _priced_rates(table, slots, self_use, number):
+    rates = {}
+    for slot in {slot for _, slot in slots}:
+        buy, sell = table[slot]
+        if sell is None:
+            raise MissingRate("export_rate")
+        if buy is None and self_use:
+            raise MissingRate("import_rate")
+        # With only a feed-in price the signed grid channel is metered net.
+        rates[slot] = number(sell if buy is None else buy), number(sell)
+    return rates
+
+
 def compile_pricing(schedule, load, stamps, cadence, calendar, *, exact: bool) -> PricingColumns:
     require(type(schedule) is TariffSchedule, "expected tariff schedule")
     number = _decimal if exact else float
@@ -176,8 +194,7 @@ def compile_pricing(schedule, load, stamps, cadence, calendar, *, exact: bool) -
         demand = tuple(number(power) * cadence for power in load.load_kw)
     table = _rate_table(schedule.import_rate, schedule.export_rate, schedule.periods)
     slots = tuple(_calendar(schedule, stamps, cadence, calendar))
-    if exact:
-        table = tuple((_decimal(buy), _decimal(sell)) for buy, sell in table)
+    table = _priced_rates(table, slots, load is not None, number)
     months, peaks = _peak_columns(schedule, stamps, slots, demand)
     intervals = tuple((*table[slot], demand[index] if demand is not None else 0,
                        months[index] if months else None) for index, (month, slot) in enumerate(slots))
@@ -201,6 +218,6 @@ def year_one_minor(receipt: NativeReceipt, schedule: TariffSchedule, load: LoadS
 
 def settle_columnar_year1(receipt: NativeReceipt, *, schedule: TariffSchedule,
                           load: LoadSeries | None) -> Settlement:
-    """Price only W1-validated signed E_Grid intervals; round once, half up."""
+    """Price verified signed E_Grid intervals and round once, half up."""
     minor = year_one_minor(receipt, schedule, load).to_integral_value(rounding=ROUND_HALF_UP)
     return Settlement(receipt.run_id, schedule.terms_sha256(load), int(minor), schedule.currency)

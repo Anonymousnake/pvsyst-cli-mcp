@@ -1,199 +1,154 @@
-"""Immutable sections of the recorded decision, in declaration order."""
+"""Project engineering observations, assumptions and comparison results for display."""
 
-from dataclasses import dataclass
-from decimal import Context, Decimal, localcontext
+from dataclasses import asdict
+from datetime import datetime, timezone
+from math import fsum
+import re
 
-from ..domain import (
-    AssuranceLevel, ConflictRecord, Finding, HoldSet, NativeReceipt, NeedsVerification, Recommended,
-    Settlement, Source, StudyArtifact, Tie, Use, VerifyState, Withheld,
-)
-
-
-@dataclass(frozen=True, slots=True)
-class DecisionView:
-    study_id: str
-    plan_sha256: str
-    purpose: str
-    scope: str
-    objective: str | None
-    reference_candidate: str | None
-    outcome: Withheld | NeedsVerification | Tie | Recommended
-    uncertainty: float
-    required_evidence: tuple[str, ...]
-    assurance_level: AssuranceLevel
-    permitted_uses: tuple[Use, ...]
-    granted_uses: tuple[Use, ...]
-    reviewed_uses: tuple[Use, ...]
-    accountable_uses: tuple[Use, ...]
-    documentary_review_status: VerifyState
-    offer_status: str | None
-    budget_used: int
-    budget: int
-    parent_charges: int
-    holds: HoldSet
-
-    @property
-    def remaining_budget(self):
-        return self.budget - self.budget_used
-
-    def disclosure(self):
-        return dict(assurance_level=self.assurance_level, permitted_uses=self.permitted_uses,
-                    granted_uses=self.granted_uses, reviewed_uses=self.reviewed_uses,
-                    accountable_uses=self.accountable_uses, documentary_review_status=self.documentary_review_status)
-
-    def metrics(self):
-        return dict(objective=self.objective, reference_candidate=self.reference_candidate, offer_status=self.offer_status,
-                    uncertainty=self.uncertainty, budget_used=self.budget_used, budget=self.budget,
-                    parent_charges=self.parent_charges, remaining_budget=self.remaining_budget)
+from .. import domain
 
 
-@dataclass(frozen=True, slots=True)
-class EvidenceView:
-    evidence_id: str
-    ledger_id: str
-    sources: tuple[Source, ...]
-    conflicts: tuple[ConflictRecord, ...]
-    gaps: tuple[str, ...]
+_DIGEST = re.compile("[0-9a-fA-F]{64}")
+_KINDS = ("document_fact", "user_assumption", "system_default")
+_METRICS = ("dc_kwp", "ac_kw", "grid_kwh", "specific_yield", "pr", "monthly_kwh", "clipping_kwh",
+            "current_limit_kwh", "curtailment_kwh", "inverter_loss_kwh", "findings")
+_FINANCIAL = ("currency", "capex", "annual_opex", "year1_revenue", "year1_net_cashflow", "simple_payback_years",
+              "npv", "cashflows", "defaults", "assumptions", "warnings")
 
 
-@dataclass(frozen=True, slots=True)
-class CandidateView:
-    candidate_id: str
-    model_id: str
-    feasible: bool
-    findings: tuple[Finding, ...]
-    holds: HoldSet
-    run_id: str | None
+def display_text(value):
+    return _DIGEST.sub("…", str(value))
 
 
-@dataclass(frozen=True, slots=True)
-class RunView:
-    candidate_id: str | None
-    run_id: str
-    receipt: NativeReceipt
-    settlement: Settlement | None
-    grid_kwh: Decimal | None
-    grid_delta_kwh: Decimal | None
-    amount_delta_minor: int | None
-    incremental_npv_delta_minor: int | None
+def _observations(receipt, dc_kwp):
+    output = receipt.execution.output
+    series = {s.variable: s.samples for s in receipt.readback.series}
+    if "E_Grid" not in series:
+        return {}
+    ledger = receipt.execution.model.spec.ledger
+    offsets = {f.normalized for f in ledger.facts if f.field == "utc_offset_minutes" and f.fact_id in ledger.resolved_ids}
+    offset = next(iter(offsets), 0) if len(offsets) <= 1 else 0
+    months = [[] for _ in range(12)]
+    for index, sample in enumerate(series["E_Grid"]):
+        stamp = output.start_utc + index * output.cadence_seconds + offset * 60
+        months[datetime.fromtimestamp(stamp, timezone.utc).month - 1].append(sample)
+    totals = {key: fsum(samples) for key, samples in series.items()}
+    specific = totals["E_Grid"] / dc_kwp if dc_kwp else None
+    solar = totals.get("GlobInc", 0) * output.cadence_seconds / 3600000
+    loss = None
+    if "EArray" in totals and "EOutInv" in totals:
+        loss = totals["EArray"] - totals["EOutInv"]
+    return dict(grid_kwh=totals["E_Grid"], monthly_kwh=list(map(fsum, months)), specific_yield=specific,
+                pr=specific / solar if specific is not None and solar > 0 else None,
+                clipping_kwh=totals.get("IL_Pmax"), current_limit_kwh=totals.get("IL_Imax"),
+                curtailment_kwh=totals.get("EGrdLim"), inverter_loss_kwh=loss)
 
 
-def grid_total(receipt: NativeReceipt) -> Decimal | None:
-    grid = next((series for series in receipt.readback.series if series.variable == "E_Grid"), None)
-    if grid is None:
-        return None
-    with localcontext(Context(prec=680)):
-        return sum(Decimal(str(value)) for value in grid.samples)
+def _capacity(model):
+    ledger = model.spec.ledger
+    ratings = {f.applicability: f.normalized for f in ledger.facts
+               if f.field == "rated_power" and f.fact_id in ledger.resolved_ids}
+    strings = model.spec.wiring.topology.strings
+    if all(item.module_model in ratings for item in strings):
+        return fsum(ratings[item.module_model] * item.module_count for item in strings) / 1000
+    return None
 
 
-def _difference(value, reference):
-    if value is None or reference is None:
-        return None
-    with localcontext(Context(prec=680)):
-        return value - reference
-
-
-def _runs(decision, reference_candidate):
-    plan = decision.plan
-    if plan.baseline is not None:
-        receipt = plan.baseline
-        yield RunView(None, receipt.run_id, receipt, None, grid_total(receipt), None, None, None)
+def _study_rows(decision):
     receipts = {item.candidate_id: item.receipt for item in decision.receipts}
-    settlements = {item.run_id: item for item in decision.settlement}
-    totals = {key: grid_total(receipt) for key, receipt in receipts.items()}
-    reference = receipts.get(reference_candidate) if "compare" in decision.permitted_uses else None
-    base = settlements.get(reference.run_id) if reference else None
-    for item in plan.candidates:
-        key = item.candidate_id
-        if key not in receipts:
-            continue
-        receipt = receipts[key]
-        price = settlements.get(receipt.run_id)
-        yield RunView(
-            key, receipt.run_id, receipt, price, totals[key],
-            _difference(totals[key], totals[reference_candidate]) if reference else None,
-            _difference(price.amount_minor, base.amount_minor) if price and base else None,
-            _difference(price.incremental_npv_minor, base.incremental_npv_minor) if price and base else None,
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class ReportViews:
-    decision: DecisionView
-    evidence: EvidenceView
-    candidates: tuple[CandidateView, ...]
-    runs: tuple[RunView, ...]
-
-
-def comparison_grants(policy):
-    """Only current, applicable comparison instruments can name the objective and reference."""
-    ledger = policy.ledger
-    issued = {item.instrument_id for item in ledger.instruments
-              if item.signed and item.state == "issued" and item.project_id == ledger.scope}
-    for grant in ledger.active_grants:
-        if (grant.instrument_id in issued and grant.disposition == "grant" and grant.project_id == ledger.scope
-                and grant.purpose == ledger.purpose and "compare" in grant.granted_uses
-                and (not grant.candidates or set(grant.candidates) == set(policy.allowed_candidates))
-                and (grant.start_limit is None or policy.budget <= grant.start_limit)):
-            yield grant
-
-
-def _mandate(decision):
-    policy = decision.plan.policy
-    ledger = policy.ledger
-    selected = set(ledger.resolved_ids)
-    fields = {"objective": set(), "reference_candidate": set(), "offer_status": set()}
-    for fact in ledger.facts:
-        if fact.field in fields and fact.applicability == ledger.scope and fact.fact_id in selected:
-            fields[fact.field].add(fact.normalized)
-    for grant in comparison_grants(policy):
-        for key in ("objective", "reference_candidate"):
-            if (value := getattr(grant, key)) is not None:
-                fields[key].add(value)
-    declared = any(fact.field in ("candidate", "objective") and fact.applicability == ledger.scope
-                   for fact in ledger.facts)
-    if not fields["objective"] and not declared and "incremental_npv" not in decision.required_evidence:
-        fields["objective"].add("year1_revenue" if "settlement" in decision.required_evidence else "E_Grid")
-    return {key: next(iter(values)) if len(values) == 1 else None for key, values in fields.items()}
-
-
-def _review_status(policy) -> VerifyState:
-    ledger = policy.ledger
-    if any(item.trusted and item.verdict != "agree" and not set(item.reviewed_uses).isdisjoint(policy.granted_uses)
-           for item in ledger.reviews):
-        return "failed"
-    if ledger.assurance_level == "machine_structured":
-        return "not_requested"
-    if ledger.assurance_level == "independently_reviewed" and policy.reviewed_uses:
-        return "passed"
-    return "unreviewed"
-
-
-def build_views(artifact: StudyArtifact) -> ReportViews:
-    if type(artifact) is not StudyArtifact:
-        raise ValueError("handover: expected a sealed StudyArtifact")
-    decision = artifact.adjudication
-    plan = decision.plan
-    policy = plan.policy
-    ledger = policy.ledger
-    summary = DecisionView(
-        study_id=artifact.study_id, plan_sha256=artifact.plan_sha256, purpose=ledger.purpose,
-        scope=decision.scope, **_mandate(decision), outcome=decision.outcome, uncertainty=decision.uncertainty,
-        required_evidence=decision.required_evidence, assurance_level=ledger.assurance_level,
-        permitted_uses=decision.permitted_uses, granted_uses=policy.granted_uses, reviewed_uses=policy.reviewed_uses,
-        accountable_uses=policy.accountable_uses, documentary_review_status=_review_status(policy),
-        budget_used=decision.budget_used, budget=policy.budget,
-        parent_charges=sum(attempt.charged for attempt in plan.baseline.attempts) if plan.baseline else 0,
-        holds=decision.holds,
-    )
-    evidence = EvidenceView(ledger.evidence_id, ledger.ledger_id, ledger.sources, ledger.conflicts, ledger.gaps)
-    runs = tuple(_runs(decision, summary.reference_candidate))
-    by_candidate = {run.candidate_id: run for run in runs}
-    candidates = []
-    for item in plan.candidates:
+    prices = {item.run_id: item for item in decision.settlement}
+    for item in decision.plan.candidates:
         model = item.model
-        run = by_candidate.get(item.candidate_id)
-        holds = model.holds | run.receipt.holds if run else model.holds
-        candidates.append(CandidateView(item.candidate_id, model.model_id, model.feasible, model.findings,
-                                        holds, run.run_id if run else None))
-    return ReportViews(summary, evidence, tuple(candidates), runs)
+        row = dict(candidate_id=item.candidate_id, dc_kwp=_capacity(model), status="待运行")
+        if not model.feasible:
+            row.update(status="不可行", warnings=[finding.detail for finding in model.findings
+                                                if finding.status == "hard_infeasible"])
+        if receipt := receipts.get(item.candidate_id):
+            row.update(_observations(receipt, row["dc_kwp"]), status="已完成")
+            if price := prices.get(receipt.run_id):
+                row.update(currency=price.currency, amount_minor=price.amount_minor,
+                           incremental_npv_minor=price.incremental_npv_minor)
+        yield row
+
+
+def _document_facts(ledger):
+    documents = {doc.logical_id: doc.display_name for doc in ledger.documents}
+    selected = set(ledger.resolved_ids) - {item.fact_id for item in ledger.derivations}
+    for fact in ledger.facts:
+        if fact.fact_id in selected and fact.source_id in documents:
+            yield domain.InputProvenance(fact.field, str(fact.normalized), "document_fact",
+                                         documents[fact.source_id], fact.locator)
+
+
+def _metrics(source, key, single):
+    if not source:
+        return {}
+    if isinstance(source.get(key), dict):
+        return source[key]
+    return source if single else {}
+
+
+def _row(run, index, single, economics, diagnostics):
+    key = str(run.get("candidate_id") or run.get("run_id") or run.get("name") or f"方案 {index}")
+    observed = {**_metrics(diagnostics, key, single), **(run.get("diagnostics") or {}), **run}
+    financial = {**_metrics(economics, key, single), **(run.get("economics") or {})}
+    notices = [*(run.get("warnings") or ()), *(financial.get("warnings") or ())]
+    financial.update(run)
+    row = dict(candidate_id=key, name=run.get("name") or key, status=run.get("status"),
+               amount_minor=run.get("amount_minor"), incremental_npv_minor=run.get("incremental_npv_minor"))
+    row.update({field: observed.get(field) for field in _METRICS})
+    row.update({field: financial.get(field) for field in _FINANCIAL})
+    row["warnings"] = notices
+    if row["specific_yield"] is None and row["dc_kwp"] and row["grid_kwh"] is not None:
+        row["specific_yield"] = row["grid_kwh"] / row["dc_kwp"]
+    return row
+
+
+def _disclosures(rows, provenance, warnings):
+    messages = list(warnings)
+    inputs = [asdict(item) for item in provenance]
+    has_opex = any(item.parameter in ("annual_opex", "pricing.annual_opex") for item in provenance)
+    for row in rows:
+        prefix = row["name"] + " · " if len(rows) > 1 else ""
+        messages.extend(prefix + str(item) for item in row["warnings"] or ())
+        if has_opex:
+            continue
+        for default in row["defaults"] or ():
+            inputs.append(dict(parameter=prefix + "annual_opex", value=row["annual_opex"],
+                               kind="system_default", source=str(default), note=row["currency"]))
+    inputs.sort(key=lambda item: _KINDS.index(item["kind"]))
+    return inputs, list(dict.fromkeys(messages))
+
+
+def build_views(
+    study: domain.StudyArtifact | None = None,
+    *,
+    study_id: str = "study",
+    runs: tuple[dict[str, object], ...] = (),
+    comparison: dict[str, object] | None = None,
+    economics: dict[str, object] | None = None,
+    diagnostics: dict[str, object] | None = None,
+    provenance: tuple[domain.InputProvenance, ...] = (),
+    unverified_items: tuple[str, ...] = (),
+    warnings: tuple[str, ...] = (),
+) -> dict[str, object]:
+    """Keep the original provenance category. Only explicit defaults enter the default group."""
+    if study is not None:
+        domain.require(type(study) is domain.StudyArtifact, "expected sealed study")
+        decision = study.adjudication
+        ledger = decision.plan.policy.ledger
+        if study_id == "study":
+            study_id = ledger.scope
+        runs = runs or tuple(_study_rows(decision))
+        provenance = provenance or tuple(_document_facts(ledger))
+        unverified_items = (*unverified_items, *ledger.gaps)
+        outcome = asdict(decision.outcome)
+        outcome.pop("holds", None)
+        comparison = dict(objective=decision.plan.policy.objective, outcome=type(decision.outcome).__name__, **outcome)
+    if not runs and (economics or diagnostics):
+        runs = (dict(candidate_id=study_id),)
+    rows = [_row(run, i, len(runs) == 1, economics, diagnostics) for i, run in enumerate(runs, 1)]
+    notices = (comparison or {}).get("warnings") or ()
+    inputs, messages = _disclosures(rows, provenance, (*warnings, *notices))
+    return dict(study_id=study_id, runs=rows, provenance=inputs, comparison=comparison or {},
+                unverified_items=list(dict.fromkeys(unverified_items)), warnings=messages)

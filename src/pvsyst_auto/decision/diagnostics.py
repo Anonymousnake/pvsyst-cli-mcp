@@ -5,13 +5,15 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
 from io import BytesIO
-from math import isfinite
+from math import fsum, isfinite
 import re
 from typing import get_args
 
+from .. import domain
 from ..domain import IntervalSeries, LossObservation, OutputContract
 from ..domain.physical import Variable
 from ..domain.values import Digest, Value, distinct, require
+from .commercial import site_offset
 
 
 @dataclass(frozen=True, slots=True)
@@ -331,3 +333,46 @@ def diagnose_simulation_csv(data: bytes, *, contract: OutputContract) -> Diagnos
     stages = (coverage, _integrity(stream, totals), _inverter(totals), _site_losses(totals),
               _balance(stream, totals, rows), _anomalies(stream, totals))
     return Diagnostics(sha256(data).hexdigest(), contract, rows, losses, stages)
+
+
+def _receipt_findings(stream, totals, pr):
+    stages = (_integrity(stream, totals), _inverter(totals), _site_losses(totals), _anomalies(stream, totals))
+    findings = [dict(code=item.code, value=item.value, unit=item.unit)
+                for stage in stages for item in stage.metrics if item.flagged]
+    if pr is not None and not 0.65 <= pr <= 0.94:
+        findings.append(dict(code="PR_OUT_OF_RANGE", value=pr, unit="ratio"))
+    if "E_Grid" not in totals:
+        findings.append(dict(code="MISSING_E_GRID"))
+    return findings
+
+
+def _receipt_stream(receipt, channels):
+    output = receipt.execution.output
+    offset = site_offset(receipt.execution.model.spec.ledger) * 60
+    stream = _Stream({key: series.unit for key, series in channels.items()}, output)
+    months = [_Sum() for _ in range(12)]
+    for index in range(output.interval_count):
+        stamp = output.start_utc + index * output.cadence_seconds + offset
+        values = {key: series.samples[index] for key, series in channels.items()}
+        stream.observe(stamp, values)
+        if "E_Grid" in values:
+            months[datetime.fromtimestamp(stamp, timezone.utc).month - 1].add(values["E_Grid"])
+    totals = stream.totals(output)
+    return stream, totals, months
+
+
+def summarize_diagnostics(receipt: domain.NativeReceipt, *, dc_kwp: float | None = None) -> dict[str, object]:
+    """Aggregate native energy in local standard time and expose only engineering metrics."""
+    channels = {series.variable: series for series in receipt.readback.series}
+    stream, totals, months = _receipt_stream(receipt, channels)
+    grid = fsum(channels["E_Grid"].samples) if "E_Grid" in channels else None
+    specific = grid / dc_kwp if grid is not None and dc_kwp and dc_kwp > 0 else None
+    irradiation = totals.get("GlobInc", 0) * stream.hours / 1000
+    pr = specific / irradiation if specific is not None and irradiation > 0 else None
+    loss = None
+    if "EArray" in totals and "EOutInv" in totals:
+        loss = totals["EArray"] - totals["EOutInv"]
+    return dict(grid_kwh=grid, monthly_kwh=[month.result() if grid is not None else None for month in months],
+                specific_yield=specific, pr=pr, clipping_kwh=totals.get("IL_Pmax"),
+                current_limit_kwh=totals.get("IL_Imax"), curtailment_kwh=totals.get("EGrdLim"),
+                inverter_loss_kwh=loss, findings=_receipt_findings(stream, totals, pr))

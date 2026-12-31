@@ -1,18 +1,22 @@
 """Canonical handover documents. The sealed study is the only recovery root."""
 
 from bisect import bisect_left
-from decimal import Decimal
 from hashlib import sha256
+import json
 import re
 import unicodedata
 
-from ..domain import Asset, NativeReceipt, StudyArtifact, canonical_bytes, encode_record, require
+from .. import domain
+from ..domain import Asset, NativeReceipt, StudyArtifact, encode_record, require
 from ..domain.values import logical_name_key
-from .render import render_csv, render_views
-from .views import ReportViews, build_views
+from .render import render_csv, render_report
+from .views import build_views
 
 
-STUDY = "evidence/study.json"
+STUDY = "study.json"
+RUN = "evidence/run.json"
+DESIGN = "evidence/design.json"
+_DIGEST = re.compile("[0-9a-fA-F]{64}")
 _UNSAFE_ASCII = re.compile(r'[\x00-\x1f\x7f<>"|?*]')
 _DEVICE = re.compile(r"(?:aux|con|conin\$|conout\$|nul|prn|(?:com|lpt)[0-9¹²³])", re.I)
 
@@ -40,10 +44,34 @@ def check_names(names) -> None:
         require(index == len(keys) or not keys[index].startswith(prefix), "handover file shadows directory")
 
 
-def _check_assets(artifact: StudyArtifact, views: ReportViews) -> None:
-    runs = {run.run_id: run.receipt for run in views.runs}
-    require(len(runs) == len(views.runs), "duplicate handover run")
-    sources = {source.sha256 for source in views.evidence.sources}
+def _runs(artifact):
+    decision = artifact.adjudication
+    receipts = [binding.receipt for binding in decision.receipts]
+    if decision.plan.baseline:
+        receipts.append(decision.plan.baseline)
+    runs = {receipt.run_id: receipt for receipt in receipts}
+    require(len(runs) == len(receipts), "duplicate handover run")
+    return runs
+
+
+def asset_paths(artifact):
+    """Keep sealed logical identifiers internal and use stable directory numbers in the ZIP."""
+    directories = {key: f"{index:02d}" for index, key in enumerate(_runs(artifact), 1)}
+    paths = {}
+    check_names(asset.name for asset in artifact.assets)
+    for index, asset in enumerate(artifact.assets, 1):
+        name = asset.name
+        if name.startswith("runs/"):
+            parts = name.split("/", 2)
+            require(len(parts) == 3 and parts[1] in directories, "unbound run asset")
+            name = f"runs/{directories[parts[1]]}/{parts[2]}"
+        paths[asset.name] = _DIGEST.sub(f"asset-{index:04d}", name)
+    check_names(paths.values())
+    return paths
+
+
+def _check_assets(artifact: StudyArtifact, runs) -> None:
+    sources = {source.sha256 for source in artifact.adjudication.plan.policy.ledger.sources}
     for receipt in runs.values():
         sources.update(source.sha256 for source in receipt.execution.model.spec.ledger.sources)
     native = {run_id: {} for run_id in runs}
@@ -79,56 +107,91 @@ def _check_native(receipt: NativeReceipt, members: dict[str, Asset]) -> None:
             "missing native result: include each recorded run's output")
 
 
-def _projection(views: ReportViews) -> dict:
-    decision = views.decision
-    return {
-        "schema_version": 1, "study_id": decision.study_id, "plan_sha256": decision.plan_sha256,
-        "evidence_id": views.evidence.evidence_id, "scope": decision.scope, "purpose": decision.purpose,
-        **decision.metrics(), **decision.disclosure(), "required_evidence": decision.required_evidence,
-        "outcome": decision.outcome, "holds": decision.holds, "study": STUDY,
-        "candidates": [dict(candidate_id=item.candidate_id, model_id=item.model_id, feasible=item.feasible,
-                            run_id=item.run_id, holds=item.holds) for item in views.candidates],
-        "runs": [dict(candidate_id=run.candidate_id, run_id=run.run_id, grid_kwh=run.grid_kwh,
-                      grid_delta_kwh=run.grid_delta_kwh, settlement=run.settlement,
-                      amount_delta_minor=run.amount_delta_minor, incremental_npv_delta_minor=run.incremental_npv_delta_minor,
-                      holds=run.receipt.holds, loss_totals=run.receipt.readback.loss_totals,
-                      receipt=f"runs/{run.run_id}/receipt.json") for run in views.runs],
-    }
+def _json(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False, indent=2).encode("utf-8")
 
 
-def _projection_bytes(value) -> bytes:
-    """Extend canonical domain JSON with ordered report rows and exact decimal totals."""
-    if isinstance(value, Decimal):
-        require(value.is_finite(), "non-finite reported quantity")
-        return str(value).encode("ascii")
-    if isinstance(value, dict):
-        items = (canonical_bytes(key) + b":" + _projection_bytes(value[key]) for key in sorted(value))
-        return b"{" + b",".join(items) + b"}"
-    if isinstance(value, list):
-        return b"[" + b",".join(map(_projection_bytes, value)) + b"]"
-    return canonical_bytes(value)
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    require(len(fields) == len(pairs), "duplicate report input")
+    return fields
 
 
-def documents(artifact: StudyArtifact) -> dict[str, bytes]:
-    views = build_views(artifact)
-    _check_assets(artifact, views)
-    projection = _projection(views)
+def _report_inputs(artifact, assets):
+    """Use only metadata identified by the sealed inventory."""
+    inputs = {}
+    for asset in artifact.assets:
+        if asset.name not in (DESIGN, RUN):
+            continue
+        require(assets is not None and asset.name in assets, "missing report input")
+        data = assets[asset.name]
+        require(sha256(data).hexdigest() == asset.sha256, "changed report input")
+        inputs[asset.name] = json.loads(data, object_pairs_hook=_unique_fields)
+    return inputs
+
+
+def _report_views(artifact, assets):
+    inputs = _report_inputs(artifact, assets)
+    if not inputs:
+        return build_views(artifact)
+    provenance = ()
+    unverified = ()
+    if DESIGN in inputs:
+        data = inputs[DESIGN]
+        require(type(data) is list and len(data) == 4 and data[:3] == ["pvsyst_auto", "direct-input", "design"],
+                "invalid direct design evidence")
+        design = domain.decode_value(domain.DirectDesignSpec, data[3])
+        provenance = design.provenance
+        unverified = design.unverified_items
+    run = inputs.get(RUN, {})
+    require(type(run) is dict, "invalid run evidence")
+    if run.get("provenance"):
+        origins = run["provenance"]
+        if isinstance(origins, dict):
+            origins = [item for group in origins.values() for item in group]
+        provenance = tuple(domain.InputProvenance(**item) for item in origins)
+    views = build_views(artifact, study_id=run.get("study_id", "study"), provenance=provenance,
+                        warnings=tuple(run.get("warnings", ())),
+                        unverified_items=(*unverified, *run.get("unverified_items", ())),
+                        economics=run.get("economics"))
+    if run:
+        row, = views["runs"]
+        require(run["run_id"] == row["candidate_id"], "run identity mismatch")
+        observed = run.get("diagnostics") or {}
+        require(observed.get("grid_kwh", row["grid_kwh"]) == row["grid_kwh"], "grid energy mismatch")
+        row["name"] = run.get("name") or row["candidate_id"]
+        row["findings"] = observed.get("findings", ())
+        row["dc_kwp"] = run.get("dc_kwp", row["dc_kwp"])
+        row["ac_kw"] = run.get("ac_kw")
+        if row["dc_kwp"] and row["grid_kwh"] is not None:
+            row["specific_yield"] = row["grid_kwh"] / row["dc_kwp"]
+        row["pr"] = observed.get("pr", row["pr"])
+    return views
+
+
+def documents(artifact: StudyArtifact, *, assets=None) -> dict[str, bytes]:
+    views = _report_views(artifact, assets)
+    runs = _runs(artifact)
+    paths = asset_paths(artifact)
+    _check_assets(artifact, runs)
+    inputs = {key: views[key] for key in ("provenance", "unverified_items", "warnings")}
     members = {
         STUDY: encode_record(artifact),
-        "decision.json": _projection_bytes({**projection, "adjudication": artifact.adjudication}),
-        "decision.md": render_views(views).encode("utf-8"),
-        "decision.csv": render_csv(views),
+        "report.md": render_report(views).encode("utf-8"),
+        "summary.csv": render_csv(views),
+        "monthly.csv": render_csv(views, table="monthly"),
+        "assumptions.json": _json(inputs),
     }
-    for run in views.runs:
-        members[f"runs/{run.run_id}/receipt.json"] = encode_record(run.receipt)
-    digests = {asset.name: asset.sha256 for asset in artifact.assets}
-    check_names((*members, "package.json", "SHA256SUMS", *digests))
+    if any(row["cashflows"] for row in views["runs"]):
+        members["cashflow.csv"] = render_csv(views, table="cashflow")
+    for index, receipt in enumerate(runs.values(), 1):
+        members[f"runs/{index:02d}/receipt.json"] = encode_record(receipt)
+    digests = {paths[asset.name]: asset.sha256 for asset in artifact.assets}
+    check_names((*members, "manifest.json", *digests))
     digests.update((name, sha256(data).hexdigest()) for name, data in members.items())
-    members["package.json"] = _projection_bytes({**projection, "files": digests})
-    digests["package.json"] = sha256(members["package.json"]).hexdigest()
-    members["SHA256SUMS"] = "".join(f"{digest}  {name}\n" for name, digest in sorted(digests.items())).encode()
+    members["manifest.json"] = _json(dict(schema_version=2, files=digests))
     return members
 
 
-def build_manifest(artifact: StudyArtifact) -> bytes:
-    return documents(artifact)["package.json"]
+def build_manifest(artifact: StudyArtifact, *, assets=None) -> bytes:
+    return documents(artifact, assets=assets)["manifest.json"]

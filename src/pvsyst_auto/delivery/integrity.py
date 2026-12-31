@@ -16,13 +16,9 @@ from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 import zlib
 
 from .. import domain
-from ..domain import (
-    LoadSeries, NativeExecutionPlan, NeedsVerification, Recommended, ReviewAttestation, StudyArtifact, Tie, Withheld,
-    canonical_bytes, decode_value, fingerprint, require,
-)
+from ..domain import LoadSeries, StudyArtifact, canonical_bytes, decode_value, fingerprint, require
 from .archive import check_sizes
-from .manifest import STUDY, check_names, documents
-from .views import comparison_grants, grid_total
+from .manifest import DESIGN, RUN, STUDY, asset_paths, check_names, documents
 
 
 def _inventory(archive: ZipFile, data: bytes) -> dict[str, tuple[ZipInfo, memoryview]]:
@@ -79,172 +75,6 @@ def _checked_chunks(info: ZipInfo, payload: memoryview):
     require(size == info.file_size and checksum == info.CRC, "corrupt handover member")
 
 
-def _check_roof_claims(spec):
-    required = {"sensitivity_only", "recommendation_restricted", "construction_restricted", "quotation_restricted"}
-    for plane in spec.planes:
-        if not plane.roof_authority_id:
-            continue
-        authority = spec.ledger.cite(plane.roof_authority_id, "roof_section", "study_only_authority")
-        geometry = spec.ledger.cite(plane.geometry_fact_id, "geometry")
-        require(authority.revision == geometry.revision, "stale roof authority")
-        if authority.field == "study_only_authority":
-            claims = {hold.code for hold in spec.holds.holds if hold.scope == "plane" and hold.subject == plane.plane_id
-                      and {geometry.fact_id, authority.fact_id} <= set(hold.evidence_ids)}
-            require(required <= claims, "missing study-only claim restrictions")
-
-
-def _comparison_values(decision):
-    if "settlement" in decision.required_evidence:
-        if "incremental_npv" in decision.required_evidence:
-            amounts = {item.run_id: item.incremental_npv_minor for item in decision.settlement
-                       if item.incremental_npv_minor is not None}
-        else:
-            amounts = {item.run_id: item.amount_minor for item in decision.settlement}
-        return {item.candidate_id: amounts[identifier] for item in decision.receipts
-                if (identifier := item.receipt.run_id) in amounts}
-    totals = {item.candidate_id: total for item in decision.receipts
-              if (total := grid_total(item.receipt)) is not None}
-    require(all(map(isfinite, totals.values())), "inconsistent_results: grid total overflow")
-    return totals
-
-
-def _comparison_gaps(plan, feasible):
-    reasons = []
-    outputs = [item.plan.output for item in feasible if type(item.plan) is NativeExecutionPlan]
-    if any("E_Grid" not in output.required_variables for output in outputs):
-        reasons.append(("required_channel_missing", "E_Grid"))
-    if plan.baseline:
-        outputs.append(plan.baseline.execution.output)
-    if len({(item.calendar, item.start_utc, item.cadence_seconds, item.interval_count) for item in outputs}) > 1:
-        reasons.append(("missing_coverage", "align comparison intervals"))
-    if not feasible:
-        reasons.append(("no_feasible_option", None))
-    return reasons
-
-
-def _comparison_blockers(decision, feasible):
-    blockers = [(hold.code, hold.remedy) for hold in decision.holds.holds
-                if not {"launch", "compare"}.isdisjoint(hold.prohibited_uses)]
-    blockers.extend(_comparison_gaps(decision.plan, feasible))
-    priority = {"required_channel_missing": 0, "inconsistent_results": 1, "baseline_loss_not_observed": 2}
-    blockers.sort(key=lambda item: priority.get(item[0], 3))
-    blockers.extend((hold.code, hold.remedy) for hold in decision.holds.holds if "recommend" in hold.prohibited_uses)
-    return [f"{code}: {text}" if text else code for code, text in blockers]
-
-
-def _authority_gaps(policy):
-    """Review and positive authority are independent prerequisites, even for a purported tie."""
-    assurance = policy.ledger.assurance_level
-    if assurance == "operator_interpreted" or (
-            assurance == "independently_reviewed" and "recommend" not in policy.reviewed_uses):
-        yield "independent_review_required"
-    if "recommend" not in policy.granted_uses:
-        yield "recommendation_authority_required"
-
-
-def _withholding_reasons(decision, feasible, missing):
-    reasons = _comparison_blockers(decision, feasible)
-    # Only the adjudicator evaluates terms and unrounded financial precision.
-    allowed = {"comparison_terms"}
-    if not missing and len(feasible) >= 2:
-        allowed.add("comparison_precision: margin indistinguishable from uncertainty")
-    if "settlement" in decision.required_evidence:
-        allowed.add("commercial_terms")
-    recorded = decision.outcome.required_evidence if type(decision.outcome) is Withheld else ()
-    evidence = [code for code in recorded if code in allowed]
-    reasons.extend(evidence)
-    policy = decision.plan.policy
-    reasons.extend(_authority_gaps(policy))
-    if missing and not evidence and decision.budget_used == policy.budget:
-        reasons.append("budget_exhausted")
-    if not reasons and not missing and len(feasible) < 2:
-        reasons.append("comparison_reference_required: no verified margin")
-    return tuple(dict.fromkeys(reasons))
-
-
-def _check_disclosure(outcome, values, threshold):
-    """Two rounded disclosures bound a gap to within one minor unit. Audit proves the exact margin."""
-    if type(outcome) is Tie:
-        tied = outcome.candidate_ids
-        amounts = [values[key] for key in tied]
-        require(amounts[0] == max(values.values()) and amounts == sorted(amounts, reverse=True),
-                "inconsistent disclosed tie order")
-        for key, amount in values.items():
-            gap = amounts[0] - amount
-            if key in tied:
-                require(gap <= threshold + 1, "inconsistent disclosed tie")
-            else:
-                require(gap + 1 > threshold, "omitted tied disclosure")
-        return
-    require(type(outcome) is Recommended, "expected a recorded financial comparison")
-    others = (value for key, value in values.items() if key != outcome.selected_id)
-    gap = values[outcome.selected_id] - max(others)
-    require(gap >= 0 and abs(float(gap) - outcome.margin) <= 1, "inconsistent disclosed recommendation or margin")
-
-
-def _financial_objective(policy):
-    ledger = policy.ledger
-    if any(grant.objective in ("year1_revenue", "incremental_npv") for grant in comparison_grants(policy)):
-        return True
-    return any(fact.field == "objective" and fact.applicability == ledger.scope and fact.fact_id in ledger.resolved_ids
-               for fact in ledger.facts)
-
-
-def _check_margin(decision, values):
-    outcome = decision.outcome
-    threshold = Decimal(str(decision.uncertainty))
-    if "settlement" in decision.required_evidence and _financial_objective(decision.plan.policy):
-        _check_disclosure(outcome, values, threshold)
-        return
-    if type(outcome) is Tie:
-        best = max(values.values())
-        tied = (name for name, value in values.items() if best - value <= threshold)
-        ordered = sorted(tied, key=lambda name: (-values[name], name))
-        require(tuple(ordered) == outcome.candidate_ids, "inconsistent tie")
-        return
-    require(type(outcome) is Recommended and not decision.holds.prohibits("recommend"),
-            "unauthorized recommendation")
-    others = (value for name, value in values.items() if name != outcome.selected_id)
-    gap = values[outcome.selected_id] - max(others)
-    margin = gap if type(gap) is int else float(gap)
-    require(gap > threshold and margin == outcome.margin, "inconsistent recommendation or margin")
-
-
-def _check_hold_sources(decision, feasible):
-    sources = [decision.plan.policy.holds]
-    if decision.plan.baseline:
-        sources.append(decision.plan.baseline.holds)
-    sources.extend(item.model.holds for item in feasible)
-    sources.extend(item.receipt.holds for item in decision.receipts)
-    require(set(decision.holds.holds) == {hold for source in sources for hold in source.holds},
-            "unbound decision hold")
-
-
-def _check_conclusion(decision):
-    """Check the recorded margin against the sealed metric, without pricing or selecting a replacement."""
-    outcome = decision.outcome
-    feasible = tuple(item for item in decision.plan.candidates if item.model.feasible)
-    _check_hold_sources(decision, feasible)
-    policy = decision.plan.policy
-    uses = domain.effective_permitted_uses(
-        outcome, policy.granted_uses, decision.holds, policy.ledger.assurance_level,
-        reviewed_uses=policy.reviewed_uses, accountable_uses=policy.accountable_uses,
-    )
-    require(decision.permitted_uses == uses, "inconsistent permitted uses")
-    require(type(outcome) is not Recommended or "recommend" in uses, "unauthorized recommendation")
-    with localcontext(Context(prec=680)):
-        values = _comparison_values(decision)
-        missing = tuple(item.candidate_id for item in feasible if item.candidate_id not in values)
-        reasons = _withholding_reasons(decision, feasible, missing)
-        if reasons or type(outcome) is Withheld:
-            require(type(outcome) is Withheld and outcome.required_evidence == reasons,
-                    "inconsistent withholding reasons")
-        elif missing:
-            require(type(outcome) is NeedsVerification and outcome.missing == missing, "verification gaps")
-        else:
-            _check_margin(decision, values)
-
-
 def _register_value(token, fact):
     kind = domain.FIELD_SPECS[fact.field].value_type
     if kind == "text":
@@ -281,36 +111,6 @@ def _check_register(data, facts, *, csv_source):
     require(not expected, "missing register evidence")
 
 
-def _check_span(view, span, digest):
-    require(span.end_utf8 <= len(view), "evidence span outside source view")
-    content = view[span.start_utf8:span.end_utf8]
-    content.decode("utf-8")
-    require(sha256(content).hexdigest() == digest, "source evidence span hash mismatch")
-
-
-def _check_blocks(ledger, evidence, read, prefix="evidence/"):
-    """Check citation bytes against the bound UTF-8 views, including partial anchors."""
-    anchors = defaultdict(list)
-    for item in ledger.instruments + ledger.grants + ledger.restrictions + ledger.deltas:
-        for anchor in item.anchors:
-            anchors[anchor.block_id].append(anchor)
-    blocks = defaultdict(list)
-    for block in ledger.blocks:
-        blocks[block.source_id, block.revision].append(block)
-    revisions = {doc.logical_id: doc.revision for doc in ledger.documents}
-    for (source_id, revision), group in blocks.items():
-        require(revisions.get(source_id, revision) == revision, "source view revision mismatch")
-        name = f"{prefix}views/{source_id}.txt"
-        require(name in evidence, "missing source view")
-        view = read(name)
-        view.decode("utf-8")
-        for block in group:
-            require(block.view_sha256 == evidence[name], "source view hash mismatch")
-            _check_span(view, block, block.content_sha256)
-            for anchor in anchors[block.block_id]:
-                _check_span(view, anchor, anchor.quote_sha256)
-
-
 def _check_sources(ledger, evidence, read, prefix="evidence/"):
     by_digest = defaultdict(list)
     for name, digest in evidence.items():
@@ -329,7 +129,6 @@ def _check_sources(ledger, evidence, read, prefix="evidence/"):
         csv_source = name.lower().endswith(".csv") or source.source_id.lower().endswith(".csv")
         if csv_source or any(re.fullmatch(r"line:\d+", fact.locator) for fact in facts):
             _check_register(read(name), facts, csv_source=csv_source)
-    _check_blocks(ledger, evidence, read, prefix=prefix)
 
 
 def _check_load(artifact, document):
@@ -526,8 +325,6 @@ def _check_evidence(artifact, members):
         receipts.append(decision.plan.baseline)
     specs = {candidate.model.spec for candidate in decision.plan.candidates}
     specs.update(receipt.execution.model.spec for receipt in receipts)
-    for spec in specs:
-        _check_roof_claims(spec)
     baseline = decision.plan.baseline.execution.model.spec.ledger if decision.plan.baseline else None
     has_parent = any(name.startswith("evidence/parent/") for name in sources)
     ledgers = {spec.ledger for spec in specs}
@@ -539,40 +336,36 @@ def _check_evidence(artifact, members):
         _check_run(receipt, native[receipt.run_id], read)
 
 
-def _verify(members: dict[str, tuple[ZipInfo, memoryview]], *,
-            trusted_reviews: tuple[ReviewAttestation, ...]) -> StudyArtifact:
-    for name in (STUDY, "decision.json", "decision.md", "decision.csv", "package.json", "SHA256SUMS"):
-        require(name in members and members[name][0].file_size, "missing or empty handover document: " + name)
+def _verify(members: dict[str, tuple[ZipInfo, memoryview]]) -> StudyArtifact:
     sealed = b"".join(_checked_chunks(*members[STUDY]))
-    artifact = domain.decode_record(sealed, trusted_reviews=trusted_reviews)
+    artifact = domain.decode_record(sealed)
     require(type(artifact) is StudyArtifact, "expected sealed StudyArtifact")
-    expected = documents(artifact)
-    names = expected.keys() | {asset.name for asset in artifact.assets}
-    require(members.keys() == names, "missing or unbound handover member")
+    paths = asset_paths(artifact)
+    inputs = {name: b"".join(_checked_chunks(*members[name])) for name in (DESIGN, RUN) if name in paths}
+    expected = documents(artifact, assets=inputs)
+    require(members.keys() == expected.keys() | set(paths.values()), "missing or unbound handover member")
     for name, content in expected.items():
         require(members[name][0].file_size == len(content), "handover projection mismatch: " + name)
         observed = sealed if name == STUDY else b"".join(_checked_chunks(*members[name]))
         require(observed == content, "handover projection mismatch: " + name)
+    logical = {name: members[path] for name, path in paths.items()}
     for asset in artifact.assets:
         digest = sha256()
-        for chunk in _checked_chunks(*members[asset.name]):
+        for chunk in _checked_chunks(*logical[asset.name]):
             digest.update(chunk)
         require(digest.hexdigest() == asset.sha256, "changed handover asset")
-    _check_conclusion(artifact.adjudication)
-    _check_evidence(artifact, members)
+    _check_evidence(artifact, logical)
     return artifact
 
 
-def verify_archive(data: bytes, *, trusted_reviews: tuple[ReviewAttestation, ...] = ()) -> StudyArtifact:
-    """Recover a study using only review attestations authenticated by the receiving host."""
+def verify_archive(data: bytes) -> StudyArtifact:
+    """Validate inventory, canonical projections and physical readback without launching a simulator."""
     require(type(data) is bytes, "expected handover ZIP bytes")
-    require(type(trusted_reviews) is tuple and all(type(item) is ReviewAttestation for item in trusted_reviews),
-            "expected independently authenticated review attestations")
     require(data[-22:-18] == b"PK\x05\x06" and data[-2:] == b"\0\0", "invalid handover ZIP ending")
     try:
         with ZipFile(BytesIO(data)) as archive:
             require(not archive.comment, "unbound ZIP comment")
-            return _verify(_inventory(archive, data), trusted_reviews=trusted_reviews)
+            return _verify(_inventory(archive, data))
     except (BadZipFile, EOFError, OSError, RuntimeError, struct.error, zlib.error, csv.Error, TypeError,
             AttributeError, LookupError, OverflowError, UnicodeError) as error:
         raise ValueError("invalid handover ZIP or sealed study") from error
