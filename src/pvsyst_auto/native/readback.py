@@ -91,7 +91,7 @@ def intervals(data: bytes, *, contract: OutputContract, source_sha256: str, sfi:
 def observe(root: Path, plan: NativeExecutionPlan) -> tuple[SavedModel, IntervalReadback, str]:
     inputs = inventory(root, plan, completed=True)
     saved = saved_model(plan, inputs)
-    raw = read_regular(root / RESULT)
+    raw = read_regular(root / RESULT, within=root)
     readback = intervals(raw, contract=plan.output, source_sha256=digest(inputs[one(plan, "MET").name]),
                          sfi=inputs[one(plan, "SFI").name], utc_offset_minutes=site_offset(plan, inputs))
     return saved, readback, digest(raw)

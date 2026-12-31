@@ -1,9 +1,9 @@
-"""Workspace paths and atomic, write-once study files."""
+"""Workspace paths and write-once study files."""
 
-import os
 from pathlib import Path, PureWindowsPath
-import stat
 from tempfile import NamedTemporaryFile
+
+from ..service import checked_workspace_path, publish_new_file
 
 
 def relative_parts(name: str) -> list[str]:
@@ -32,8 +32,7 @@ def _write_once(path: Path, data: bytes) -> None:
     try:
         with stream:
             stream.write(data)
-        # Publish only the complete file. A concurrent writer cannot replace an existing name.
-        os.link(temporary, path)
+        publish_new_file(temporary, path, data)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -44,29 +43,14 @@ class Workspace:
         if not self.root.is_dir():
             raise ValueError("Select a workspace directory")
 
-    def _checked(self, parts: list[str]) -> Path:
-        path = self.root
-        for part in parts:
-            path /= part
-            try:
-                info = path.lstat()
-            except FileNotFoundError:
-                continue
-            if (stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-                    or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) and info.st_nlink == 1)):
-                raise ValueError("Linked or special workspace file")
-        resolved = path.resolve()
-        if not resolved.is_relative_to(self.root):
-            raise ValueError("Path outside workspace")
-        if parts[0] != ".pvsyst" and resolved.is_relative_to(self.root / ".pvsyst"):
-            raise ValueError("Reserved workspace directory")
-        return path
+    def _checked(self, parts: list[str], *, internal: bool = False) -> Path:
+        return checked_workspace_path(self.root, parts, internal=internal)
 
     def path(self, name: str) -> Path:
         return self._checked(relative_parts(name))
 
     def study_path(self, study_id: str, name: str) -> Path:
-        return self._checked([".pvsyst", "studies", short_name(study_id), *relative_parts(name)])
+        return self._checked([".pvsyst", "studies", short_name(study_id), *relative_parts(name)], internal=True)
 
     def output(self, name: str, data: bytes) -> None:
         _write_once(self.path(name), data)

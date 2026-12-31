@@ -129,32 +129,44 @@ def check_inventory(plan: NativeExecutionPlan, inputs: Mapping[str, bytes]) -> N
     require(inputs[one(plan, "SFI").name] == emit_sfi(plan.output), "required_channel_missing: SFI mismatch")
 
 
+def is_path_link(info: os.stat_result) -> bool:
+    # Cloud placeholders can carry a reparse tag without redirecting the path.
+    return stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) in (
+        stat.IO_REPARSE_TAG_SYMLINK, stat.IO_REPARSE_TAG_MOUNT_POINT,
+    )
+
+
 def _check_entry(info, *, directory: bool) -> None:
-    require(not stat.S_ISLNK(info.st_mode) and not getattr(info, "st_file_attributes", 0)
-            & stat.FILE_ATTRIBUTE_REPARSE_POINT, "linked native path")
-    require(stat.S_ISDIR(info.st_mode) or (not directory and stat.S_ISREG(info.st_mode)
-            and info.st_nlink == 1), "unsafe native file")
+    require(not is_path_link(info), "linked native path")
+    require(stat.S_ISDIR(info.st_mode) or (not directory and stat.S_ISREG(info.st_mode)), "unsafe native file")
 
 
-def guard_path(path: Path) -> None:
-    for part in (path, *path.parents):
+def guard_path(path: Path, *, within: Path | None = None) -> None:
+    """Check the entry and, for workspace files, each directory from the given root."""
+    part = path if within is None else within
+    segments = path.relative_to(part).parts
+    require(".." not in segments, "native path outside workspace")
+    for name in ("", *segments):
+        part /= name
         try:
             info = part.lstat()
         except FileNotFoundError:
-            continue
+            break
         _check_entry(info, directory=part != path)
 
 
-def read_regular(path: Path) -> bytes:
-    guard_path(path)
+def read_regular(path: Path, *, within: Path | None = None) -> bytes:
+    guard_path(path, within=within)
     require(path.is_file(), "missing native file")
     with path.open("rb") as stream:
         before = os.fstat(stream.fileno())
         _check_entry(before, directory=False)
         data = stream.read()
-        after = path.stat()
-    require(os.path.samestat(before, after) and before.st_mtime_ns == after.st_mtime_ns
-            and before.st_size == len(data) == after.st_size, "native file changed during read")
+        after = path.lstat()
+    _check_entry(after, directory=False)
+    require(before.st_dev == after.st_dev and before.st_ino == after.st_ino
+            and before.st_mtime_ns == after.st_mtime_ns and before.st_size == len(data) == after.st_size,
+            "native file changed during read")
     return data
 
 
@@ -168,7 +180,7 @@ def create_workspace(root: Path) -> None:
 def write_input(root: Path, item: Dependency, data: bytes) -> None:
     require(digest(data) == item.sha256, "stale native dependency")
     path = root / relative(item)
-    guard_path(path)
+    guard_path(path, within=root)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("xb") as stream:
         stream.write(data)
@@ -197,6 +209,6 @@ def inventory(root: Path, plan: NativeExecutionPlan, *, completed: bool) -> dict
                     if not (completed and name in _EMPTY_FAVORITES and info.st_size == 0):
                         actual.add(name)
     require(actual == expected, "missing, stale or unbound workspace files")
-    inputs = {item.name: read_regular(root / relative(item)) for item in plan.dependencies}
+    inputs = {item.name: read_regular(root / relative(item), within=root) for item in plan.dependencies}
     check_inventory(plan, inputs)
     return inputs

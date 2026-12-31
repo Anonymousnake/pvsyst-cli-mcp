@@ -8,6 +8,8 @@ from pathlib import Path
 import stat
 from sys import float_info
 
+from .materialize import is_path_link
+
 
 __all__ = (
     "discover_pvsyst_roots", "search_catalog", "resolve_component_path", "inspect_component_file",
@@ -94,8 +96,7 @@ def _visible(name: str, info: os.stat_result, *, explicit: bool = False) -> bool
     # A supplied absolute path may cross a hidden parent such as AppData.
     if attributes & stat.FILE_ATTRIBUTE_HIDDEN and not (explicit and stat.S_ISDIR(info.st_mode)):
         return False
-    return (not name.startswith(".") and name.casefold() not in _SKIP
-            and not attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT and not stat.S_ISLNK(info.st_mode))
+    return not name.startswith(".") and name.casefold() not in _SKIP and not is_path_link(info)
 
 
 def _walk(folder: Path, depth: int = 4) -> Iterator[Path]:
@@ -134,12 +135,6 @@ def _files(roots: tuple[Path, ...], kind: str) -> Iterator[tuple[Path, str, Path
                 folders = (root.name, *path.relative_to(root).parts[:-1])
                 if not any(part.casefold() in ("meteo", "sites") for part in folders):
                     continue
-            # Windows DirEntry.stat() reports zero links even for a regular file.
-            try:
-                if path.lstat().st_nlink != 1:
-                    continue
-            except OSError:
-                continue
             seen.add(path)
             yield path, _KINDS.get(suffix, "site"), root
 
@@ -288,7 +283,7 @@ def _read_component(path: Path) -> tuple[dict, bytes]:
     if kind not in ("PAN", "OND"):
         raise ValueError("expected a PAN or OND file")
     info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not _visible(path.name, info):
+    if not stat.S_ISREG(info.st_mode) or not _visible(path.name, info):
         raise ValueError("expected a regular component file")
     # Read once so the parsed fields and duplicate check always refer to the same bytes.
     with path.open("rb") as stream:
@@ -395,7 +390,7 @@ def _direct_file(path: Path, base: Path) -> bool:
             info = current.lstat()
             if not _visible(part, info, explicit=True):
                 return False
-        return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+        return stat.S_ISREG(info.st_mode)
     except (OSError, ValueError):
         return False
 

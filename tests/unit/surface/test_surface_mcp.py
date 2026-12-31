@@ -129,14 +129,24 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
 
     def test_workspace_rejects_escape_linked_files_and_overwrite(self):
         workspace = self.operations.workspace
-        workspace.write_study("屋顶-1", "summary.json", b"{}")
         target = workspace.root / ".pvsyst/studies/屋顶-1/summary.json"
-        with self.assertRaises(FileExistsError):
-            workspace.write_study("屋顶-1", "summary.json", b"changed")
+        with patch("os.link", side_effect=OSError("hard links unavailable")):
+            workspace.write_study("屋顶-1", "summary.json", b"{}")
+            with self.assertRaises(FileExistsError):
+                workspace.write_study("屋顶-1", "summary.json", b"changed")
         self.assertEqual(target.read_bytes(), b"{}")
         self.assertEqual(list(target.parent.iterdir()), [target])
-        (workspace.root / "link.json").hardlink_to(target)
-        for path in ("../file", "C:/file", "folder/../file", "a:stream", ".pvsyst/file", "nul.txt", "link.json"):
+        regular = workspace.root / "regular.json"
+        regular.write_bytes(b"public")
+        (workspace.root / "link.json").hardlink_to(regular)
+        self.assertEqual(workspace.path("link.json").read_bytes(), b"public")
+        cloud = Mock(st_mode=regular.stat().st_mode, st_nlink=0, st_file_attributes=0x400, st_reparse_tag=0x9000001A)
+        with patch.object(Path, "lstat", return_value=cloud):
+            self.assertEqual(workspace.path("regular.json"), regular)
+            for tag in (0xA000000C, 0xA0000003):
+                cloud.st_reparse_tag = tag
+                self.assertRaises(ValueError, workspace.path, "link/file")
+        for path in ("../file", "C:/file", "folder/../file", "a:stream", ".pvsyst/file", "nul.txt"):
             with self.subTest(path=path):
                 self.assertEqual(invoke(self.operations, "pv_inspect", dict(paths=[path]))["status"], "invalid")
         with self.assertRaises(ValueError):

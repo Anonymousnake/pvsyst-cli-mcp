@@ -2,7 +2,7 @@
 
 **English** · [简体中文](README.zh-CN.md) · [Migration from v0.109.0](docs/v2/migration-guide.md) · [MIT license](LICENSE)
 
-**V2 · 0.220.0 engineering contract**
+**V2 · 0.220.1 engineering contract**
 
 Design fixed-tilt ground arrays and conventional commercial and industrial roofs on Windows x64. The CLI and MCP server share 11 tools for finding local equipment, simulating options, pricing results and exporting a study. The [contract](docs/v2/v2-contracts.md) defines the requests and the [capability ledger](docs/v2/capability-ledger.json) identifies their checks.
 
@@ -13,7 +13,7 @@ Use a tested Windows wheel and a licensed PVsyst 8 installation for native simul
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install ".\pvsyst_cli_mcp-0.220.0-cp310-abi3-win_amd64.whl[pdf]"
+python -m pip install ".\pvsyst_cli_mcp-0.220.1-cp310-abi3-win_amd64.whl[pdf]"
 ```
 
 Set `PVSYST_WORKSPACE` to a dedicated project directory or start in that directory. Launch `pvsyst-mcp` or `pvsyst-cli-mcp` from the same environment for MCP over stdio. Set `PVSYST_CLI` if the executable is outside the default installation. Internal study data belongs in `.pvsyst/studies/<study_id>/`. Use relative paths and new destination names for exports.

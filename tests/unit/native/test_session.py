@@ -2,12 +2,13 @@ from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from pvsyst_auto import bootstrap
 from pvsyst_auto.domain import Dependency, OutputContract
-from pvsyst_auto.native.materialize import guard_path, materialization_digest, relative
+from pvsyst_auto.native.materialize import guard_path, materialization_digest, read_regular, relative
 from pvsyst_auto.native.outputs import emit_sfi, validate_readback
 from pvsyst_auto.native.readback import intervals
 from pvsyst_auto.native.receipt import Launch, journal
@@ -129,14 +130,24 @@ class WorkspaceTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 relative(replace(pan, name=name))
 
-    def test_linked_file_is_not_an_isolated_dependency(self):
+    def test_native_reads_accept_regular_aliases_and_cloud_files_within_bounds(self):
         with TemporaryDirectory() as temporary:
             source = Path(temporary) / "a.txt"
             source.write_bytes(b"original")
             target = source.with_name("b.txt")
             target.hardlink_to(source)
-            with self.assertRaisesRegex(ValueError, "unsafe native file"):
-                guard_path(target)
+            self.assertEqual(read_regular(target, within=source.parent), b"original")
+            cloud = SimpleNamespace(st_mode=source.stat().st_mode, st_nlink=0, st_dev=1, st_ino=0,
+                                    st_file_attributes=0x400, st_reparse_tag=0x9000001A, st_size=8, st_mtime_ns=1)
+            with patch.object(Path, "lstat", return_value=cloud), patch("os.fstat", return_value=cloud):
+                self.assertEqual(read_regular(target), b"original")
+                cloud.st_reparse_tag = 0xA000000C
+                self.assertRaisesRegex(ValueError, "linked native path", guard_path, target)
+            root = source.parent
+            junction = SimpleNamespace(st_mode=root.stat().st_mode, st_reparse_tag=0xA0000003)
+            with patch.object(Path, "lstat", side_effect=[root.stat(), junction]):
+                self.assertRaisesRegex(ValueError, "linked native path", guard_path, root / "dir/a.txt", within=root)
+            self.assertRaises(ValueError, guard_path, source.parent / ".." / source.name, within=source.parent)
 
     def test_profile_selection_restored_without_rolling_back_other_fields(self):
         with TemporaryDirectory() as temporary:

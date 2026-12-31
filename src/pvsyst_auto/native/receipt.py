@@ -18,7 +18,7 @@ from .windows import UncertainLaunch, check_recovery_lock, track_reservation
 def journal(directory: Path):
     path = directory / "native-attempts.sqlite3"
     for suffix in ("", "-journal", "-wal", "-shm"):
-        guard_path(path.with_name(path.name + suffix))
+        guard_path(path.with_name(path.name + suffix), within=directory)
     directory.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(path, timeout=30)) as database:
         database.row_factory = sqlite3.Row

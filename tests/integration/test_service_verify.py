@@ -38,7 +38,8 @@ class OfflineServiceTests(unittest.TestCase):
         request = dict(action="create", kind="OND", destination="devices/Grid.OND",
                        nameplate=dict(model="Grid20", manufacturer="Demo", pnom_kw=20, vmin_mppt_v=200,
                                       vmax_mppt_v=950, vmax_abs_v=1100, imax_mppt_a=40))
-        created = service.component(root, **request)
+        with patch("os.link", side_effect=OSError("hard links unavailable")):
+            created = service.component(root, **request)
         self.assertEqual(created["path"], "devices/Grid.OND")
         self.assertIn("效率曲线", created["unverified_items"][0])
         self.assertEqual(created["provenance"]["defaults"][0]["parameter"], "efficiency_curve")

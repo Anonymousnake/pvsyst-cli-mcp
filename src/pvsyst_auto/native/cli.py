@@ -112,6 +112,7 @@ class NativeBackend:
                             original_request_sha256, effective_request_sha256)
             try:
                 root = self.workspace / launch.launch_id / "PVsyst8.1_Data"
+                guard_path(root, within=self.workspace)
                 run = WorkspaceRun(Simulation(root, plan), launch, profile, self.transport, self.inputs)
                 if launch.run_id is not None:
                     run.replay()
@@ -189,7 +190,8 @@ class WorkspaceRun:
     def seal_receipt(self) -> NativeReceipt:
         require(self.phase == "verified", "mandatory_readback")
         inventory(self.simulation.workspace, self.simulation.plan, completed=True)
-        require(digest(read_regular(self.simulation.result)) == self.observations[2], "result changed before sealing")
+        data = read_regular(self.simulation.result, within=self.simulation.workspace)
+        require(digest(data) == self.observations[2], "result changed before sealing")
         receipt = self.launch.seal(self.observations)
         self.phase = "sealed"
         return receipt

@@ -1,4 +1,4 @@
-# V2 engineering contract for v0.220.0
+# V2 engineering contract for v0.220.1
 
 The product covers fixed-tilt ground arrays and conventional commercial and industrial roofs. Use the tagged v0.109.0 product only as an external reference. The [migration guide](migration-guide.md) maps its 34 tool names to current work. [Interface notes](w2-interfaces.md) specify Python ownership.
 
@@ -24,8 +24,8 @@ MCP, the Python registry and the CLI share strict requests and one study service
 
 Unknown request fields, duplicate JSON keys and non-finite numbers are invalid. The CLI accepts a single JSON object with `--json -` or individual flags derived from the request schema. Convert underscores to hyphens for flags. Repeat `--paths` or `--candidates` for each item. Pass nested objects as JSON. The `mcp-serve` entry point starts the transport.
 
-* **Status and discovery.** Status takes no fields. Catalog accepts `kind` (default `components`, or `modules`, `inverters`, `sites`, `projects`, `variants`), `query`, `project`, `source` (default `all`, or `workspace`, `pvsyst_user`, `pvsyst_builtin`), `limit` (50) and `offset` (0). Use `sites` for local weather. Inspect accepts a nonempty `paths` array of relative file names.
-* **Components.** Specify `kind` as `PAN` or `OND` and `action` as `inspect` with a `source`, or `create` with a `nameplate` object. A new file may have a `destination`. Keep electrical ratings, operating conditions, units and missing values distinct.
+* **Status and discovery.** Status takes no fields. Catalog accepts `kind` (default `components`, or `modules`, `inverters`, `sites`, `projects`, `variants`), `query`, `project`, `source` (default `all`, or `workspace`, `pvsyst_user`, `pvsyst_builtin`), `limit` (50) and `offset` (0). Use `sites` for local weather. An empty equipment search includes a `hint` about finding the manufacturer’s datasheet. Inspect accepts a nonempty `paths` array of relative file names.
+* **Components.** Specify `kind` as `PAN` or `OND` and `action` as `inspect` with a `source`, or `create` with a `nameplate` object. A new file may have a `destination`. For PAN files, `nameplate.iam_mode` accepts `FresnelAR` (default) or `Fresnel` for plain glass. An explicit `nameplate.iam_profile` overrides the glass curve with 2 to 9 pairs of angle in degrees and factor in [0, 1]. Angles must increase strictly from 0 to 90. Keep electrical ratings, operating conditions, units and missing values distinct.
 * **Simulation fields.** Design, comparison and native run accept optional `study_id`, `pricing`, `preview_only` (false) and `request_id`. Reuse a request identifier only for the same inputs. Never automatically retry a failed native start.
 * **Design.** Supply `design` and optionally `base_run` to start a child from a saved run. Design inputs include `family` (`fixed_ground` or `ci_roof`), `site`, `weather`, `module`, `inverter`, `geometry` (one plane or a list), `wiring`, `target_kwp`, `total_quantity`, `export_limit_kw`, `approved_capacity_kw`, `losses`, `temperatures`, `load` and `documents`. Only supply fields needed for this study. Use measured physical limits when available.
 * **Comparison.** Supply at least two `candidates`. Each has a `name` and exactly one of `design` or `run_id`. Use `base` for shared design inputs and change only the parameters under study. Use `objective` of `energy` (default), `year1_revenue`, `npv` or `incremental_npv`. Identify a baseline using `reference` where needed. Never substitute energy ranking for a missing price basis.
@@ -66,7 +66,7 @@ The domain owns immutable, independently versioned records. Validate at construc
 | `Adjudication` | Single outcome and supporting engineering findings |
 | `StudyArtifact` | Study inputs, candidate results, settlement, decision and asset inventory |
 
-Keep private state in `.pvsyst/studies/<study_id>/`. Workspace inputs and outputs stay within the root. Reject traversal, reserved Windows names, links and conflicting writes. Publish complete files atomically. Content identities for source bytes, native inputs, saved results and archive checks are internal. Receipts bind content without claiming a digital signature.
+Keep private state in `.pvsyst/studies/<study_id>/`. Workspace inputs and outputs stay within the root. Reject traversal, reserved Windows names, symbolic links, junctions and conflicting writes. Accept regular hard-linked files and cloud placeholders. Publish staged files atomically where hard links are supported. Otherwise create the destination exclusively and remove incomplete writes on failure. Content identities for source bytes, native inputs, saved results and archive checks are internal. Receipts bind content without claiming a digital signature.
 
 ## Surface gates
 

@@ -22,7 +22,7 @@ def _convert(cli, runtime, root, arguments, target):
     with protect_profile(cli.profile, root):
         run_contained([str(cli.executable), *arguments], root, cli.timeout, lambda: None, before_resume=ready)
     require(target.is_file(), "PVsystCLI did not produce " + target.suffix)
-    return read_regular(target)
+    return read_regular(target, within=root)
 
 
 def _label_site(data, site):
@@ -72,7 +72,8 @@ def convert_station(cli: PVsystCLI, runtime: Runtime, series: WeatherSeries, *, 
         _validate_site(site_bytes, identifier, latitude, longitude, altitude, offset)
         convert = ["convert-meteo", f"-icf:{station}", f"-imf:{format_file}", f"-isf:{sit}", f"-omf:{met}", "-imt:0"]
         met_bytes = _convert(cli, runtime, root, convert, met)
-        require(b"End of PVObject pvMeteo" in met_bytes and read_regular(sit) == site_bytes, "invalid conversion")
+        require(b"End of PVObject pvMeteo" in met_bytes and read_regular(sit, within=root) == site_bytes,
+                "invalid conversion")
         if identifier != site:
             return _label_site(met_bytes, site), _label_site(site_bytes, site)
         return met_bytes, site_bytes

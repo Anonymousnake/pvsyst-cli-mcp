@@ -2,7 +2,7 @@
 
 [English](README.md) · **简体中文** · [从 v0.109.0 迁移](docs/v2/migration-guide.md) · [MIT 许可证](LICENSE)
 
-**V2 · 0.220.0 工程契约**
+**V2 · 0.220.1 工程契约**
 
 面向 Windows x64 上的固定倾角地面电站和常规工商业屋顶。CLI 与 MCP 共用 11 个工具，可查本机设备、模拟方案、重算收益并交付项目。[接口契约](docs/v2/v2-contracts.md)列出参数，[能力台账](docs/v2/capability-ledger.json)列出对应验证。
 
@@ -13,7 +13,7 @@
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install ".\pvsyst_cli_mcp-0.220.0-cp310-abi3-win_amd64.whl[pdf]"
+python -m pip install ".\pvsyst_cli_mcp-0.220.1-cp310-abi3-win_amd64.whl[pdf]"
 ```
 
 将 `PVSYST_WORKSPACE` 设为独立项目目录，默认使用当前目录。MCP 客户端可从同一环境启动 `pvsyst-mcp` 或 `pvsyst-cli-mcp`，通过标准输入输出通信。若程序装在其他位置，可设置 `PVSYST_CLI`。研究数据保存在 `.pvsyst/studies/<study_id>/`。文件使用工作区相对路径，导出请选择新文件名。

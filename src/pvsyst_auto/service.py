@@ -112,7 +112,10 @@ def _name(value):
 
 def _path(root, name, *, internal=False):
     require(type(name) is str and name and not PureWindowsPath(name).anchor, "use a workspace-relative path")
-    parts = name.replace("\\", "/").split("/")
+    return checked_workspace_path(root, name.replace("\\", "/").split("/"), internal=internal)
+
+
+def checked_workspace_path(root: Path, parts: list[str], *, internal: bool = False) -> Path:
     require(internal or parts[0].casefold() != ".pvsyst", "reserved workspace directory")
     path = root
     for part in parts:
@@ -123,13 +126,35 @@ def _path(root, name, *, internal=False):
             info = path.lstat()
         except FileNotFoundError:
             continue
-        require(not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-                and (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) and info.st_nlink == 1),
+        linked = stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) in (
+            stat.IO_REPARSE_TAG_SYMLINK, stat.IO_REPARSE_TAG_MOUNT_POINT,
+        )
+        require(not linked and (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)),
                 "linked or special workspace path")
     resolved = path.resolve()
     require(resolved.is_relative_to(root) and (internal or not resolved.is_relative_to(root / ".pvsyst")),
             "path outside workspace")
     return path
+
+
+def publish_new_file(temporary: Path, path: Path, data: bytes) -> None:
+    """Link the staged bytes, or reserve the destination exclusively on other filesystems."""
+    try:
+        os.link(temporary, path)
+        return
+    except FileExistsError:
+        raise
+    except OSError:
+        pass
+    # Only clean up a file we successfully created, including on a failed flush.
+    out = path.open("xb")
+    try:
+        with out:
+            if out.write(data) != len(data):
+                raise OSError("incomplete workspace write")
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
 
 
 def _publish(path, data, *, update=False):
@@ -142,7 +167,7 @@ def _publish(path, data, *, update=False):
         if update:
             os.replace(temporary, path)
         else:
-            os.link(temporary, path)
+            publish_new_file(temporary, path, data)
     finally:
         temporary.unlink(missing_ok=True)
 

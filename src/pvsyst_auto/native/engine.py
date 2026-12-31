@@ -14,7 +14,7 @@ from .cli import NativeBackend, PVsystCLI
 from .compiler import Compilation, compile_field, verify_scene
 from .conversion import convert_station
 from .materialize import (
-    RESULT, check_inventory, digest, materialization_digest, one, read_regular, relative, safe_name,
+    RESULT, check_inventory, digest, guard_path, materialization_digest, one, read_regular, relative, safe_name,
 )
 from .outputs import emit_sfi
 from .readback import intervals
@@ -69,7 +69,7 @@ def _workspace_file(root, name, *, folder=None):
     require(len(choices) == 1, f"missing or ambiguous file {name}")
     path = choices.pop()
     require(path.resolve().is_relative_to(root), "native path outside workspace")
-    return path, read_regular(path)
+    return path, read_regular(path, within=root)
 
 
 def _project_files(root, project, variant):
@@ -92,7 +92,7 @@ def _project_files(root, project, variant):
         matches = list(prj.parent.glob(prj.stem + ".VC?"))
         require(len(matches) == 1, "select one project variant")
         vc = matches[0]
-    saved = read_regular(vc)
+    saved = read_regular(vc, within=root)
     body = lines(saved)
     arrays = [own_fields(array) for array in blocks(body, "pvSubArray")]
     names = [("MET", "Meteo", value(own_fields(single(lines(data), "pvProject")), "MeteoFileName")),
@@ -313,8 +313,9 @@ class NativeFiles:
         roots = catalog.discover_pvsyst_roots(root)
         direct = name if name.is_absolute() else root / name
         if direct.is_file():
-            require(any(direct.resolve().is_relative_to(folder) for folder in roots), "unknown station root")
-            read_regular(direct)
+            base = next((folder for folder in roots if direct.is_relative_to(folder)), None)
+            require(base is not None and direct.resolve().is_relative_to(base), "unknown station root")
+            read_regular(direct, within=base)
             return direct
         matches = [Path(item["path"]) for item in catalog.search_catalog(root, "sites", query=name.name, limit=2**63-1)
                    if item["name"].casefold() == name.name.casefold()]
@@ -361,7 +362,7 @@ class WindowsEngine:
     version = "8.1.7.49382"
 
     def __init__(self, executable: Path, workspace: Path, *, timeout=120):
-        self.workspace = workspace.resolve()
+        self.workspace = workspace.absolute()
         self.transport = PVsystCLI(executable.resolve(), timeout)
 
     @cached_property
@@ -377,10 +378,11 @@ class WindowsEngine:
                                offset=station.offset)
 
     def backend(self, inputs, *, case_id, budget=None, replay=False):
+        guard_path(self.workspace, within=self.workspace.parent)
         return NativeBackend(inputs=inputs, workspace=self.workspace / ("replay" if replay else "runs"),
                              transport=self.transport, case_sha256=case_id, budget=budget)
 
     def results(self, receipt, *, replay=False):
         launch = receipt.attempts[-1].launch_id
         root = self.workspace / ("replay" if replay else "runs") / launch / "PVsyst8.1_Data"
-        return read_regular(root / RESULT)
+        return read_regular(root / RESULT, within=self.workspace)
