@@ -19,36 +19,36 @@
     {
       "id": "surface",
       "bucket": "A",
-      "description": "Runtime and license administration, diagnostics, catalog search, typed MCP and CLI, compact/full parity",
+      "description": "11 direct MCP and CLI tools for local discovery, design, simulation, comparison, pricing and delivery. Responses preserve provenance (facts, assumptions, defaults) and unverified_items.",
       "status": "verified",
-      "gate": "W4: Default SDK listing, all 16 service calls through both transports, compact evidence and live result parity.",
+      "gate": "v0.220.0: Real SDK inventory, zero-hash requests and responses, CLI parity with an injected service, structured validation and runtime errors.",
       "evidence": [
         "tests/unit/surface/test_surface_mcp.py::SdkTests::test_real_default_listing_respects_frozen_policy",
-        "tests/integration/test_mcp_cli_parity.py::SurfaceParityTests::test_every_operation_reaches_one_identical_service_call_and_response",
-        "tests/unit/surface/test_surface_mcp.py::ProjectionTests::test_only_supplementary_tables_can_disappear",
-        "tests/live/test_w4_full_matrix.py::W4LiveTests::test_cli_and_mcp_return_identical_live_study_parity"
+        "tests/unit/surface/test_surface_mcp.py::SdkTests::test_direct_engineering_scenarios",
+        "tests/unit/surface/test_surface_mcp.py::SdkTests::test_all_bad_fields_and_service_failures_are_actionable",
+        "tests/integration/test_mcp_cli_parity.py::SurfaceParityTests::test_every_operation_reaches_one_identical_service_call_and_response"
       ]
     },
     {
       "id": "evidence",
       "bucket": "A",
-      "description": "Original PDF, CSV, register, SLD and text ingestion, revisions, scopes, citations and conflict arbitration",
+      "description": "Structured documents and direct design inputs with separate file facts, engineering assumptions, system defaults and unresolved risks.",
       "status": "verified",
-      "gate": "W4: Original documents, revision selection, qualified ratings and opposing string and settlement citations.",
+      "gate": "Source attribution, missing cells and conflicting measurements retain their original context.",
       "evidence": [
         "tests/unit/core/test_invariants.py::DocumentRegressionTests::test_missing_stc_cell_cannot_borrow_a_sibling_or_noct_value",
-        "tests/unit/modeling/test_ground.py::ReconciliationTests::test_explicit_revision_not_lexical_or_input_order",
-        "tests/unit/modeling/test_reconcile_adversarial.py::ReconciliationTests::test_installed_is_not_energized_and_opposing_states_keep_exact_citations",
-        "tests/unit/modeling/test_reconcile_adversarial.py::ReconciliationTests::test_settlement_boundary_and_deduction_disputes_are_scoped_and_nonwaivable"
+        "tests/unit/intake/test_packet_intake.py::PacketTests::test_mixed_sources_preserve_file_facts_assumptions_and_defaults",
+        "tests/unit/intake/test_packet_intake.py::PacketTests::test_inspection_conflicts_only_on_unequal_measurements"
       ]
     },
     {
       "id": "components",
       "bucket": "A",
-      "description": "PAN/OND and PVObject decoding, qualification, sourced creation, editing, single-diode fitting and component binding",
+      "description": "Local PAN/OND catalog search, file inspection and nameplate creation. Component codecs keep tracker and electrical limits distinct.",
       "status": "verified",
-      "gate": "W4: Byte-bound module and inverter decoding, total sockets, current limits and diode calibration.",
+      "gate": "Local catalog selection, PAN/OND nameplate creation, electrical readback and numerical calibration.",
       "evidence": [
+        "tests/unit/native/test_codecs.py::CatalogTests::test_nameplates_and_component_references",
         "tests/integration/test_codecs_kernel.py::ComponentKernelTests::test_module_identity_currents_and_original_byte_binding",
         "tests/integration/test_codecs_kernel.py::ComponentKernelTests::test_decoded_inverter_total_and_port_limits_reach_electrical_validation",
         "tests/integration/test_rust_kernel.py::KernelPhysicsTests::test_calibrations_against_synthetic_operating_points"
@@ -57,7 +57,7 @@
     {
       "id": "weather",
       "bucket": "A",
-      "description": "Site lookup, weather acquisition, TMY import, QA, horizon, hourly alignment, SIT/MET and monthly bias checks",
+      "description": "Local site and weather lookup, weather input in design, TMY import, clock alignment, mapped wind and station conversion.",
       "status": "verified",
       "gate": "W4: Station calendar, mapped wind, hourly import, leap boundaries and monthly integrals.",
       "evidence": [
@@ -69,10 +69,11 @@
     {
       "id": "load",
       "bucket": "A",
-      "description": "Time zones, load preparation, profiles, meter intervals and aligned schedules",
+      "description": "Load input in design, time zones, meter intervals and weather alignment.",
       "status": "verified",
       "gate": "W4: Metered intervals, time zones, screening and verified pricing alignment.",
       "evidence": [
+        "tests/unit/intake/test_packet_intake.py::PacketTests::test_direct_station_controls_subhourly_csv_and_rejects_misaligned_load",
         "tests/unit/intake/test_weather_extract.py::DemandExtractionTests::test_dst_offsets_duplicates_gaps_and_phase",
         "tests/integration/test_core_handoff.py::CoreHandoffTests::test_meter_energy_reaches_screening_once_on_the_original_time_axis",
         "tests/unit/decision/test_decision.py::PricingTests::test_price_rejects_unknown_load_unaligned_and_incomplete_evidence"
@@ -135,10 +136,11 @@
       "bucket": "A",
       "description": "Installed and proposed wiring, catalog sizing, voltage/current, strings, inverters, MPPT, array partitioning and feasibility",
       "status": "verified",
-      "gate": "W4: Installed and proposed wiring, reverse socket checks, tracker voltage and distinct current limits.",
+      "gate": "Physical terminals, installed topology, independent inverter assignments, MPPT voltage and current limits.",
       "evidence": [
-        "tests/unit/modeling/test_reconcile_adversarial.py::ReconciliationTests::test_installed_socket_cannot_be_double_booked_by_distinct_runs",
-        "tests/unit/modeling/test_reconcile_adversarial.py::ReconciliationTests::test_new_design_can_reroute_with_authority_but_not_installed_evidence",
+        "tests/unit/intake/test_packet_intake.py::PacketTests::test_reordered_register_ignores_notes_and_checks_physical_terminals",
+        "tests/unit/domain/test_records.py::DomainRecords::test_installed_topology_must_match_evidence",
+        "tests/unit/modeling/test_roof_electrical.py::ElectricalTests::test_independent_physical_inverters_and_multiple_planes",
         "tests/unit/modeling/test_roof_electrical.py::ElectricalTests::test_mppt_voltage_window_and_module_ceiling",
         "tests/integration/test_codecs_kernel.py::ComponentKernelTests::test_distinct_device_and_tracker_limits_survive_without_apportionment"
       ]
@@ -153,25 +155,25 @@
         "tests/integration/test_native_session.py::NativeSessionTests::test_hash_consistent_but_wrong_saved_configuration_fails_before_launch",
         "tests/unit/decision/test_decision.py::DiagnosticsTests::test_six_stages_have_coverage_and_separate_loss_channels",
         "tests/unit/decision/test_decision.py::PricingTests::test_subhourly_cap_and_auxiliary_energy",
-        "tests/unit/core/test_invariants.py::DocumentRegressionTests::test_grid_approval_is_not_export_and_contradictory_caps_block_claims"
+        "tests/unit/intake/test_packet_intake.py::PacketTests::test_direct_inputs_keep_zero_distinct_from_missing"
       ]
     },
     {
       "id": "workspace",
       "bucket": "A",
-      "description": "Workspace isolation, projects, variants, snapshots, transactions, file binding, caches and process ownership",
+      "description": "Human-readable .pvsyst/studies/<study_id>/ storage, path containment, atomic writes, no overwrite and profile isolation.",
       "status": "verified",
-      "gate": "W4: Workspace containment, transitive files, serialized profile access and process cleanup.",
+      "gate": "Workspace path and link validation, complete study files, serialized profile access and process cleanup.",
       "evidence": [
         "tests/integration/test_native_session.py::NativeSessionTests::test_same_profile_waits_and_revalidates_after_queue_acquisition",
-        "tests/integration/test_mcp_cli_parity.py::StdioBoundaryTests::test_real_service_rejects_paths_outside_the_workspace",
+        "tests/unit/surface/test_surface_mcp.py::SdkTests::test_workspace_rejects_escape_linked_files_and_overwrite",
         "tests/integration/test_native_session.py::NativeSessionTests::test_job_cleanup_includes_descendants_after_parent_exit"
       ]
     },
     {
       "id": "native",
       "bucket": "A",
-      "description": "SFI, CLI diagnostics, materialization, native CSV/PDF, saved-state readback, results and hash-bound receipts",
+      "description": "Native materialization, SFI, CSV/PDF, saved-state readback, results and internal integrity records.",
       "status": "verified",
       "w3": {
         "status": "verified",
@@ -190,20 +192,20 @@
     {
       "id": "jobs",
       "bucket": "A",
-      "description": "Batch execution, progress, checkpoints, cancellation, idempotency, launch budget and recovery",
+      "description": "Internal native request idempotency and recovery. No separate public job operation.",
       "status": "verified",
-      "gate": "W4: Concurrent reservations, durable timeout accounting, idempotency and uncertain-launch recovery.",
+      "gate": "Concurrent identical requests, durable timeout accounting, journal consistency and rejected dispatch after input changes.",
       "evidence": [
         "tests/integration/test_native_session.py::NativeSessionTests::test_concurrent_identical_requests_share_exactly_one_reservation",
         "tests/integration/test_native_session.py::NativeSessionTests::test_durable_pre_and_post_start_failures_and_timeout",
-        "tests/integration/test_native_session.py::NativeSessionTests::test_spend_survives_rename_and_idempotency_prevents_payload_change",
-        "tests/integration/test_native_session.py::NativeSessionTests::test_uncertain_attempt_blocks_new_requests_until_reconciled"
+        "tests/integration/test_native_session.py::NativeSessionTests::test_journal_status_change_prevents_replay_and_redispatch",
+        "tests/integration/test_native_session.py::NativeSessionTests::test_replay_rechecks_caller_bytes_and_retained_transitive_files"
       ]
     },
     {
       "id": "authorized_revision",
       "bucket": "A",
-      "description": "Baseline reuse and cited equipment, geometry, weather and loss changes; preserve installed parent",
+      "description": "Design from base_run with changed physical inputs and preserved parent lineage.",
       "status": "verified",
       "w3": {
         "status": "verified",
@@ -212,22 +214,22 @@
           "tests/live/test_w3_vertical_slices.py::VerticalSliceTests::test_as_built_ground_and_authorized_tilt_revision"
         ]
       },
-      "gate": "W4: Cited child changes, installed parent preservation and native tilt revision.",
+      "gate": "Design revision routes through the shared service entry point. A verified baseline matches its parent and coverage.",
       "evidence": [
-        "tests/unit/modeling/test_roof_electrical.py::RevisionTests::test_separately_cited_two_degree_revision_preserves_installed_parent",
-        "tests/unit/modeling/test_roof_electrical.py::RevisionTests::test_wrong_geometry_or_circuit_authorization_rejected",
-        "tests/live/test_w3_vertical_slices.py::VerticalSliceTests::test_as_built_ground_and_authorized_tilt_revision"
+        "tests/integration/test_mcp_cli_parity.py::SurfaceParityTests::test_every_operation_reaches_one_identical_service_call_and_response",
+        "tests/unit/domain/test_records.py::DomainRecords::test_verified_revision_baseline_matches_parent_project_variant_and_coverage"
       ]
     },
     {
       "id": "comparison",
       "bucket": "A",
-      "description": "Feasibility, candidate screening, native shortlist, ties, eligibility, uncertainty, holds and adjudication",
+      "description": "Named designs and saved runs, shared base inputs, energy or commercial objectives and verified outcomes.",
       "status": "verified",
-      "gate": "W4: Live recommendation and delta, tied and unverified candidates, exhausted budget and clean replay.",
+      "gate": "Direct tilt comparison, matching physical results and pricing for commercial objectives.",
       "evidence": [
-        "tests/live/test_w4_full_matrix.py::W4LiveTests::test_phase3_recommended_delta_archive_and_clean_replay",
-        "tests/live/test_w4_full_matrix.py::W4LiveTests::test_phase3_needs_verification_tie_and_budget_exhaustion_controls",
+        "tests/unit/surface/test_surface_mcp.py::SdkTests::test_direct_engineering_scenarios",
+        "tests/unit/domain/test_records.py::DomainRecords::test_comparison_needs_matching_receipts_and_required_pricing",
+        "tests/unit/decision/test_decision.py::ComparisonTests::test_exact_energy_tie_and_context_independent_margin",
         "tests/unit/decision/test_decision.py::ComparisonTests::test_screening_only_orders_never_selects"
       ]
     },
@@ -253,13 +255,13 @@
       "evidence": [
         "tests/unit/decision/test_decision.py::DiagnosticsTests::test_six_stages_have_coverage_and_separate_loss_channels",
         "tests/unit/decision/test_decision.py::DiagnosticsTests::test_time_series_night_excess_zero_and_phase",
-        "tests/unit/core/test_invariants.py::ClippingProofTests::test_missing_column_sfi_and_inconsistent_observations_are_distinct"
+        "tests/unit/domain/test_records.py::DomainRecords::test_observed_zero_is_not_missing_inconsistent_or_grid_limiting"
       ]
     },
     {
       "id": "handover",
       "bucket": "A",
-      "description": "Engineering JSON/CSV/Markdown, native PDF, attachments, manifests, ZIP, integrity and independent replay",
+      "description": "Markdown, CSV, native files and ZIP delivery with integrity and recompute modes.",
       "status": "verified",
       "w3": {
         "status": "verified",
@@ -269,12 +271,11 @@
           "tests/integration/test_service_verify.py"
         ]
       },
-      "gate": "W4: Manifest and attachment integrity, independently resealed negative controls and isolated replay.",
+      "gate": "Format and verification dispatch plus archive inventory and integrity checks.",
       "evidence": [
-        "tests/integration/test_delivery_integration.py::DeliveryTests::test_exact_layout_inventory_and_recovery",
-        "tests/integration/test_independent_oracle.py::IndependentReceiverTests::test_fully_resealed_wrong_winner_stale_native_evidence_and_stale_pricing",
-        "tests/integration/test_independent_oracle.py::IndependentReceiverTests::test_shared_loss_of_restrictions_is_detected_from_original_consent",
-        "tests/live/test_w4_full_matrix.py::W4LiveTests::test_phase3_recommended_delta_archive_and_clean_replay"
+        "tests/integration/test_mcp_cli_parity.py::SurfaceParityTests::test_every_operation_reaches_one_identical_service_call_and_response",
+        "tests/integration/test_delivery_integration.py::DeliveryTests::test_missing_extra_and_duplicate_members",
+        "tests/integration/test_independent_oracle.py::IndependentReceiverTests::test_fully_resealed_wrong_winner_stale_native_evidence_and_stale_pricing"
       ]
     },
     {
@@ -636,24 +637,23 @@
     {
       "id": "D3",
       "bucket": "A",
-      "description": "A verified zero clipping channel is observed, not inconsistent; stop a loss claim unless independently authorized.",
+      "description": "A verified zero clipping channel is distinct from missing data, inconsistent totals and grid curtailment.",
       "status": "approved_correction",
-      "gate": "W4: Missing clipping proof takes precedence over observed zero; only an independent basis unlocks comparison.",
+      "gate": "Every requested loss channel must be observed and consistent, including when the first channel is zero.",
       "evidence": [
         "tests/unit/core/test_invariants.py::ClippingProofTests::test_missing_clipping_proof_precedes_verified_zero_in_either_order",
-        "tests/integration/test_service_verify.py::ServiceVerificationTests::test_d3_verified_zero_stops_before_challenger_unless_independently_authorized",
-        "tests/live/test_w4_full_matrix.py::W4LiveTests::test_d3_zero_loss_basis_blocks_then_authorizes_only_the_child"
+        "tests/unit/domain/test_records.py::DomainRecords::test_observed_zero_is_not_missing_inconsistent_or_grid_limiting"
       ]
     },
     {
       "id": "D5",
       "bucket": "A",
-      "description": "Propagate explicit recommendation, construction and quotation holds across receipt reuse, delivery and replay.",
+      "description": "Model an assumed roof without a section drawing. Keep structural and grid risks in unverified_items alongside provenance.",
       "status": "approved_correction",
-      "gate": "W4: Study-only recommendation, construction and quotation restrictions survive reuse, reports and replay.",
+      "gate": "Direct roof design keeps facts, assumptions, defaults and open risks. An omitted export limit differs from zero.",
       "evidence": [
-        "tests/integration/test_service_verify.py::ServiceVerificationTests::test_d5_reconstructed_restrictions_reject_even_a_consistently_resealed_study",
-        "tests/live/test_w4_full_matrix.py::W4LiveTests::test_d5_roof_sensitivity_holds_survive_api_reports_zip_and_replay"
+        "tests/unit/intake/test_packet_intake.py::PacketTests::test_direct_inputs_keep_zero_distinct_from_missing",
+        "tests/unit/surface/test_surface_mcp.py::SdkTests::test_direct_engineering_scenarios"
       ]
     },
     {
@@ -675,7 +675,7 @@
       "bucket": "A",
       "target": "pv_status",
       "status": "verified",
-      "gate": "W4: migration target and V2 operation registry, not a legacy alias.",
+      "gate": "v0.220.0 migration target in the shared registry. Legacy names are absent.",
       "evidence": [
         "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_tool_targets_and_public_contract",
         "tests/unit/core/test_ci_and_docs.py::DocumentationTests::test_migration_covers_the_default_and_optional_registry"
@@ -686,7 +686,7 @@
       "bucket": "A",
       "target": "pv_status",
       "status": "verified",
-      "gate": "W4: migration target and V2 operation registry, not a legacy alias.",
+      "gate": "v0.220.0 migration target in the shared registry. Legacy names are absent.",
       "evidence": [
         "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_tool_targets_and_public_contract",
         "tests/unit/core/test_ci_and_docs.py::DocumentationTests::test_migration_covers_the_default_and_optional_registry"
@@ -694,43 +694,28 @@
     },
     {
       "name": "pvsyst_license_activate",
-      "bucket": "A",
-      "target": "pv_status",
-      "status": "verified",
-      "gate": "W4: migration target and V2 operation registry, not a legacy alias.",
-      "evidence": [
-        "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_tool_targets_and_public_contract",
-        "tests/unit/core/test_ci_and_docs.py::DocumentationTests::test_migration_covers_the_default_and_optional_registry"
-      ]
+      "bucket": "C",
+      "target": "removed",
+      "status": "intentionally_removed"
     },
     {
       "name": "pvsyst_license_deactivate",
-      "bucket": "A",
-      "target": "pv_status",
-      "status": "verified",
-      "gate": "W4: migration target and V2 operation registry, not a legacy alias.",
-      "evidence": [
-        "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_tool_targets_and_public_contract",
-        "tests/unit/core/test_ci_and_docs.py::DocumentationTests::test_migration_covers_the_default_and_optional_registry"
-      ]
+      "bucket": "C",
+      "target": "removed",
+      "status": "intentionally_removed"
     },
     {
       "name": "pvsyst_license_sync",
-      "bucket": "A",
-      "target": "pv_status",
-      "status": "verified",
-      "gate": "W4: migration target and V2 operation registry, not a legacy alias.",
-      "evidence": [
-        "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_tool_targets_and_public_contract",
-        "tests/unit/core/test_ci_and_docs.py::DocumentationTests::test_migration_covers_the_default_and_optional_registry"
-      ]
+      "bucket": "C",
+      "target": "removed",
+      "status": "intentionally_removed"
     },
     {
       "name": "pvsyst_list_projects",
       "bucket": "A",
       "target": "pv_catalog",
       "status": "verified",
-      "gate": "W4: migration target and V2 operation registry, not a legacy alias.",
+      "gate": "v0.220.0 migration target in the shared registry. Legacy names are absent.",
       "evidence": [
         "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_tool_targets_and_public_contract",
         "tests/unit/core/test_ci_and_docs.py::DocumentationTests::test_migration_covers_the_default_and_optional_registry"
@@ -741,7 +726,7 @@
       "bucket": "A",
       "target": "pv_catalog",
       "status": "verified",
-      "gate": "W4: migration target and V2 operation registry, not a legacy alias.",
+      "gate": "v0.220.0 migration target in the shared registry. Legacy names are absent.",
       "evidence": [
         "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_tool_targets_and_public_contract",
         "tests/unit/core/test_ci_and_docs.py::DocumentationTests::test_migration_covers_the_default_and_optional_registry"
@@ -752,7 +737,7 @@
       "bucket": "A",
       "target": "pv_catalog",
       "status": "verified",
-      "gate": "W4: migration target and V2 operation registry, not a legacy alias.",
+      "gate": "v0.220.0 migration target in the shared registry. Legacy names are absent.",
       "evidence": [
         "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_tool_targets_and_public_contract",
         "tests/unit/core/test_ci_and_docs.py::DocumentationTests::test_migration_covers_the_default_and_optional_registry"
@@ -763,7 +748,7 @@
       "bucket": "A",
       "target": "pv_inspect",
       "status": "verified",
-      "gate": "W4: migration target and V2 operation registry, not a legacy alias.",
+      "gate": "v0.220.0 migration target in the shared registry. Legacy names are absent.",
       "evidence": [
         "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_tool_targets_and_public_contract",
         "tests/unit/core/test_ci_and_docs.py::DocumentationTests::test_migration_covers_the_default_and_optional_registry"
@@ -774,7 +759,7 @@
       "bucket": "A",
       "target": "pv_component",
       "status": "verified",
-      "gate": "W4: migration target and V2 operation registry, not a legacy alias.",
+      "gate": "v0.220.0 migration target in the shared registry. Legacy names are absent.",
       "evidence": [
         "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_tool_targets_and_public_contract",
         "tests/unit/core/test_ci_and_docs.py::DocumentationTests::test_migration_covers_the_default_and_optional_registry"
@@ -785,7 +770,7 @@
       "bucket": "A",
       "target": "pv_component",
       "status": "verified",
-      "gate": "W4: migration target and V2 operation registry, not a legacy alias.",
+      "gate": "v0.220.0 migration target in the shared registry. Legacy names are absent.",
       "evidence": [
         "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_tool_targets_and_public_contract",
         "tests/unit/core/test_ci_and_docs.py::DocumentationTests::test_migration_covers_the_default_and_optional_registry"
@@ -794,9 +779,9 @@
     {
       "name": "pvsyst_acquire_weather",
       "bucket": "A",
-      "target": "pv_weather",
+      "target": "pv_design",
       "status": "verified",
-      "gate": "W4: migration target and V2 operation registry, not a legacy alias.",
+      "gate": "v0.220.0 migration target in the shared registry. Legacy names are absent.",
       "evidence": [
         "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_tool_targets_and_public_contract",
         "tests/unit/core/test_ci_and_docs.py::DocumentationTests::test_migration_covers_the_default_and_optional_registry"
@@ -805,9 +790,9 @@
     {
       "name": "pvsyst_prepare_weather",
       "bucket": "A",
-      "target": "pv_weather",
+      "target": "pv_design",
       "status": "verified",
-      "gate": "W4: migration target and V2 operation registry, not a legacy alias.",
+      "gate": "v0.220.0 migration target in the shared registry. Legacy names are absent.",
       "evidence": [
         "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_tool_targets_and_public_contract",
         "tests/unit/core/test_ci_and_docs.py::DocumentationTests::test_migration_covers_the_default_and_optional_registry"
@@ -816,9 +801,9 @@
     {
       "name": "pvsyst_prepare_load_profile",
       "bucket": "A",
-      "target": "pv_load",
+      "target": "pv_design",
       "status": "verified",
-      "gate": "W4: migration target and V2 operation registry, not a legacy alias.",
+      "gate": "v0.220.0 migration target in the shared registry. Legacy names are absent.",
       "evidence": [
         "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_tool_targets_and_public_contract",
         "tests/unit/core/test_ci_and_docs.py::DocumentationTests::test_migration_covers_the_default_and_optional_registry"
@@ -827,9 +812,9 @@
     {
       "name": "pvsyst_simulate_design",
       "bucket": "A",
-      "target": "pv_plan_design",
+      "target": "pv_design",
       "status": "verified",
-      "gate": "W4: migration target and V2 operation registry, not a legacy alias.",
+      "gate": "v0.220.0 migration target in the shared registry. Legacy names are absent.",
       "evidence": [
         "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_tool_targets_and_public_contract",
         "tests/unit/core/test_ci_and_docs.py::DocumentationTests::test_migration_covers_the_default_and_optional_registry"
@@ -838,9 +823,9 @@
     {
       "name": "pvsyst_suggest_sizing",
       "bucket": "A",
-      "target": "pv_plan_design",
+      "target": "pv_design",
       "status": "verified",
-      "gate": "W4: migration target and V2 operation registry, not a legacy alias.",
+      "gate": "v0.220.0 migration target in the shared registry. Legacy names are absent.",
       "evidence": [
         "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_tool_targets_and_public_contract",
         "tests/unit/core/test_ci_and_docs.py::DocumentationTests::test_migration_covers_the_default_and_optional_registry"
@@ -849,9 +834,9 @@
     {
       "name": "pvsyst_build_sfi",
       "bucket": "A",
-      "target": "pv_plan_design",
+      "target": "pv_design",
       "status": "verified",
-      "gate": "W4: migration target and V2 operation registry, not a legacy alias.",
+      "gate": "v0.220.0 migration target in the shared registry. Legacy names are absent.",
       "evidence": [
         "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_tool_targets_and_public_contract",
         "tests/unit/core/test_ci_and_docs.py::DocumentationTests::test_migration_covers_the_default_and_optional_registry"
@@ -860,9 +845,9 @@
     {
       "name": "pvsyst_create_grid_storage_system",
       "bucket": "B",
-      "target": "pv_plan_design",
+      "target": "pv_design",
       "status": "verified",
-      "gate": "W4: migration target and V2 operation registry, not a legacy alias.",
+      "gate": "v0.220.0 migration target in the shared registry. Legacy names are absent.",
       "evidence": [
         "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_tool_targets_and_public_contract",
         "tests/unit/core/test_ci_and_docs.py::DocumentationTests::test_migration_covers_the_default_and_optional_registry"
@@ -871,9 +856,9 @@
     {
       "name": "pvsyst_update_variant_parameters",
       "bucket": "A",
-      "target": "pv_plan_revision",
+      "target": "pv_design",
       "status": "verified",
-      "gate": "W4: migration target and V2 operation registry, not a legacy alias.",
+      "gate": "v0.220.0 migration target in the shared registry. Legacy names are absent.",
       "evidence": [
         "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_tool_targets_and_public_contract",
         "tests/unit/core/test_ci_and_docs.py::DocumentationTests::test_migration_covers_the_default_and_optional_registry"
@@ -882,9 +867,9 @@
     {
       "name": "pvsyst_run_batch_sweep",
       "bucket": "A",
-      "target": "pv_plan_comparison",
+      "target": "pv_compare",
       "status": "verified",
-      "gate": "W4: migration target and V2 operation registry, not a legacy alias.",
+      "gate": "v0.220.0 migration target in the shared registry. Legacy names are absent.",
       "evidence": [
         "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_tool_targets_and_public_contract",
         "tests/unit/core/test_ci_and_docs.py::DocumentationTests::test_migration_covers_the_default_and_optional_registry"
@@ -893,9 +878,9 @@
     {
       "name": "pvsyst_compare_design_options",
       "bucket": "A",
-      "target": "pv_plan_comparison",
+      "target": "pv_compare",
       "status": "verified",
-      "gate": "W4: migration target and V2 operation registry, not a legacy alias.",
+      "gate": "v0.220.0 migration target in the shared registry. Legacy names are absent.",
       "evidence": [
         "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_tool_targets_and_public_contract",
         "tests/unit/core/test_ci_and_docs.py::DocumentationTests::test_migration_covers_the_default_and_optional_registry"
@@ -904,9 +889,9 @@
     {
       "name": "pvsyst_optimize_variant",
       "bucket": "A",
-      "target": "pv_plan_comparison",
+      "target": "pv_compare",
       "status": "verified",
-      "gate": "W4: migration target and V2 operation registry, not a legacy alias.",
+      "gate": "v0.220.0 migration target in the shared registry. Legacy names are absent.",
       "evidence": [
         "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_tool_targets_and_public_contract",
         "tests/unit/core/test_ci_and_docs.py::DocumentationTests::test_migration_covers_the_default_and_optional_registry"
@@ -915,9 +900,9 @@
     {
       "name": "pvsyst_optimize_bess_sizing",
       "bucket": "B",
-      "target": "pv_plan_comparison",
+      "target": "pv_compare",
       "status": "verified",
-      "gate": "W4: migration target and V2 operation registry, not a legacy alias.",
+      "gate": "v0.220.0 migration target in the shared registry. Legacy names are absent.",
       "evidence": [
         "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_tool_targets_and_public_contract",
         "tests/unit/core/test_ci_and_docs.py::DocumentationTests::test_migration_covers_the_default_and_optional_registry"
@@ -928,7 +913,7 @@
       "bucket": "A",
       "target": "pv_run",
       "status": "verified",
-      "gate": "W4: migration target and V2 operation registry, not a legacy alias.",
+      "gate": "v0.220.0 migration target in the shared registry. Legacy names are absent.",
       "evidence": [
         "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_tool_targets_and_public_contract",
         "tests/unit/core/test_ci_and_docs.py::DocumentationTests::test_migration_covers_the_default_and_optional_registry"
@@ -939,7 +924,7 @@
       "bucket": "A",
       "target": "pv_results",
       "status": "verified",
-      "gate": "W4: migration target and V2 operation registry, not a legacy alias.",
+      "gate": "v0.220.0 migration target in the shared registry. Legacy names are absent.",
       "evidence": [
         "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_tool_targets_and_public_contract",
         "tests/unit/core/test_ci_and_docs.py::DocumentationTests::test_migration_covers_the_default_and_optional_registry"
@@ -950,7 +935,7 @@
       "bucket": "A",
       "target": "pv_results",
       "status": "verified",
-      "gate": "W4: migration target and V2 operation registry, not a legacy alias.",
+      "gate": "v0.220.0 migration target in the shared registry. Legacy names are absent.",
       "evidence": [
         "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_tool_targets_and_public_contract",
         "tests/unit/core/test_ci_and_docs.py::DocumentationTests::test_migration_covers_the_default_and_optional_registry"
@@ -961,7 +946,7 @@
       "bucket": "A",
       "target": "pv_price",
       "status": "verified",
-      "gate": "W4: migration target and V2 operation registry, not a legacy alias.",
+      "gate": "v0.220.0 migration target in the shared registry. Legacy names are absent.",
       "evidence": [
         "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_tool_targets_and_public_contract",
         "tests/unit/core/test_ci_and_docs.py::DocumentationTests::test_migration_covers_the_default_and_optional_registry"
@@ -972,7 +957,7 @@
       "bucket": "A",
       "target": "pv_export",
       "status": "verified",
-      "gate": "W4: migration target and V2 operation registry, not a legacy alias.",
+      "gate": "v0.220.0 migration target in the shared registry. Legacy names are absent.",
       "evidence": [
         "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_tool_targets_and_public_contract",
         "tests/unit/core/test_ci_and_docs.py::DocumentationTests::test_migration_covers_the_default_and_optional_registry"
@@ -983,7 +968,7 @@
       "bucket": "A",
       "target": "pv_export",
       "status": "verified",
-      "gate": "W4: migration target and V2 operation registry, not a legacy alias.",
+      "gate": "v0.220.0 migration target in the shared registry. Legacy names are absent.",
       "evidence": [
         "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_tool_targets_and_public_contract",
         "tests/unit/core/test_ci_and_docs.py::DocumentationTests::test_migration_covers_the_default_and_optional_registry"
@@ -994,7 +979,7 @@
       "bucket": "A",
       "target": "pv_export",
       "status": "verified",
-      "gate": "W4: migration target and V2 operation registry, not a legacy alias.",
+      "gate": "v0.220.0 migration target in the shared registry. Legacy names are absent.",
       "evidence": [
         "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_tool_targets_and_public_contract",
         "tests/unit/core/test_ci_and_docs.py::DocumentationTests::test_migration_covers_the_default_and_optional_registry"
@@ -1005,7 +990,7 @@
       "bucket": "A",
       "target": "split_by_intent",
       "status": "verified",
-      "gate": "W4: migration target and V2 operation registry, not a legacy alias.",
+      "gate": "v0.220.0 migration target in the shared registry. Legacy names are absent.",
       "evidence": [
         "tests/unit/core/test_capability_ledger.py::CapabilityLedgerTests::test_tool_targets_and_public_contract",
         "tests/unit/core/test_ci_and_docs.py::DocumentationTests::test_migration_covers_the_default_and_optional_registry"

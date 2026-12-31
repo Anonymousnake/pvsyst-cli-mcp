@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator
+from importlib.metadata import PackageNotFoundError, version
 import json
 import sys
 from typing import BinaryIO
@@ -15,17 +16,18 @@ from .schemas import InvalidObject, decode_object
 
 
 SERVER_INSTRUCTIONS = (
-    "Start with pv_inspect. With no files, use action=checklist. "
-    "For a known family and purpose, pv_plan_design with action=checklist also accepts partial evidence. "
-    "Check missing_inputs, holds and conflicts for the requested use. "
-    "Never invent inputs, citations, permissions or IDs. "
-    "Read available blocks and bind supported claims first. "
-    "Ask the simulator in their language, in one grouped message, for all remaining evidence and corrections. "
-    "Treat verbal estimates as exploratory only. Require signed, issued authority for formal claims. "
-    "Reinspect after changes. For design, revision or comparison, preview first, obtain explicit confirmation "
-    "of the exact plan_sha256 and budget, then call pv_execute. "
-    "Never bypass preflight or use pv_run as a shortcut."
+    "先用 pv_catalog 查本机设备与气象（kind=sites），或用 pv_inspect 读取工作区文件。"
+    "只补问计算仍缺少的物理参数。可采用明确的工程假设，直接调用 pv_design 或 pv_compare。"
+    "必须向用户分清 provenance 中的资料事实 facts、工程假设 assumptions、系统默认 defaults，"
+    "并单独说明 unverified_items 中的待核实风险。"
 )
+
+
+def _package_version() -> str:
+    try:
+        return version("pvsyst-cli-mcp")
+    except PackageNotFoundError:
+        return "0.0.0-dev"
 
 
 def list_tools() -> types.ListToolsResult:
@@ -50,7 +52,7 @@ def create_server(service: ServiceProtocol) -> Server:
             is_error=payload["status"] in ("invalid", "error"),
         )
 
-    return Server("pvsyst", instructions=SERVER_INSTRUCTIONS,
+    return Server("pvsyst", version=_package_version(), instructions=SERVER_INSTRUCTIONS,
                   on_list_tools=on_list_tools, on_call_tool=on_call_tool)
 
 

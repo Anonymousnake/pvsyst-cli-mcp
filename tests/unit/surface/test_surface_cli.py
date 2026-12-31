@@ -1,126 +1,65 @@
-"""Product command parsing, presentation and process behavior, with no native runtime."""
+"""CLI flag conversion and exit codes with an isolated service."""
 
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
-import runpy
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from pvsyst_auto.domain import HoldSet
-from pvsyst_auto.surface import OPERATIONS
+from pvsyst_auto.surface import OPERATIONS, StudyOperations
 from pvsyst_auto.surface.cli import main
 
 
 class ProductCliTests(unittest.TestCase):
     def setUp(self):
+        workspace = TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
         self.service = Mock()
-        self.service.invoke.return_value = {"status": "ok", "holds": HoldSet(()), "conflicts": ()}
+        self.root = Path(workspace.name).resolve()
+        self.operations = StudyOperations(self.service, self.root)
 
-    def command(self, argv, stdin=""):
+    def command(self, *argv, stdin=""):
         output = StringIO()
         errors = StringIO()
         with redirect_stdout(output), redirect_stderr(errors), patch("sys.stdin", StringIO(stdin)):
-            code = main(self.service, argv)
+            code = main(self.operations, argv)
         return code, output.getvalue(), errors.getvalue()
 
-    def test_help_is_generated_for_every_operation(self):
-        code, output, errors = self.command(["--help"])
-        self.assertEqual((code, errors), (0, ""))
-        self.assertIn("pvsyst", output)
-        self.assertIn("mcp-serve", output)
+    def test_help_tracks_the_registry(self):
         for operation in OPERATIONS:
-            self.assertIn(operation.command, output)
-            code, help_text, errors = self.command([operation.command, "--help"])
+            code, text, errors = self.command(operation.command, "--help")
             self.assertEqual((code, errors), (0, ""))
-            self.assertIn("--json", help_text)
-            for key in operation.request.model_fields:
-                self.assertIn("--" + key.replace("_", "-"), help_text)
-        self.service.invoke.assert_not_called()
+            for field in operation.request.model_fields:
+                self.assertIn("--" + field.replace("_", "-"), text)
 
-    def test_flags_bind_strict_types_and_repeatable_records(self):
-        argv = [
-            "plan-revision", "--sources", "drawing", "--sources", "register", "--project", "roof",
-            "--variant", "VC0", "--year", "2025", "--case-id", "case", "--authority-id", "owner", "--budget", "2",
-            "--changes", "equipment", "permit", "a" * 64, "--changes", "wiring", "consent", "b" * 64,
-            "--detail", "full",
-        ]
-        code, output, errors = self.command(argv)
-        self.assertEqual((code, errors), (0, ""))
-        self.assertEqual(json.loads(output)["status"], "ok")
-        self.service.invoke.assert_called_once_with(
-            "pv_plan_revision", sources=("drawing", "register"), project="roof", variant="VC0", year=2025,
-            case_id="case", authority_id="owner", budget=2,
-            changes=({"key": "equipment", "authorization_id": "permit", "change_sha256": "a" * 64},
-                     {"key": "wiring", "authorization_id": "consent", "change_sha256": "b" * 64}),
-        )
+    def test_flags_preserve_objects_paths_lists_and_preview(self):
+        self.service.design.return_value = {"status": "ok", "run_id": "roof"}
+        code, text, errors = self.command("design", "--design", '{"export_limit_kw":0}', "--pricing", "rates.json")
+        self.assertEqual((code, json.loads(text)["run_id"], errors), (0, "roof", ""))
+        self.service.design.assert_called_once_with(
+            self.root, design={"export_limit_kw": 0}, pricing="rates.json", preview_only=False)
+        self.service.compare.return_value = {"status": "preview"}
+        candidates = [dict(name=n, run_id=n) for n in ("east", "west")]
+        code, _, _ = self.command("compare", "--preview-only", "--pricing", '{"export_rate":0.45}',
+                                  "--candidates", json.dumps(candidates[0]), "--candidates", json.dumps(candidates[1]))
+        self.assertEqual(code, 0)
+        self.service.compare.assert_called_once_with(
+            self.root, candidates=tuple(candidates), pricing={"export_rate": 0.45},
+            objective="energy", preview_only=True)
 
-    def test_json_is_a_single_strict_object_not_an_override(self):
-        for text in ("", "[]", "null", "{}{}", '{"detail":"full","detail":"compact"}',
-                     '{"nested":{"id":1,"id":2}}', '{"foo":NaN}', '{"action":true}'):
-            with self.subTest(text=text):
-                self.assertEqual(self.command(["status", "--json", "-"], text)[0], 2)
-        for extra in (["--detail", "full"], ["--json", "-"], ["--action", "sync"]):
-            self.assertEqual(self.command(["status", "--json", "-", *extra], "{}")[0], 2)
-        self.service.invoke.assert_not_called()
+    def test_no_overrides_or_ambiguous_json(self):
+        for body in ("[]", "{}{}", '{"design":{"x":1,"x":2}}', '{"design":{"target_kwp":NaN}}'):
+            self.assertEqual(self.command("design", "--json", "-", stdin=body)[0], 2)
+        for flags in (("--query", "a", "--query", "b"), ("--offset", "02"), ("--lim", "1"),
+                      ("--json", "-", "--kind", "modules")):
+            self.assertEqual(self.command("catalog", *flags, stdin="{}")[0], 2)
+        self.assertFalse(self.service.mock_calls)
 
-    def test_integer_flags_use_decimal_json_syntax_not_python_integer_literals(self):
-        for value in ("1_00", " 20", "+2", "02", "\u0662"):
-            with self.subTest(value=value):
-                code, output, errors = self.command(["weather", "--action", "bind", "--source", "source",
-                                                     "--site", "site", "--year", value])
-                self.assertEqual((code, output), (2, ""))
-                self.assertIn("decimal integer", errors)
-        self.service.invoke.assert_not_called()
-
-    def test_duplicate_approval_cannot_be_hidden_by_json_escaping(self):
-        text = r'{"action":"license","\u0061ction":"activate"}'
-        code, output, errors = self.command(["status", "--json", "-"], text)
-        self.assertEqual((code, output), (2, ""))
-        self.assertIn("duplicate JSON key", errors)
-        self.service.invoke.assert_not_called()
-
-    def test_no_legacy_aliases_ambiguous_flags_or_single_value_overrides(self):
-        for argv in ([], ["pv_status"], ["audit"], ["size"], ["prepare-series"], ["plan_revision"],
-                     ["status", "--det", "full"], ["status", "--detail", "compact", "--detail", "full"],
-                     ["inspect", "--json", "file"], ["verify", "--allow-single-launch", "--allow-single-launch"],
-                     ["run", "--year", "1.0"], ["execute", "--plan-sha256", "a" * 64, "--budget", "2"]):
-            with self.subTest(argv=argv):
-                code, output, errors = self.command(argv)
-                self.assertEqual((code, output), (2, ""))
-                self.assertIn("pvsyst", errors)
-        self.service.invoke.assert_not_called()
-
-    def test_dispositions_determine_exit_status_without_reinterpreting_holds(self):
-        for status, expected in (("ok", 0), ("pending", 0), ("planned", 0), ("blocked", 3),
-                                 ("withheld", 3), ("conflict", 3), ("error", 4)):
-            with self.subTest(status=status):
-                self.service.invoke.return_value.update(status=status, job_id="job", plan_sha256="a" * 64, required_starts=1)
-                code, output, errors = self.command(["status"])
-                self.assertEqual((code, errors), (expected, ""))
-                self.assertEqual(json.loads(output)["status"], status)
-
-    def test_failed_service_is_not_a_usage_error_or_retried(self):
-        self.service.invoke.side_effect = ValueError("internal service detail")
-        code, output, errors = self.command(["execute", "--plan-sha256", "f" * 64])
-        self.assertEqual((code, errors), (4, ""))
-        self.assertEqual(json.loads(output)["status"], "error")
-        self.assertNotIn("internal service detail", output)
-        self.service.invoke.assert_called_once_with("pv_execute", plan_sha256="f" * 64)
-
-    def test_mcp_serve_reserves_stdout_for_sdk_and_uses_injected_service(self):
-        with patch("pvsyst_auto.surface.mcp_server.serve_stdio") as serve:
-            self.assertEqual(self.command(["mcp-serve"]), (0, "", ""))
-            serve.assert_awaited_once_with(self.service)
-            serve.side_effect = OSError("transport failure")
-            code, output, errors = self.command(["mcp-serve"])
-            self.assertEqual((code, output), (4, ""))
-            self.assertIn("OSError", errors)
-        self.service.invoke.assert_not_called()
-
-    def test_module_propagates_bootstrap_exit_code(self):
-        with patch("pvsyst_auto.bootstrap.main", return_value=3) as bootstrap:
-            with self.assertRaises(SystemExit) as exit_request:
-                runpy.run_module("pvsyst_auto.__main__", run_name="__main__")
-        bootstrap.assert_called_once_with()
-        self.assertEqual(exit_request.exception.code, 3)
+    def test_runtime_failure_is_structured_and_not_retried(self):
+        self.service.run_native.side_effect = RuntimeError("Variant failed to load")
+        code, text, _ = self.command("run", "--project", "demo", "--variant", "VC0", "--year", "2026")
+        self.assertEqual((code, json.loads(text)["errors"][0]["message"]), (4, "Variant failed to load"))
+        self.service.run_native.assert_called_once_with(
+            self.root, project="demo", variant="VC0", year=2026, preview_only=False)
