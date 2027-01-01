@@ -513,7 +513,8 @@ def _verify_dc_wiring(plan, inputs, arrays, fraction):
 def _losses(plan, inputs, rows, arrays):
     model = plan.model
     result = []
-    imported = any(source.source_id == "project" for source in model.spec.ledger.sources)
+    imported = all(model.spec.ledger.cite(plane.geometry_fact_id, "geometry").normalized == plane.plane_id
+                   for plane in model.spec.planes)
     for loss in model.losses:
         if loss.kind in ("dc_wiring", "mismatch"):
             key = "RSCablagePC" if loss.kind == "dc_wiring" else "PMismMPP"
@@ -525,7 +526,7 @@ def _losses(plan, inputs, rows, arrays):
                     if any(row.partition("=")[0].strip() in ("WiringResistance", "TargetLoss") for row in array):
                         require(number(array, "TargetLoss") == fraction, "inconsistent DC wiring loss target")
                 if not imported:
-                    _verify_dc_wiring(plan, inputs, arrays, Decimal(str(loss.fraction)))
+                    _verify_dc_wiring(plan, inputs, arrays, fraction)
         elif loss.kind == "soiling":
             require(value(rows, "Soiling") == "Soiling" and value(rows, "IsYearly") == "True"
                     and value(rows, "IsMonthly") == value(rows, "IsFromFile") == "False", "unsupported soiling")

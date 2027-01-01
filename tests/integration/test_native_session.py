@@ -81,6 +81,7 @@ NStrOrient1=2
 NoOrientation=1
 NInverter=1
 NInvMPPT=2
+RSCablageCh=300.000
 RSCablagePC=1.50
 PMismMPP=0.75
 End of PVObject pvSubArray
@@ -232,7 +233,7 @@ class NativeSessionTests(unittest.TestCase):
         self.inputs = {
             "Case.PRJ": b"PVObject_=pvProject\nMeteoFileName=Weather.MET\n" + SITE + b"End of PVObject pvProject\n",
             "Case.VC0": VARIANT, "Place.SIT": SITE, "Weather.MET": b"PVObject_=pvMeteo\nEnd of PVObject pvMeteo\n",
-            "Device.OND": b"NbMPPT=2\nNbInputs=4\n", "Module.PAN": b"Model=panel\n",
+            "Device.OND": b"NbMPPT=2\nNbInputs=4\n", "Module.PAN": b"Model=panel\nVmp=40\nImp=10\n",
             "Scene.SHD": b"HorizonFile=Outline.HOR\n", "UserData/Outline.HOR": b"SourceFile=Source.TXT\n",
             "UserData/Source.TXT": b"observed terrain\n",
         }
