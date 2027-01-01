@@ -6,6 +6,7 @@ import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import stat
+import time
 from unicodedata import normalize
 
 from ..domain import Dependency, NativeExecutionPlan, fingerprint, require
@@ -30,6 +31,8 @@ _EMPTY_FAVORITES = {
 }
 _REFERENCE = re.compile(r"\.(?:pan|ond|sit|met|shd|sfi|prj|v[c-z][a-z0-9]|hor|btr|rvt|csv|pvc2?|dat|txt)$", re.I)
 _AUXILIARY = {".hor", ".btr", ".rvt", ".csv", ".pvc", ".pvc2", ".dat", ".txt"}
+_SETTLE_ATTEMPTS = 4
+_SETTLE_DELAY_S = 0.12
 
 
 def digest(data: bytes) -> str:
@@ -235,11 +238,8 @@ def write_input(root: Path, item: Dependency, data: bytes) -> None:
         stream.write(data)
 
 
-def inventory(root: Path, plan: NativeExecutionPlan, *, completed: bool, expect_pdf: bool = False) -> dict[str, bytes]:
+def _scan_workspace(root: Path, *, completed: bool) -> set[str]:
     guard_path(root)
-    expected = {relative(item) for item in plan.dependencies}
-    if completed:
-        expected.add(RESULT)
     actual = set()
     require(root.is_dir(), "missing native workspace")
     pending = [root]
@@ -257,11 +257,50 @@ def inventory(root: Path, plan: NativeExecutionPlan, *, completed: bool, expect_
                     name = path.relative_to(root).as_posix()
                     if not (completed and name in _EMPTY_FAVORITES and info.st_size == 0):
                         actual.add(name)
+    return actual
+
+
+def _is_transient_extra(name: str) -> bool:
+    parts = name.split("/")
+    base = parts[-1]
+    suffix = "." + base.rsplit(".", 1)[-1].casefold() if "." in base else ""
+    if suffix in (".pan", ".ond", ".btr", ".prj", ".shd", ".sit", ".met", ".sfi", ".csv", ".pdf") \
+            or suffix.startswith(".vc"):
+        return False
+    probe_location = len(parts) == 1 or (len(parts) == 3 and parts[0] == "ComposPV"
+                                         and parts[1] in ("PVmodules", "Inverters", "Batteries"))
+    if probe_location and len(base) == 32 and all(ch in "0123456789abcdefABCDEF" for ch in base):
+        return True
+    return (base.startswith((".~", "~"))
+            or base.endswith((".tmp", ".part", ".crdownload", ".downloading")))
+
+
+def inventory(root: Path, plan: NativeExecutionPlan, *, completed: bool, expect_pdf: bool = False,
+              phase: str = "") -> dict[str, bytes]:
+    expected = {relative(item) for item in plan.dependencies}
+    if completed:
+        expected.add(RESULT)
     if completed and expect_pdf:
         expected.add(PDF_REPORT)
+    actual = _scan_workspace(root, completed=completed)
+    if completed and expect_pdf:
         require(PDF_REPORT in actual and read_regular(root / PDF_REPORT, within=root).startswith(b"%PDF-"),
                 "invalid or missing official PDF report")
-    require(actual == expected, "missing, stale or unbound workspace files")
+    missing = sorted(expected - actual)
+    extra = sorted(actual - expected)
+    if completed and not missing and extra and all(_is_transient_extra(name) for name in extra):
+        for _ in range(_SETTLE_ATTEMPTS):
+            time.sleep(_SETTLE_DELAY_S)
+            actual = _scan_workspace(root, completed=completed)
+            missing = sorted(expected - actual)
+            extra = sorted(actual - expected)
+            if not missing and not extra:
+                break
+    if actual != expected:
+        stage = phase or ("readback" if completed else "pre_dispatch")
+        detail = (f"missing, stale or unbound workspace files (phase={stage}, completed={completed}, "
+                  f"expect_pdf={expect_pdf}, missing={missing[:8]}, extra={extra[:8]})")
+        raise ValueError(detail)
     inputs = {item.name: read_regular(root / relative(item), within=root) for item in plan.dependencies}
     check_inventory(plan, inputs)
     return inputs

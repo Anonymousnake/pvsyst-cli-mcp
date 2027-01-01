@@ -109,6 +109,22 @@ class ExportContractTests(unittest.TestCase):
             (sim.workspace / "ComposPV/Batteries/Battery.Fav").touch()
             sim.pdf_report.write_bytes(b"%PDF-1.4")
             materialize.inventory(sim.workspace, plan, completed=True, expect_pdf=True)
+            sim.result.unlink()
+            sim.pdf_report.unlink()
+            extra = sim.workspace / "UserHourly/Extra.csv"
+            extra.write_bytes(b"extra")
+            with self.assertRaisesRegex(ValueError, r"phase=seal, completed=True, expect_pdf=False, missing=\['UserHourly/Intervals.csv'\], extra=\['UserHourly/Extra.csv'\]"):
+                materialize.inventory(sim.workspace, plan, completed=True, phase="seal")
+            sim.result.write_bytes(self.csv)
+            sim.pdf_report.write_bytes(b"%PDF-1.4")
+            extra.unlink()
+            probe = sim.workspace / ("a" * 32)
+            probe.touch()
+            with patch.object(materialize.time, "sleep", side_effect=lambda _: probe.unlink()):
+                materialize.inventory(sim.workspace, plan, completed=True, expect_pdf=True)
+            extra.write_bytes(b"extra")
+            with self.assertRaisesRegex(ValueError, r"extra=\['UserHourly/Extra.csv'\]"):
+                materialize.inventory(sim.workspace, plan, completed=True, expect_pdf=True, phase="seal")
 
     def test_effects_use_native_fields_per_component_model_and_verify_tolerance(self):
         pan = (NativeComponentSnapshot("PAN", "a" * 64, (NativeField(("p",), "PNom", "400"),), "A"),
@@ -297,6 +313,17 @@ class WorkspaceTests(unittest.TestCase):
             package.entry_points.select.return_value = (package.factory,)
             with patch.dict(bootstrap.os.environ, {"ProgramFiles": str(root)}):
                 self.assertIs(bootstrap._provider(root), package.factory.load.return_value.return_value)
+
+    def test_native_workspace_isolated_from_project_sync(self):
+        root, local = Path.cwd() / "workspace", Path.cwd() / "localapp"
+        env = {"LOCALAPPDATA": str(local)}
+        with patch.object(bootstrap.os, "name", "nt"), patch.dict(bootstrap.os.environ, env, clear=True):
+            actual = bootstrap._native_workspace(root)
+        digest = sha256(str(root).casefold().encode("utf-8")).hexdigest()[:16]
+        self.assertEqual(actual, local / "pvsyst-cli-mcp/native-runs" / digest)
+        override = root / "override"
+        with patch.dict(bootstrap.os.environ, {"PVSYST_NATIVE_WORKSPACE": str(override)}, clear=True):
+            self.assertEqual(bootstrap._native_workspace(root), override)
 
     def test_recovery_requires_matching_idle_profile(self):
         with TemporaryDirectory() as temporary, self.assertLogs("pvsyst_auto.native.receipt"):

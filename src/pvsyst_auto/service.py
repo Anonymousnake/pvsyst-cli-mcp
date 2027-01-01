@@ -21,26 +21,21 @@ from .domain import require
 from .intake.bundle import json_object, json_value
 from .native.session import NativeProvider
 
-
 _ORIGINS = {"document_fact": "facts", "user_assumption": "assumptions", "system_default": "defaults"}
 _ERRORS = (ValueError, TypeError, LookupError, OSError, ArithmeticError, ImportError, BadZipFile, RuntimeError, sqlite3.Error)
-
 
 def _json(data):
     return json.dumps(data, ensure_ascii=False, sort_keys=True, allow_nan=False).encode()
 
-
 def _public(result):
     # Include nested exceptions, file names and user-supplied labels in the projection.
     return json.loads(re.sub("[0-9a-fA-F]{64}", "[internal]", _json(result).decode()))
-
 
 def _ledger(origins=(), unverified=()):
     groups = {group: [] for group in _ORIGINS.values()}
     for item in origins:
         groups[_ORIGINS[item.kind]].append(asdict(item))
     return dict(provenance=groups, unverified_items=list(unverified))
-
 
 def _component_ledger(details, nameplate):
     kind = details["kind"]
@@ -93,7 +88,6 @@ def _component_ledger(details, nameplate):
         risk = "储能电池模型采用化学体系默认参数估算，正式设计请核实厂家 .BTR 或电芯参数。"
     return _ledger(origins, [risk])
 
-
 def _pdf_spec(pdf):
     if pdf is None or pdf is False:
         return None
@@ -104,10 +98,8 @@ def _pdf_spec(pdf):
         return domain.PdfReportSpec(language=pdf.get("language", "zh"), pages=tuple(pdf.get("pages") or ()))
     raise ValueError("pdf must be true, false, or an object")
 
-
 def _error(message, stage, field, code="invalid_input", actual=None, limit=None, unit=None):
     return dict(code=code, stage=stage, field=field, message=message, actual=actual, limit=limit, unit=unit)
-
 
 class _Missing(ValueError):
     def __init__(self, field):
@@ -1459,11 +1451,26 @@ def _routing_comparison(extension, rows, cost_model=None):
 def _comparison_result(study, evaluated, preview, objective, reference, routing_ext, cost_model):
     outcome = "preview" if preview else "ok"
     rows = [row for row in evaluated if row["status"] == outcome]
-    response = {"status": outcome, "study_id": study, "candidates": evaluated, **_combined(evaluated)}
+    failed = list(filter(lambda row: row["status"] != outcome, evaluated))
+    response = dict(status=outcome, study_id=study, candidates=evaluated, **_combined(evaluated),
+                    total_candidates=len(evaluated), succeeded_count=len(rows), failed_count=len(failed),
+                    failed_candidates=[row.get("name") for row in failed],
+                    comparison_complete=bool(rows) and not failed)
     if not rows:
         response["status"] = "needs_input" if all(r["status"] == "needs_input" for r in evaluated) else "error"
-        response.update(errors=[e for r in evaluated for e in r.get("errors", [])],
-                        missing_inputs=sorted({k for r in evaluated for k in r.get("missing_inputs", [])}))
+        response.update(errors=[e for r in evaluated for e in r.get("errors", [])], missing_inputs=sorted(
+            {k for r in evaluated for k in r.get("missing_inputs", [])}))
+    elif failed:
+        response["status"] = "partial"
+        response.update(errors=[e for r in failed for e in r.get("errors", [])], missing_inputs=sorted(
+            {k for r in failed for k in r.get("missing_inputs", [])}))
+        response.setdefault("warnings", []).append(f"Candidates failed: {', '.join(response['failed_candidates'])}. "
+                                                    "No final winner is declared until all candidates succeed.")
+        if not preview:
+            if objective:
+                response["partial_ranking"] = verify.rank(rows, objective, reference)
+            if comparison := _routing_comparison(routing_ext, rows, cost_model):
+                response["partial_routing_comparison"] = comparison
     elif not preview:
         if objective:
             response.update(verify.rank(rows, objective, reference))
