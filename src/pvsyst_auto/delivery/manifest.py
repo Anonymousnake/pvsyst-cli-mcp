@@ -10,7 +10,7 @@ from .. import domain
 from ..domain import Asset, NativeReceipt, StudyArtifact, encode_record, require
 from ..domain.values import logical_name_key
 from .render import render_csv, render_report
-from .views import build_views
+from .views import build_views, specific_yield_from_energy
 
 
 STUDY = "study.json"
@@ -166,8 +166,10 @@ def _report_views(artifact, assets):
         row["findings"] = observed.get("findings", ())
         row["dc_kwp"] = run.get("dc_kwp", row["dc_kwp"])
         row["ac_kw"] = run.get("ac_kw")
-        if row["dc_kwp"] and row["grid_kwh"] is not None:
-            row["specific_yield"] = row["grid_kwh"] / row["dc_kwp"]
+        row["useful_yield_kwh"] = observed.get("useful_yield_kwh", row.get("useful_yield_kwh"))
+        row["specific_yield"] = observed.get("specific_yield")
+        if row["specific_yield"] is None:
+            row["specific_yield"] = specific_yield_from_energy(row)
         row["pr"] = observed.get("pr", row["pr"])
     return views
 

@@ -130,7 +130,7 @@ def _optional_scales(units, hours):
             scales[name] = 0.01 if unit == "%" else 1.0
         elif name in ("GlobHrz", "GlobShd", "GlobSlg", "SlgLoss", "GlobBak", "GlobInc"):
             require(unit == "W/m2", f"incompatible_units: {name}")
-        elif name in ("ShdElec", "EGrdLim", "EACOhmL", "EMVTrfL", "EHVTrfL", "EMVOhmL", "EHVOhmL",
+        elif name in ("E_Grid", "ShdElec", "EGrdLim", "EACOhmL", "EMVTrfL", "EHVTrfL", "EMVOhmL", "EHVOhmL",
                       "E_User", "E_Miss", "EFrGrid", "EDirUse", "EBatCh", "EBatDis", "CL_Chrg", "CL_InvB",
                       "EUnused", "IL_Vmax", "IL_Vmin", "IL_Pmin"):
             require(unit in ("kW", "kWh"), f"incompatible_units: {name}")
@@ -395,7 +395,22 @@ def _receipt_stream(receipt, channels):
         if "E_Grid" in values:
             months[datetime.fromtimestamp(stamp, timezone.utc).month - 1].add(values["E_Grid"])
     totals = stream.totals(output)
+    if "E_Grid" in channels and channels["E_Grid"].unit == "kWh":
+        # Match receipt verification exactly only for samples already expressed as energy.
+        totals["E_Grid"] = fsum(channels["E_Grid"].samples)
     return stream, totals, months
+
+
+def _useful_energy_kwh(totals):
+    """Count export and on-site supply once, preferring the load and import meters."""
+    grid = totals.get("E_Grid")
+    if grid is None:
+        return None
+    if "E_User" in totals and "EFrGrid" in totals:
+        return grid + (totals["E_User"] - totals["EFrGrid"])
+    if "EDirUse" in totals or "EBatDis" in totals:
+        return grid + totals.get("EDirUse", 0.0) + totals.get("EBatDis", 0.0) - totals.get("CL_InvB", 0.0)
+    return grid
 
 
 def summarize_diagnostics(receipt: domain.NativeReceipt, *, dc_kwp: float | None = None) -> dict[str, object]:
@@ -403,8 +418,9 @@ def summarize_diagnostics(receipt: domain.NativeReceipt, *, dc_kwp: float | None
     output = receipt.execution.output
     channels = {series.variable: series for series in receipt.readback.series}
     stream, totals, months = _receipt_stream(receipt, channels)
-    grid = fsum(channels["E_Grid"].samples) if "E_Grid" in channels else None
-    specific = grid / dc_kwp if grid is not None and dc_kwp and dc_kwp > 0 else None
+    grid = totals.get("E_Grid")
+    useful = _useful_energy_kwh(totals)
+    specific = useful / dc_kwp if useful is not None and dc_kwp and dc_kwp > 0 else None
     irradiation = totals.get("GlobInc", 0) * stream.hours / 1000
     pr = specific / irradiation if specific is not None and irradiation > 0 else None
     loss = None
@@ -417,7 +433,8 @@ def summarize_diagnostics(receipt: domain.NativeReceipt, *, dc_kwp: float | None
     soiling = totals.get("SlgLoss")
     rear = totals.get("GlobBak")
     balance = _ac_balance(totals)
-    return dict(grid_kwh=grid, monthly_kwh=[month.result() if grid is not None else None for month in months],
+    return dict(grid_kwh=grid, useful_yield_kwh=useful,
+                monthly_kwh=[month.result() if grid is not None else None for month in months],
                 specific_yield=specific, pr=pr, clipping_kwh=totals.get("IL_Pmax"),
                 current_limit_kwh=totals.get("IL_Imax"), curtailment_kwh=totals.get("EGrdLim"),
                 inverter_loss_kwh=loss, shading_irradiance_kwh_m2=shading,
