@@ -32,6 +32,9 @@ SERVER_INSTRUCTIONS = (
     "以及双引擎光储仿真：原生 PVsyst 交流母线光储（design.storage + load + .BTR 或默认 LFP）与后处理储能调度/直流限发回收/多容量初筛（bess 参数，pv_price 复用时序零重启）。"
     "需要官方 PVsyst PDF 报告时在 pv_design/pv_compare/pv_run 传 pdf=true（默认中文 zh，也可指定 language 与 pages）在同一次仿真中直出，再由 pv_export(format=\"pdf\") 只读导出；"
     '需要设备清单与线缆统计时调 pv_results(view="bom", routes=...)。'
+    "仿真前与导入已有工程时，先从图纸提取或估算组串端点、逆变器、储能 PCS、配电柜/并网点、桥架和竖井位置；在满足同 MPPT 朝向与串长匹配前提下，兼顾减少跨区、绕行、跨天沟与检修便利性。"
+    "核算线缆时务必区分路径单程米数、直流正负极回路长度（×2）、交流芯数与并联根数、共用桥架及采购余量，并与原生损耗口径对齐避免重复扣损；"
+    "若缺坐标或线径，可标明工程假设先试算，并主动向用户说明 ACWireLength=0（未另计交流线损）、直流固定百分比假设（未按实际路由回算）或仅统计 BOM 未回填仿真的状态。"
     "若现场有显著周边或远景遮挡但尚未建模输入，必须在 unverified_items 中保留提示并告知发电量偏乐观。"
     "建模时注意 PVsyst 北半球正南为 azimuth_deg=0（东负西正），场址坐标为 ENU（米）；平屋面有倾角时应结合冬至日遮挡角显式给定合理行距 pitch_m。"
     "只补问计算仍缺少的物理参数。可采用明确的工程假设，直接调用 pv_design 或 pv_compare。"

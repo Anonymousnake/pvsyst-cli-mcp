@@ -430,6 +430,16 @@ def _check_storage_schedule(spec):
 
 
 @dataclass(frozen=True, slots=True)
+class GridOutage(Value):
+    start_hour: int
+    duration_hours: int
+
+    def _check(self):
+        require(0 <= self.start_hour < 8760, "invalid grid outage start hour")
+        require(1 <= self.duration_hours <= 8760 - self.start_hour, "invalid grid outage duration")
+
+
+@dataclass(frozen=True, slots=True)
 class StorageSpec(Value):
     battery: ComponentRef | None = None
     strategy: StorageStrategy = "self_consumption"
@@ -455,6 +465,7 @@ class StorageSpec(Value):
     discharging_power_kw: float | None = None
     charging_pv_fraction: float | None = None
     temperature_c: float = 20.0
+    unavailability_periods: tuple[GridOutage, ...] = ()
 
     def _check(self):
         if self.battery is not None:
@@ -467,6 +478,9 @@ class StorageSpec(Value):
         require(self.charging_pv_fraction is None or 0 < self.charging_pv_fraction <= 1,
                 "invalid PV charging fraction")
         require(-30 <= self.temperature_c <= 60, "invalid storage temperature")
+        require(len(self.unavailability_periods) <= 1000, "too many grid unavailability periods")
+        require(not self.unavailability_periods or self.strategy == "weak_grid",
+                "unavailability_periods requires weak_grid storage")
         _check_storage_soc(self)
         _check_storage_efficiencies(self)
         _check_storage_schedule(self)
@@ -829,6 +843,7 @@ class ResolvedStorage(Value):
     discharging_power_kw: float | None = None
     charging_pv_fraction: float | None = None
     temperature_c: float = 20.0
+    unavailability_periods: tuple[GridOutage, ...] = ()
 
     def _check(self):
         require(self.battery_file.lower().endswith(".btr"), "expected BTR battery file")
@@ -841,6 +856,9 @@ class ResolvedStorage(Value):
         require(self.charging_pv_fraction is None or 0 < self.charging_pv_fraction <= 1,
                 "invalid PV charging fraction")
         require(-30 <= self.temperature_c <= 60, "invalid storage temperature")
+        require(len(self.unavailability_periods) <= 1000, "too many grid unavailability periods")
+        require(not self.unavailability_periods or self.strategy == "WeakGrid",
+                "unavailability_periods requires WeakGrid storage")
         _check_storage_soc(self)
         _check_storage_efficiencies(self)
         _check_storage_schedule(self)

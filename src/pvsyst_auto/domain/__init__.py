@@ -21,7 +21,7 @@ from .observations import LoadSeries, NativeComponentSnapshot, NativeField, Weat
 from .physical import (
     ACLossTarget, ArrayBinding, BifacialSpec, Building, CableSpec, ComponentRef, ConstraintPolicy,
     DesignFeatures, DetailedDesignSpec, DetailedIntent, DirectDesignSpec, DomeSpec, Equipment, Face, Family,
-    Finding, GeometrySpec, HorizonDEM, HorizonProfile, ISO60228_SECTIONS, InputProvenance, InstalledWiring,
+    Finding, GeometrySpec, GridOutage, HorizonDEM, HorizonProfile, ISO60228_SECTIONS, InputProvenance, InstalledWiring,
     Inverter, Loss, Mesh, Metal, ModelPlan, Months, Mounting, Objective, Obstacle, ParentLineage,
     PartitionSpec, PhysicalIntent, PhysicalLossSpec, Plane, PlaneMount, Point, PricingSpec, ProjectSpec,
     ProposedWiring, ProvenanceKind, ResolvedBifacial, ResolvedCable, ResolvedEffects, ResolvedPlant,
@@ -70,7 +70,7 @@ __all__ = (
     "ConflictRecord", "ConstraintPolicy", "Dependency", "Derivation", "DesignFeatures", "DetailedDesignSpec",
     "DetailedIntent", "DiagnosticCode", "Digest", "DirectDesignSpec", "DomeSpec", "Equipment",
     "EvidenceInput", "EvidenceLedger", "ExtractionBatch", "ExtractionGap", "FIELD_SPECS", "Face",
-    "FactContext", "Family", "FieldSpec", "Finding", "GeometrySpec", "GridInterval", "GridLimit", "Hold",
+    "FactContext", "Family", "FieldSpec", "Finding", "GeometrySpec", "GridInterval", "GridLimit", "GridOutage", "Hold",
     "HoldSet", "HorizonDEM", "HorizonProfile", "ISO60228_SECTIONS", "InputProvenance", "InstalledWiring",
     "IntakeState", "IntervalReadback", "IntervalSeries", "Inverter", "LoadSeries", "Loss", "LossObservation",
     "Mesh", "Metal", "MeterScope", "ModelPlan", "Months", "Mounting", "NativeComponentSnapshot",

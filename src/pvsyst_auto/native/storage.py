@@ -111,7 +111,7 @@ def _series(key, ident, kind, value):
     ]
 
 
-def render_grid_storage_block(storage: domain.ResolvedStorage) -> list[str]:
+def render_grid_storage_block(storage: domain.ResolvedStorage, *, station=None, weather=None) -> list[str]:
     rows = ["  PVObject_GridStorage=pvGridStorage", "    Flags=$00", f"    Strategy={storage.strategy}",
             f"    ChargingStrategy={storage.charging_strategy}", f"    DischStrategy={storage.discharging_strategy}"]
     if storage.strategy == "PowerShift":

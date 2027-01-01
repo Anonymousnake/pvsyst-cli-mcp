@@ -114,7 +114,7 @@ def _variant(site, meteo, fields, array, scene, limit, plant, load=None, battery
         if storage.has_load:
             root |= 0x00080000
             dispatch.extend(render_load_block(load, station, weather))
-        dispatch.extend(render_grid_storage_block(storage))
+        dispatch.extend(render_grid_storage_block(storage, station=station, weather=weather))
     flags = (0x05000000 if limit is not None else 0) | (0x10000040 if storage else 0)
     control = [f"    Flags=${flags:08X}" if flags else "    Flags=$00"]
     if limit is not None:
