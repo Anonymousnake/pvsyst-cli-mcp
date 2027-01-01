@@ -20,15 +20,19 @@ def _text(value):
     return "\n".join(map(str, value))
 
 
-def _cable_lines(cable):
-    material = cable.material.title()
+def _cable_lines(cable, parallel_runs=1):
+    length = cable.length_m if parallel_runs == 1 else round(cable.length_m / parallel_runs, 2)
+    return cable_definition(length, cable.material, cable.section_mm2)
+
+
+def cable_definition(length, material, section_mm2):
     return (
         "CableDefinition=Start",
         "CustomResistance=False",
-        f"Length={cable.length_m:g} m",
+        f"Length={length:g} m",
         "CableType=Start",
-        f"Material={material}",
-        f"StdCrossSect=ISO60228_{cable.section_mm2}",
+        f"Material={material.title()}",
+        f"StdCrossSect=ISO60228_{section_mm2}",
         "CableType=End",
         "CableDefinition=End",
     )
@@ -102,6 +106,13 @@ def _transformer_main(effects):
     return tuple(rows)
 
 
+def _ac_wire_fields(cable):
+    if cable is None:
+        return "ACWireNoSect=0", "ACWireLength=0.0"
+    return (f"ACWireNoSect={domain.ISO60228_SECTIONS[cable.cable.section_mm2]}",
+            f"ACWireLength={cable.cable.length_m / cable.parallel_runs:.1f}")
+
+
 def main_fields(effects, *, flags, flags2) -> tuple[str, ...]:
     losses = effects.losses
     precision = ".3f" if losses.u_wind is not None else ".1f"
@@ -109,12 +120,9 @@ def main_fields(effects, *, flags, flags2) -> tuple[str, ...]:
     rows = [f"Flags=${combined:08X}", f"Flags2={flags2}", f"UFactor={losses.u_const:{precision}}"]
     if losses.u_wind is not None:
         rows.append(f"UVFactor={losses.u_wind:.3f}")
-    cable = effects.cables[0].cable if effects.cables else None
-    if cable is None:
-        rows.extend(("ACWireNoSect=0", "ACWireLength=0.0", "ACWireMetal=Copper"))
-    else:
-        rows.extend((f"ACWireNoSect={domain.ISO60228_SECTIONS[cable.section_mm2]}",
-                     f"ACWireLength={cable.length_m:.1f}", f"ACWireMetal={cable.material.title()}"))
+    cable = effects.cables[0] if effects.cables else None
+    rows.extend(_ac_wire_fields(cable))
+    rows.append(f"ACWireMetal={cable.cable.material.title() if cable else 'Copper'}")
     rows.extend(_soiling(losses))
     rows.extend(_transformer_main(effects))
     return tuple(rows)
@@ -123,27 +131,19 @@ def main_fields(effects, *, flags, flags2) -> tuple[str, ...]:
 def subarray_fields(effects, array_id) -> tuple[str, ...]:
     losses = effects.losses
     quality = losses.module_quality_loss * 100
-    rows = (
+    cable = next((item for item in effects.cables if array_id in item.array_ids), None)
+    return (
         f"PQualityModU={quality:.2f}",
         f"PQualityModI={quality:.2f}",
         f"PQualityModP={quality:.2f}",
         f"LIDLoss={losses.lid_loss * 100:.2f}",
-        "ACWireNoSect=0",
-        "ACWireLength=0.0",
+        *_ac_wire_fields(cable),
     )
-    for cable in effects.cables:
-        if array_id in cable.array_ids:
-            rows = rows[:-2] + (
-                f"ACWireNoSect={domain.ISO60228_SECTIONS[cable.cable.section_mm2]}",
-                f"ACWireLength={cable.cable.length_m:.1f}",
-            )
-            break
-    return rows
 
 
 def inverter_cable(effects, inverter_id) -> tuple[str, ...]:
     cable = next((item for item in effects.cables if item.inverter_id == inverter_id), None)
-    return () if cable is None else _cable_lines(cable.cable)
+    return () if cable is None else _cable_lines(cable.cable, cable.parallel_runs)
 
 
 def _node_fields(item, spec):
@@ -198,7 +198,55 @@ def _array_text(arrays, array_id):
     return _text(arrays)
 
 
-def verify_effects(expected, *, project, main, arrays, circuit) -> None:
+def inverter_spans(rows):
+    """Yield inverter contents in circuit order, excluding transformer cables."""
+    first = None
+    for i, row in enumerate(rows):
+        if row == "InverterNode Start;":
+            domain.require(first is None, "nested inverter node")
+            first = i + 1
+        elif row == "InverterNode End;":
+            domain.require(first is not None, "unmatched inverter node")
+            yield first, i
+            first = None
+    domain.require(first is None, "incomplete inverter node")
+
+
+def cable_span(node):
+    """Find the inverter's own cable, leaving child nodes untouched."""
+    children = node.index("Children=Start")
+    last_child = len(node) - 1 - node[::-1].index("Children=End")
+    domain.require(children < last_child, "incomplete inverter children")
+    indices = [i for i, row in enumerate(node) if (i < children or i > last_child)
+               and row in ("CableDefinition=Start", "CableDefinition=End")]
+    if not indices:
+        return children, children
+    domain.require(len(indices) == 2 and node[indices[0]] == "CableDefinition=Start"
+                   and node[indices[1]] == "CableDefinition=End" and not indices[0] < children < indices[1],
+                   "invalid inverter cable definition")
+    return indices[0], indices[1] + 1
+
+
+def _verify_cables(cables, circuit):
+    rows = [row.strip() for row in _text(circuit).splitlines()]
+    offset = 0
+    for first, stop in inverter_spans(rows):
+        node = rows[first:stop]
+        start, end = cable_span(node)
+        fields = _fields(_text(node[start:end]))
+        size = int(_field(_text(node[:node.index("Children=Start")]), "NElements", "0"))
+        domain.require(0 < size <= len(cables) - offset, "inverter cable count mismatch")
+        for cable in cables[offset:offset + size]:
+            for line in _cable_lines(cable.cable, cable.parallel_runs):
+                key, _, expected = line.partition("=")
+                if key in ("Length", "Material", "StdCrossSect"):
+                    actual = fields.get(key, ())
+                    domain.require(len(actual) == 1 and _values_match(expected, actual[0]), "cable readback mismatch")
+        offset += size
+    domain.require(offset == len(cables), "inverter cable count mismatch")
+
+
+def verify_effects(expected, *, project, main, arrays, circuit, inverters=None) -> None:
     domain.require(type(expected) is domain.ResolvedEffects, "expected resolved effects")
     _require_row(_text(project), project_albedo(expected), "albedo readback mismatch")
     main_text = _text(main)
@@ -214,9 +262,14 @@ def verify_effects(expected, *, project, main, arrays, circuit) -> None:
         text = _array_text(arrays, array_id)
         for row in subarray_fields(expected, array_id):
             _require_row(text, row, "subarray effect readback mismatch")
-    for cable in expected.cables:
-        domain.require("StdCrossSect=ISO60228_" + str(cable.cable.section_mm2) in
-                       _text(circuit), "cable readback mismatch")
+    if expected.cables:
+        # Node order follows the physical inventory, regardless of the order of user cable records.
+        cables = expected.cables
+        if inverters is not None:
+            by_id = {item.inverter_id: item for item in cables}
+            domain.require(by_id.keys() == {i.inverter_id for i in inverters}, "inverter cable owners mismatch")
+            cables = tuple(by_id[i.inverter_id] for i in inverters)
+        _verify_cables(cables, circuit)
     if expected.transformers:
         circuit_text = _text(circuit)
         for row in wrap_transformers(expected, ()):

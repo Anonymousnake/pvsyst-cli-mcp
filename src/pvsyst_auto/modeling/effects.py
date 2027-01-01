@@ -230,26 +230,34 @@ def _transformer(spec, stage, stc, ac_power):
     )
 
 
+def _resolved_cables(wiring, owners, inverters, components):
+    if wiring is None or isinstance(wiring, domain.ACLossTarget) and wiring.loss_fraction == 0:
+        return
+    if isinstance(wiring, tuple):
+        by_id = {spec.inverter_id: spec for spec in wiring}
+        missing = owners.keys() - by_id.keys()
+        unknown = by_id.keys() - owners.keys()
+        if missing or unknown:
+            raise ValueError(f"AC wiring inverter IDs: missing {sorted(missing)}, unknown {sorted(unknown)}")
+    for inverter in inverters:
+        key = inverter.inverter_id
+        if isinstance(wiring, tuple):
+            spec = by_id[key]
+            yield domain.ResolvedCable(key, owners[key], spec.cable, parallel_runs=spec.parallel_runs)
+        elif isinstance(wiring, domain.CableSpec):
+            yield domain.ResolvedCable(key, owners[key], wiring)
+        else:
+            cable, power, resistivity, temperature, actual = _equivalent_cable(wiring, inverter, components)
+            yield domain.ResolvedCable(key, owners[key], cable, reference_power_kw=power,
+                                       resistivity_ohm_mm2_m=resistivity, reference_temperature_c=temperature,
+                                       actual_loss_fraction=actual)
+
+
 def resolve_effects(design, *, components, topology, inverters) -> domain.ResolvedEffects:
     features = getattr(design, "features", None)
     losses = features.losses if features else domain.PhysicalLossSpec()
     owners = _array_owners(topology, features)
-    cables = []
-    if losses.ac_wiring is not None and (not isinstance(losses.ac_wiring, domain.ACLossTarget)
-                                         or losses.ac_wiring.loss_fraction > 0):
-        if isinstance(losses.ac_wiring, domain.CableSpec):
-            cable = losses.ac_wiring
-            reference = resistance = temperature = actual = None
-        else:
-            for inverter in inverters:
-                cable, reference, resistance, temperature, actual = _equivalent_cable(
-                    losses.ac_wiring, inverter, components, owners)
-                cables.append(domain.ResolvedCable(inverter.inverter_id, owners.get(inverter.inverter_id, ()),
-                                                   cable, reference, resistance, temperature, actual))
-        if isinstance(losses.ac_wiring, domain.CableSpec):
-            for inverter in inverters:
-                cables.append(domain.ResolvedCable(inverter.inverter_id, owners.get(inverter.inverter_id, ()),
-                                                   cable, reference, resistance, temperature, actual))
+    cables = tuple(_resolved_cables(losses.ac_wiring, owners, inverters, components))
     transformers = []
     if losses.transformers:
         stc = _stc_power(design, topology, components) or 1.0
@@ -257,7 +265,7 @@ def resolve_effects(design, *, components, topology, inverters) -> domain.Resolv
         transformers.append(_transformer(losses.transformers.mv, "mv", stc, ac_power))
         if losses.transformers.hv:
             transformers.append(_transformer(losses.transformers.hv, "hv", stc, ac_power))
-    return domain.ResolvedEffects(losses, tuple(cables), tuple(transformers))
+    return domain.ResolvedEffects(losses, cables, tuple(transformers))
 
 
 def _loss_variables(effects):

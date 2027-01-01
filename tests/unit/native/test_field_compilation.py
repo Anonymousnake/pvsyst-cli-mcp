@@ -9,7 +9,7 @@ from hashlib import sha256
 from types import SimpleNamespace
 
 from pvsyst_auto import domain
-from pvsyst_auto.intake import Station
+from pvsyst_auto.intake import Station, parse_features
 from pvsyst_auto.modeling import expand_wiring, placement, solve
 from pvsyst_auto.native.compiler import compile_field, verify_scene
 from pvsyst_auto.native.conversion import _label_site, _validate_site
@@ -138,6 +138,37 @@ class FieldCompilationTests(SurveyCase):
                             (Decimal(value(array, "NStringCh")) * number(panel, "Imp")) * Decimal(1000))
                 self.assertEqual(value(array, "RSCablageCh"), f"{expected:.3f}")
             self.assertIsNotNone(result.observed)
+
+    def test_routed_subarray_and_inverter_wiring(self):
+        raw = dict(module="Larch-36", inverter="DeltaPort",
+                   subarrays=[dict(id=key, plane_id="Yard", wiring=dict(modules_per_string=12, string_count=2))
+                              for key in ("A", "B")],
+                   losses=dict(dc_wiring_mohm=[
+                       dict(subarray_id="A", resistance_mohm=72.125, stc_loss_fraction=.003),
+                       dict(subarray_id="2", resistance_mohm=83.25, stc_loss_fraction=.004)],
+                       ac_wiring=[dict(inverter_id="B:INV1", length_m=20, material="copper", section_mm2=35),
+                                  dict(inverter_id="A:INV1", length_m=41.5, material="aluminium", section_mm2=70,
+                                       parallel_runs=2)]))
+        features = parse_features(raw, geometry=self.geometry, references=())
+        site = domain.SiteSpec(self.station.site, 51.7, -2.2, 19, 0, "GB")
+        design = domain.DetailedDesignSpec("wharf", "fixed_ground", site=site, geometry=self.geometry, features=features)
+        prepared = self.prepare(design, weather=self.weather)
+        parts = self.panel.snapshot, self.inverter.snapshot
+        topology, _ = expand_wiring(design, components=parts)
+        model, fields = solve(prepared.design, ledger=prepared.ledger, topology=topology, components=parts,
+                              weather_digest=sha256(self.met).hexdigest(), mapped_wind=False)
+        compiled = compile_field(model, fields, (), self.station, self.weather, self.met, self.sit,
+                                 self.panel.data, self.inverter.data)
+        result = self.roundtrip(model, (), compiled)
+        rows = lines(result.variant)
+        self.assertEqual([value(a, "RSCablageCh") for a in blocks(rows, "pvSubArray")], ["72.125", "83.250"])
+        self.assertEqual([r for r in single(rows, "pvCircuit") if r.startswith(("Length=", "StdCrossSect="))],
+                         ["Length=20.75 m", "StdCrossSect=ISO60228_70", "Length=20 m", "StdCrossSect=ISO60228_35"])
+        self.assertIn("EACOhmL", model.required_observations)
+        for old, new in ((b"Length=20.75 m", b"Length=20 m"), (b"RSCablageCh=83.250", b"RSCablageCh=72.125"),
+                         (b"TargetLoss=0.003000", b"TargetLoss=0.004000")):
+            with self.assertRaises(ValueError):
+                saved_model(result.plan, {**result.inputs, "Field.VC0": result.variant.replace(old, new)})
 
     def test_dc_wiring_resistance_tampering_is_rejected(self):
         result = self.compile(wiring_loss=0.015)
