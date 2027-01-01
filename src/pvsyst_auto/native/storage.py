@@ -111,7 +111,7 @@ def _series(key, ident, kind, value):
     ]
 
 
-def render_grid_storage_block(storage: domain.ResolvedStorage, *, station=None, weather=None) -> list[str]:
+def _grid_storage_rows(storage):
     rows = ["  PVObject_GridStorage=pvGridStorage", "    Flags=$00", f"    Strategy={storage.strategy}",
             f"    ChargingStrategy={storage.charging_strategy}", f"    DischStrategy={storage.discharging_strategy}"]
     if storage.strategy == "PowerShift":
@@ -127,6 +127,48 @@ def render_grid_storage_block(storage: domain.ResolvedStorage, *, station=None, 
     if storage.discharging_strategy == "MinMaxHour":
         rows.extend([f"    HourBegDisch={storage.discharge_start_hour}", f"    HourEndDisch={storage.discharge_end_hour}"])
     rows.extend(f"    {key}={_decimal(getattr(storage, attr))}" for key, attr in _RATINGS)
+    return rows
+
+
+def _weather_year(station, weather):
+    require(station is not None and weather is not None and weather.cadence_seconds == 3600
+            and len(weather.timestamps_utc) == 8760, "weak_grid storage requires an 8760h weather profile")
+    first = datetime.fromtimestamp(weather.timestamps_utc[0] + station.offset * 60, timezone.utc)
+    require(first == datetime(first.year, 1, 1, tzinfo=timezone.utc) and not isleap(first.year),
+            "weak_grid storage requires a full 365-day local year")
+    return first.strftime("%y")
+
+
+def _availability(storage):
+    available = [True] * 8760
+    for period in storage.unavailability_periods:
+        for hour in range(period.start_hour, period.start_hour + period.duration_hours):
+            available[hour] = False
+    require(0 < available.count(False) < 8760, "weak_grid storage requires mixed grid availability")
+    return available
+
+
+def _unavailability_rows(storage, year):
+    available = _availability(storage)
+    rows = [
+        "    PVObject_GridUnavail=pvUnavail", "      Comment=MCP explicit grid availability snapshot",
+        "      Flags=$00", "      DefMode=Periods", "      HourlyVal=GrdUnav",
+        "        Varident=GrdUnav", "        VarAcc=Hour", "        VarType=Factor",
+        "        VarStore=Simul", "        VarModeSS=Aver", "        DateBeg=01/01/" + year + " 00:00",
+        "        DateEnd=31/12/" + year + " 23:00", "        WRFactor=1000.0",
+    ]
+    for day, key in enumerate(_days()):
+        rows.append(f"          {key}=" + "".join(_token(1000 if value else 0)
+                                                   for value in available[24 * day:24 * (day + 1)]))
+    rows.extend(["        End of Data", "      End of VarSimul=viGrdUnav", "    End of PVObject pvUnavail"])
+    return rows
+
+
+def render_grid_storage_block(storage: domain.ResolvedStorage, *, station=None, weather=None) -> list[str]:
+    rows = _grid_storage_rows(storage)
+    if storage.strategy == "WeakGrid":
+        require(storage.unavailability_periods, "weak_grid storage requires unavailability_periods")
+        rows.extend(_unavailability_rows(storage, _weather_year(station, weather)))
     return [*rows, "  End of PVObject pvGridStorage"]
 
 
@@ -197,8 +239,30 @@ def _check_load(rows):
     require(abs(encoded - original * factor) <= 8760 * 0.5 + 1e-6, "embedded load energy mismatch")
 
 
-def _check_dispatch(storage, block):
-    expected = [row.strip() for row in render_grid_storage_block(storage)[1:-1]]
+def _check_dispatch(storage, block, load_dates=None):
+    block = [row.strip() for row in block]
+    if storage.strategy == "WeakGrid":
+        nested = _section(block, "GridUnavail", "pvUnavail")
+        start = block.index("PVObject_GridUnavail=pvUnavail")
+        end = block.index("End of PVObject pvUnavail")
+        block = block[:start] + block[end + 1:]
+        require(load_dates is not None and _field(nested, "DateBeg") == load_dates[0]
+                and _field(nested, "DateEnd") == load_dates[1],
+                "grid unavailability dates do not match pvLoad")
+        available = _availability(storage)
+        expected_days = [f"{key}=" + "".join(_token(1000 if value else 0)
+                                               for value in available[24 * day:24 * (day + 1)])
+                         for day, key in enumerate(_days())]
+        expected_nested = ["Comment=MCP explicit grid availability snapshot", "Flags=$00", "DefMode=Periods",
+                           "HourlyVal=GrdUnav", "Varident=GrdUnav", "VarAcc=Hour", "VarType=Factor",
+                           "VarStore=Simul", "VarModeSS=Aver", f"DateBeg={load_dates[0]}",
+                           f"DateEnd={load_dates[1]}", "WRFactor=1000.0", *expected_days,
+                           "End of Data", "End of VarSimul=viGrdUnav"]
+        require([row.strip() for row in nested] == expected_nested, "grid unavailability profile mismatch")
+    else:
+        require(not any(row == "PVObject_GridUnavail=pvUnavail" for row in block),
+                "unexpected grid unavailability profile")
+    expected = [row.strip() for row in _grid_storage_rows(storage)[1:]]
     if storage.strategy == "PowerShift":
         require(len(block) == len(expected), "PowerShift schedule size mismatch")
         for actual, wanted in zip(block, expected, strict=True):
@@ -217,9 +281,12 @@ def verify_storage_readback(storage: domain.ResolvedStorage, body: list[str], sy
     require(flags.startswith("$") and int(flags[1:], 16) & 0x10000040 == 0x10000040, "storage flags missing")
     _match(system, system_storage_fields(storage, storage.battery_file))
     rows = [line.strip() for line in body]
-    _check_dispatch(storage, _section(rows, "GridStorage", "pvGridStorage"))
     require(bool(root_flags & 0x00080000) == storage.has_load, "storage load flag mismatch")
     if storage.has_load:
+        load = _section(rows, "UserNeeds", "pvLoad")
+        _check_dispatch(storage, _section(rows, "GridStorage", "pvGridStorage"),
+                        (_field(load, "DateBeg"), _field(load, "DateEnd")))
         _check_load(rows)
     else:
+        _check_dispatch(storage, _section(rows, "GridStorage", "pvGridStorage"))
         require(not any(row.endswith("=pvLoad") for row in rows), "unexpected pvLoad")

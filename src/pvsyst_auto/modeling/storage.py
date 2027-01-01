@@ -73,6 +73,15 @@ def _modes(spec, load, limit):
     strategy, chargers, dischargers = _MODES[spec.strategy]
     if strategy in ("SelfConsumption", "WeakGrid"):
         require(load is not None, "SelfConsumption/WeakGrid native storage requires an 8760h load profile")
+    if strategy == "WeakGrid":
+        require(bool(spec.unavailability_periods),
+                "weak_grid native storage requires non-empty storage.unavailability_periods")
+        outage_hours = {hour for period in spec.unavailability_periods
+                        for hour in range(period.start_hour, period.start_hour + period.duration_hours)}
+        require(len(outage_hours) < 8760, "weak_grid storage unavailability cannot cover all 8760 hours")
+    else:
+        require(not spec.unavailability_periods,
+                "unavailability_periods is only supported for weak_grid storage")
     if strategy == "PeakShaving":
         require(load is None, "PVsyst 8.1.7 cannot run PeakShaving storage with an embedded pvLoad; "
                               "omit load or use self_consumption/power_shift")
@@ -143,4 +152,5 @@ def resolve_storage(spec: domain.StorageSpec, btr: NativeComponentSnapshot, *,
         inverter_max_efficiency_pct=spec.inverter_max_efficiency_pct,
         inverter_euro_efficiency_pct=spec.inverter_euro_efficiency_pct, temperature_c=spec.temperature_c,
         discharge_start_hour=spec.discharge_start_hour, discharge_end_hour=spec.discharge_end_hour,
-        charging_power_kw=charging, discharging_power_kw=discharging, charging_pv_fraction=fraction)
+        charging_power_kw=charging, discharging_power_kw=discharging, charging_pv_fraction=fraction,
+        unavailability_periods=spec.unavailability_periods)

@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from pvsyst_auto import domain
 from pvsyst_auto.intake import Document
+from pvsyst_auto.intake.design import _storage
 from pvsyst_auto.modeling import evidence_holds, expand_wiring, placement, resolve_fields, resolve_scene, solve
 from pvsyst_auto.modeling.storage import resolve_storage
 from tests.support.electrical import SurveyCase, known_kernel
@@ -79,6 +80,25 @@ class ProjectOptionsTests(SurveyCase):
         with self.assertRaisesRegex(ValueError, "PeakShaving"):
             resolve_storage(replace(spec, strategy="peak_shaving"), btr, battery_file="Battery.BTR",
                             load=domain.LoadSeries("a" * 64, (0,), 3600, (1.,)))
+
+    def test_weak_grid_outages_are_preflighted_and_resolved(self):
+        fields = dict(VNomCell="3.2", NCellSerie="16", NBlockParall="2", CapaRef="100",
+                      IMaxCharge="25", IMaxDischarge="100")
+        btr = domain.NativeComponentSnapshot("BTR", "a" * 64,
+            tuple(domain.NativeField((), key, raw) for key, raw in fields.items()), "Bank")
+        load = domain.LoadSeries("b" * 64, tuple(range(0, 8760 * 3600, 3600)), 3600, (1.,) * 8760)
+        with self.assertRaisesRegex(ValueError, "non-empty storage.unavailability_periods"):
+            resolve_storage(domain.StorageSpec(strategy="weak_grid", energy_kwh=20), btr,
+                            load=load, battery_file="Battery.BTR")
+        periods = [{"start_hour": 2, "duration_hours": 1}, {"date_beg": "02-01 03:00", "duration_hours": 4.0}]
+        spec = _storage({"strategy": "weak_grid", "energy_kwh": 20, "unavailability_periods": periods}, ())
+        self.assertEqual(spec.unavailability_periods, (domain.GridOutage(2, 1), domain.GridOutage(747, 4)))
+        bank = resolve_storage(spec, btr, load=load, battery_file="Battery.BTR")
+        self.assertEqual(bank.unavailability_periods, spec.unavailability_periods)
+        with self.assertRaisesRegex(ValueError, "requires weak_grid"):
+            resolve_storage(_storage({"strategy": "self_consumption", "energy_kwh": 20,
+                                      "unavailability_periods": periods}, ()), btr,
+                            load=load, battery_file="Battery.BTR")
 
     def test_port_distribution_respects_converter_total_and_fixed_device_count(self):
         self.inverter = inverter_sample("Grid", roof=True)
