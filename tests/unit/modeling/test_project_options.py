@@ -70,6 +70,8 @@ class ProjectOptionsTests(SurveyCase):
         self.assertEqual((bank.series_count, bank.parallel_count, bank.nominal_energy_kwh), (2, 1, 20.48))
         self.assertEqual((bank.max_charge_kw, bank.discharging_power_kw), (5.12, 10.24))
         self.assertEqual((bank.charging_pv_fraction, bank.discharging_strategy), (.5, "MinMaxHour"))
+        with self.assertRaisesRegex(ValueError, "conflicting export_limit_kw and storage.grid_limit_kw"):
+            resolve_storage(replace(spec, grid_limit_kw=5), btr, load=None, battery_file="Battery.BTR", export_limit_kw=0)
         with self.assertRaisesRegex(ValueError, "ceiling"):
             resolve_storage(replace(spec, max_charge_kw=6), btr, load=None, battery_file="Battery.BTR")
         with self.assertRaisesRegex(ValueError, "8760h"):

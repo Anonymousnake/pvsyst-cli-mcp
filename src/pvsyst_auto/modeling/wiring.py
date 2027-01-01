@@ -318,7 +318,8 @@ def component_pool(components, module=None, inverter=None):
         if item is not None:
             require(item.kind == kind and (not components or item in components), f"conflicting {kind} identity")
     pool = components or tuple(c for c in (module, inverter) if c is not None)
-    require(all(c.kind in ("PAN", "OND", "BTR") and c.model for c in pool), "supply identified PAN and OND components")
+    require(all(c.kind in ("PAN", "OND", "BTR") and c.model for c in pool),
+            "supply identified PAN, OND or BTR components")
     require(len({(c.kind, c.model) for c in pool}) == len(pool), "duplicate component snapshot")
     return pool
 
@@ -717,8 +718,9 @@ def _shared_layout(group, ond, batches, requested, approved):
     for devices in range(minimum, maximum + 1):
         layout = _pack(batches, devices, (ports, current, power))
         if layout is not None:
-            if requested:
-                _spread(layout, requested - devices)
+            if requested is not None:
+                require(_spread(layout, requested - devices) == 0,
+                        f"{group}: cannot spread across requested inverter_count")
             return layout
     raise ValueError(f"{group}: MPPT ports or converter current/power exceed inverter_count or approved_capacity_kw")
 

@@ -215,7 +215,10 @@ def _component_inputs(model, panel, inverter, components):
     expected = {(item.kind, item.model): item.sha256 for item in model.spec.equipment}
     actual = {(kinds[kind], name): digest(data) for (kind, name), data in unique.items()}
     require(actual == expected, "component changed after solving")
-    return tuple((kind, name, unique[kind, name]) for kind, name in sorted(unique))
+    # Battery numbers follow the solved component order even if the byte inputs arrive reordered.
+    batteries = [("BTR", item.model) for item in model.spec.equipment if item.kind == "battery"]
+    pv = sorted(key for key in unique if key[0] != "BTR")
+    return tuple((kind, name, unique[kind, name]) for kind, name in batteries + pv)
 
 
 def _compile_context(model, field, origins, station, weather, met, sit, panel, inverter, components, parent_variant):

@@ -117,6 +117,8 @@ def battery_matches(ref, snapshot, filename):
 def resolve_storage(spec: domain.StorageSpec, btr: NativeComponentSnapshot, *,
                     load: domain.LoadSeries | None, battery_file: str,
                     export_limit_kw: float | None = None) -> domain.ResolvedStorage:
+    require(export_limit_kw is None or spec.grid_limit_kw in (None, export_limit_kw),
+            "conflicting export_limit_kw and storage.grid_limit_kw")
     limit = spec.grid_limit_kw if spec.grid_limit_kw is not None else export_limit_kw
     strategy, charge, discharge = _modes(spec, load, limit)
     require(btr.model and battery_matches(spec.battery, btr, battery_file), "BTR battery identity mismatch")

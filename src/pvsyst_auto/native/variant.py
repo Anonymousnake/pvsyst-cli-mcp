@@ -152,7 +152,7 @@ def _check_system(intent, rows):
     limit = intent.export_limit_kw
     if storage:
         require(value(system, "SystemType") == "Grid", "expected grid storage")
-        header = rows[:next(i for i, row in enumerate(rows) if row.startswith("PVObject_"))]
+        header = rows[:next((i for i, row in enumerate(rows) if row.startswith("PVObject_")), len(rows))]
         verify_storage_readback(storage, rows, system, _flags(header))
         if storage.grid_limit_kw is not None:
             limit = storage.grid_limit_kw

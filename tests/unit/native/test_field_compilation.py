@@ -15,7 +15,7 @@ from pvsyst_auto.native.conversion import _label_site, _validate_site
 from pvsyst_auto.native.engine import NativeFiles
 from pvsyst_auto.native.materialize import check_inventory
 from pvsyst_auto.native.session import NativeWorkspaceSession, compile_native_plan
-from pvsyst_auto.native.variant import blocks, lines, own_fields, saved_model, single, site_identifier, value
+from pvsyst_auto.native.variant import _check_system, blocks, lines, own_fields, saved_model, single, site_identifier, value
 from tests.support.electrical import SurveyCase
 from tests.support.native_fixtures import detailed_field
 from tests.support.plant import inverter_sample, panel_sample
@@ -161,6 +161,8 @@ class FieldCompilationTests(SurveyCase):
         self.assertEqual(rows.count("PowerSharingInverterId=1"), 2)
         self.assertIn("Day_3112=" + "+w4" * 24, single(rows, "pvLoad"))
         self.assertIn("Strategy=SelfConsumption", single(rows, "pvGridStorage"))
+        with self.assertRaises(ValueError):
+            _check_system(model.spec.intent, ["Version=8.1.7", "Flags=$00180001"])
         for old, new in ((b"NBattSerie=8", b"NBattSerie=9"), (b"$00180001", b"$00100001"), (b"PLimGrid=0", b"PLimGrid=5"),
                          (b"$15000040", b"$05000000"), (b"SOCChDecl=0.95", b"SOCChDecl=0.75")):
             with self.assertRaises(ValueError):

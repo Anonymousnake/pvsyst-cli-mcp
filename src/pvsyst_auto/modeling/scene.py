@@ -431,7 +431,7 @@ def _storage(design, components, load, ledger):
     spec = design.features.storage
     if spec is None:
         return None
-    batteries = sorted((c for c in components if c.kind == "BTR"), key=lambda c: c.model)
+    batteries = [c for c in components if c.kind == "BTR"]
     if ledger and spec.battery:
         for doc in ledger.documents:
             if doc.display_name.lower().endswith(".btr") and spec.battery.source_id in (doc.logical_id, doc.display_name):
