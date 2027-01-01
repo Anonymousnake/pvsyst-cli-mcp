@@ -3,6 +3,7 @@
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timezone
+from decimal import Decimal
 from functools import lru_cache
 from hashlib import sha256
 from types import SimpleNamespace
@@ -15,7 +16,7 @@ from pvsyst_auto.native.conversion import _label_site, _validate_site
 from pvsyst_auto.native.engine import NativeFiles
 from pvsyst_auto.native.materialize import check_inventory
 from pvsyst_auto.native.session import NativeWorkspaceSession, compile_native_plan
-from pvsyst_auto.native.variant import _check_system, blocks, lines, own_fields, saved_model, single, site_identifier, value
+from pvsyst_auto.native.variant import _check_system, blocks, lines, number, own_fields, saved_model, single, site_identifier, value
 from tests.support.electrical import SurveyCase
 from tests.support.native_fixtures import detailed_field
 from tests.support.plant import inverter_sample, panel_sample
@@ -58,7 +59,7 @@ class FieldCompilationTests(SurveyCase):
                               (tag + "-c", "Loft", 14, tag, 3)])
         self.runs.extend([("K3-a", "Loft", 14, "K3", 1), ("K3-b", "Canal", 12, "K3", 2)])
 
-    def compile(self, parent=None, previous=None):
+    def compile(self, parent=None, previous=None, *, wiring_loss=0.012):
         site = domain.SiteSpec(self.station.site, 51.7, -2.2, 19, 0, "GB")
         family = "ci_roof" if len(self.geometry) > 1 else "fixed_ground"
         components = self.panel.snapshot, self.inverter.snapshot
@@ -67,7 +68,7 @@ class FieldCompilationTests(SurveyCase):
         topology = domain.Topology("Harbor bus", strings)
         design = domain.DirectDesignSpec("wharf", family, "revision" if parent else "design", site,
                                          self.geometry, domain.WiringSpec(topology=topology),
-                                         export_limit_kw=self.limit, wiring_loss=0.012, mismatch=0.008)
+                                         export_limit_kw=self.limit, wiring_loss=wiring_loss, mismatch=0.008)
         prepared = self.prepare(design, weather=self.weather)
         model, fields = solve(prepared.design, ledger=prepared.ledger, components=components, topology=topology,
                               weather_digest=sha256(self.met).hexdigest(), mapped_wind=False, parent=parent)
@@ -125,6 +126,31 @@ class FieldCompilationTests(SurveyCase):
                 self.assertEqual(len(result.origins), 2)
                 self.assertAlmostEqual(result.origins[0][1] - result.origins[1][1], 6)
                 self.assertNotIn(b"MPPTNode Start;", result.variant)
+
+    def test_dc_wiring_resistance_matches_pan_stc_per_subarray(self):
+        for multi in (False, True):
+            if multi:
+                self.roof()
+            result = self.compile(wiring_loss=0.015)
+            panel = lines(self.panel.data)
+            for array in blocks(lines(result.variant), "pvSubArray"):
+                expected = (Decimal("0.015") * Decimal(value(array, "NModSerie")) * number(panel, "Vmp") /
+                            (Decimal(value(array, "NStringCh")) * number(panel, "Imp")) * Decimal(1000))
+                self.assertEqual(value(array, "RSCablageCh"), f"{expected:.3f}")
+            self.assertIsNotNone(result.observed)
+
+    def test_dc_wiring_resistance_tampering_is_rejected(self):
+        result = self.compile(wiring_loss=0.015)
+        original = value(blocks(lines(result.variant), "pvSubArray")[0], "RSCablageCh").encode()
+        changed = result.variant.replace(b"RSCablageCh=" + original, b"RSCablageCh=0.000", 1)
+        with self.assertRaisesRegex(ValueError, "inconsistent DC wiring resistance"):
+            saved_model(result.plan, {**result.inputs, "Field.VC0": changed})
+
+    def test_zero_dc_wiring_resistance_roundtrips(self):
+        result = self.compile(wiring_loss=0.0)
+        self.assertTrue(all(value(array, "RSCablageCh") == "0.000"
+                            for array in blocks(lines(result.variant), "pvSubArray")))
+        self.assertIsNotNone(saved_model(result.plan, result.inputs))
 
     def test_shared_arrays_with_embedded_load_and_battery(self):
         self.inverter = inverter_sample("Grid", roof=True)
