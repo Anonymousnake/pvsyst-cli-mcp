@@ -92,6 +92,8 @@ class _Module:
     zone: str | int
     point: Point
     azimuth: float
+    width_m: float | None
+    length_m: float | None
 
 
 def _read_module(source, zone_map):
@@ -110,7 +112,8 @@ def _read_module(source, zone_map):
         orientation = declared
     angle = get("azimuth_deg")
     azimuth = 0.0 if angle is None else _number(angle, "azimuth_deg", -inf)
-    return _Module(identity, zone, _point(get("center_m")), azimuth), orientation
+    # Standalone grouping accepts centres alone. Routed placements include both projected dimensions.
+    return _Module(identity, zone, _point(get("center_m")), azimuth, get("width_m"), get("length_m")), orientation
 
 
 def _module_groups(modules, totals, zone_map):
@@ -245,18 +248,21 @@ def _zone_strings(groups, lengths):
 
 
 def _string_record(row, modules, serial):
-    first, last = modules[0].point, modules[-1].point
-    zone = modules[0].zone
-    if any(m.zone != zone for m in modules):
-        zone = "+".join(dict.fromkeys(str(m.zone) for m in modules))
-    centroid = tuple(fsum(m.point[i] for m in modules) / len(modules) for i in range(3))
-    inverter, mppt = f"INV{row['inverter_idx']}", row["mppt"]
+    points = tuple(m.point for m in modules)
+    zones = tuple(m.zone for m in modules)
+    zone = zones[0]
+    if any(z != zone for z in zones):
+        zone = "+".join(dict.fromkeys(map(str, zones)))
+    centroid = tuple(fsum(axis) / len(points) for axis in zip(*points, strict=True))
+    inverter = f"INV{row['inverter_idx']}"
+    mppt = row["mppt"]
     return dict(
         string_id=f"{inverter}-M{mppt}-S{serial}", inverter_id=inverter, mppt=mppt,
         subarray_id=row["subarray_id"], orientation_id=row["orientation_id"], zone=zone,
         module_ids=tuple(m.id for m in modules), module_count=len(modules),
-        first_module_m=first, last_module_m=last, centroid_m=centroid,
-        home_run_start_m=min((first, last), key=lambda p: _manhattan(p, centroid)),
+        module_points=points, module_zones=zones, module_extents=tuple((m.width_m, m.length_m) for m in modules),
+        first_module_m=points[0], last_module_m=points[-1], centroid_m=centroid,
+        home_run_start_m=min((points[0], points[-1]), key=lambda p: _manhattan(p, centroid)),
         intra_string_jumper_m=_jumper(modules),
     )
 
@@ -367,13 +373,14 @@ def _string_endpoints(string):
 
 
 def _dc_routes(endpoints, point, distance):
-    lengths, starts = [], []
+    means, nearest, starts = [], [], []
     for options in endpoints:
-        routes = ((_number(distance(start, point), "DC route length"), start) for start in options)
+        routes = [(_number(distance(start, point), "DC route length"), start) for start in options]
+        means.append(fsum(length for length, _ in routes) / len(routes))
         length, start = min(routes, key=lambda route: route[0])
-        lengths.append(length)
+        nearest.append(length)
         starts.append(start)
-    return fsum(lengths), starts
+    return fsum(means), fsum(nearest), starts
 
 
 def select_inverter_positions(
@@ -382,8 +389,9 @@ def select_inverter_positions(
 ) -> dict[str, dict[str, object]]:
     """Minimize routed DC plus weighted AC metres, subject to site capacity.
 
-    After successful placement, refine home_run_start_m on the supplied string
-    dictionaries to the endpoint used for the estimate. Omit AC cost without a PCC.
+    Score each string by the mean of its two pole routes. Keep the nearer
+    endpoint and its distance for home_run_start_m and dc_route_estimate_m.
+    Omit AC cost without a PCC.
     """
     ids = tuple(inverter_ids)
     if not ids or len(set(ids)) != len(ids):
@@ -407,17 +415,18 @@ def select_inverter_positions(
         endpoints = [_string_endpoints(string) for string in circuits]
         routes = [_dc_routes(endpoints, site["point_m"], distance) for site in sites]
         dc.append(routes)
-        costs.append([length + weight * ac[j] for j, (length, _) in enumerate(routes)])
+        costs.append([mean + weight * ac[j] for j, (mean, _, _) in enumerate(routes)])
     chosen = _placement(costs, sites, mode)
     result = {}
     for i, j in enumerate(chosen):
         site = sites[j]
-        length, starts = dc[i][j]
+        mean, length, starts = dc[i][j]
         for string, start in zip(grouped[ids[i]], starts, strict=True):
             string["home_run_start_m"] = start
         result[ids[i]] = dict(
             site_id=site["id"], point_m=site["point_m"], site_type=site.get("site_type"),
-            verified=site.get("verified", False), dc_route_estimate_m=length, ac_route_estimate_m=ac[j],
+            verified=site.get("verified", False), dc_route_estimate_m=length,
+            dc_pair_mean_estimate_m=mean, ac_route_estimate_m=ac[j],
         )
     return result
 
@@ -494,8 +503,22 @@ def _electrical_options(amps, *, minimum, derating, current, voltage, max_drop, 
             )
 
 
+def _circuit_lengths(dc, one_way_m, loop_m):
+    """Return equivalent one-way metres and the conductor length used for resistance."""
+    if loop_m is not None:
+        if one_way_m is not None:
+            raise ValueError("pass either one_way_m or loop_m, not both")
+        if not dc:
+            raise ValueError("loop_m is only valid for DC circuits")
+        electrical_m = _number(loop_m, "loop_m")
+        return electrical_m / 2, electrical_m
+    length = _number(one_way_m, "one_way_m")
+    return length, 2 * length if dc else length
+
+
 def size_circuit_cable(
-    *, kind: Literal["dc", "ac"], one_way_m: float, design_current_a: float, system_voltage_v: float,
+    *, kind: Literal["dc", "ac"], design_current_a: float, system_voltage_v: float,
+    one_way_m: float | None = None, loop_m: float | None = None,
     phases: int = 3, material: str = "copper", cores: int | None = None, slack_factor: float = 1.08,
     max_vdrop_pct: float | None = None, ambient_c: float = 40.0, bundling_factor: float = 0.80,
     annual_equiv_hours: float = 1300.0, energy_price_usd_kwh: float = 0.10, lifetime_pv_factor: float = 10.5,
@@ -503,12 +526,14 @@ def size_circuit_cable(
 ) -> dict[str, object]:
     """Minimize purchase cost plus discounted I²R losses at unity power factor.
 
+    A supplied DC loop includes both poles and jumper extensions. Its half
+    is the equivalent one-way length for the pair.
     Resistivity is at 70 °C. Only purchased lengths include slack. The 0.45
     multiplier converts equivalent generation hours to full-current loss hours.
     """
     cores, rho, amps, rates = _cable_data(kind, material, phases, cores, cable_prices_usd_m)
     dc = kind == "dc"
-    length = _number(one_way_m, "one_way_m")
+    length, electrical_m = _circuit_lengths(dc, one_way_m, loop_m)
     current = _positive(design_current_a, "design_current_a")
     voltage = _positive(system_voltage_v, "system_voltage_v")
     slack = _number(slack_factor, "slack_factor", 1)
@@ -524,7 +549,6 @@ def size_circuit_cable(
     loss_hours = 0.45 * _number(annual_equiv_hours, "annual_equiv_hours")
     tariff = _number(energy_price_usd_kwh, "energy_price_usd_kwh")
     pv_factor = _number(lifetime_pv_factor, "lifetime_pv_factor")
-    electrical_m = 2 * length if dc else length
     options = _electrical_options(
         amps, minimum=minimum, derating=temperature_factor * bundling, current=current,
         voltage=voltage, max_drop=limit, rho=rho, length=electrical_m, dc=dc, phases=phases,

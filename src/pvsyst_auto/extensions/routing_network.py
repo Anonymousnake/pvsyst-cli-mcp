@@ -485,6 +485,31 @@ class RoutableNetwork3D:
         require(abs(z - layer) <= self._tolerance, error)
         return x, y, layer
 
+    def segment_blocked(self, a: Point3D, b: Point3D) -> bool:
+        """Clip a straight lead to physical keep-outs, allowing contact along XY boundaries."""
+        for zone in self._zones:
+            start, stop = 0.0, 1.0
+            bounds = (*zip(zone.min_xy, zone.max_xy), zone.z_range_m)
+            # Clip the inclusive elevation range first, then the open XY interior.
+            for axis in (2, 0, 1):
+                if bounds[axis] is None:
+                    continue
+                low, high = map(_number, bounds[axis])
+                origin, delta = a[axis], b[axis] - a[axis]
+                if delta == 0:
+                    if low < origin < high or (axis == 2 and low <= origin <= high):
+                        continue
+                    break
+                enter, leave = sorted(((low - origin) / delta, (high - origin) / delta))
+                if axis != 2 and (enter >= stop or leave <= start):
+                    break
+                start, stop = max(start, enter), min(stop, leave)
+                if start > stop:
+                    break
+            else:
+                return True
+        return False
+
     def route_path(
         self, start_m: Point3D, end_m: Point3D, *, source_id: str, target_id: str,
         kind: str, used_edges: Collection[_EdgeKey] | None = None,

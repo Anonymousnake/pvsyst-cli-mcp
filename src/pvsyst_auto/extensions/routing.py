@@ -4,10 +4,12 @@ from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from functools import cache
-from math import fsum, sqrt
+from itertools import pairwise
+from math import dist, fsum, hypot, sqrt, ulp
 from pathlib import Path
 
 from ..domain import DetailedIntent, InputProvenance, require
+from ..domain.values import finite_number
 from .routing_lifecycle import DEFAULT_USD_COST_MODEL, evaluate_routing_lifecycle
 from .routing_network import (
     CrossingPoint, KeepOutZone, RoutableNetwork3D, VerticalShaft, load_module_placements, shared_tray_summary,
@@ -22,11 +24,12 @@ _CANDIDATE_FIELDS = (
     "name", "mode", "siting_mode", "candidate_sites", "equipment_cost_usd", "cost_model", "ac_material",
     "pcc_point_m", "pcs_point_m", "ac_weight", "dc_slack_factor", "ac_slack_factor", "ambient_c",
     "bundling_factor", "min_dc_section_mm2", "min_ac_section_mm2", "dc_max_vdrop_pct", "ac_max_vdrop_pct",
-    "energy_price_usd_kwh", "annual_equiv_hours", "cable_prices_usd_m",
+    "energy_price_usd_kwh", "annual_equiv_hours", "cable_prices_usd_m", "module_lead_usable_m", "module_lead_reach_m",
 )
 _NETWORK_OPTIONS = ("clearance_m", "bend_allowance_m", "shared_tray_discount", "max_roof_step_m", "tray_anchors")
 _SIZING_DEFAULTS = dict(ambient_c=40.0, bundling_factor=0.8, annual_equiv_hours=1300.0, dc_slack_factor=1.08,
-                        ac_slack_factor=1.08, dc_max_vdrop_pct=2.0, ac_max_vdrop_pct=1.5, ac_material="copper")
+                        ac_slack_factor=1.08, dc_max_vdrop_pct=2.0, ac_max_vdrop_pct=1.5, ac_material="copper",
+                        module_lead_usable_m=1.2)
 
 
 def _settings(spec, candidate):
@@ -44,6 +47,11 @@ def _settings(spec, candidate):
             "expected known routing cost parameters")
     require(costs.get("currency", "USD") == "USD", "routing costs require USD")
     require(isinstance(merged.get("zone_orientation_map", {}), Mapping), "expected a zone_orientation_map object")
+    for key in ("module_lead_usable_m", "module_lead_reach_m"):
+        if merged.get(key) is None:
+            merged.pop(key, None)
+        else:
+            require(finite_number(merged[key]) >= 0, f"expected non-negative {key}")
     return merged
 
 
@@ -116,6 +124,32 @@ def _sizing(spec, kind):
                 cable_prices_usd_m=_prices(spec, kind))
 
 
+def _jumpers(network, used_edges, string, usable, reach):
+    """Only extensions and physical detours occupy tray. Factory leads offset conductor length."""
+    modules = zip(string["module_ids"], string["module_zones"], string["module_points"],
+                  string["module_extents"], strict=True)
+    for (source, zone_a, a, (w1, l1)), (target, zone_b, b, (w2, l2)) in pairwise(modules):
+        center = dist(a, b)
+        dx = max(0.0, abs(b[0] - a[0]) - (w1 + w2) / 2)
+        dy = max(0.0, abs(b[1] - a[1]) - (l1 + l2) / 2)
+        gap = hypot(dx, dy, b[2] - a[2])
+        cross_zone = zone_a != zone_b
+        # Allow for round-off when subtracting absolute coordinates at the lead limit.
+        tolerance = 4 * max(map(ulp, a + b))
+        over_reach = reach is not None and center > reach + tolerance
+        blocked = network.segment_blocked(a, b)
+        if not (cross_zone or gap > usable + tolerance or over_reach or blocked):
+            continue
+        path = network.route_path(a, b, source_id=source, target_id=target, kind="dc_jumper", used_edges=used_edges)
+        extension = path.one_way_m - usable if path.one_way_m > usable + tolerance else 0.0
+        if not blocked and extension == 0:
+            continue
+        yield path, dict(from_module_id=source, to_module_id=target, from_zone=zone_a, to_zone=zone_b,
+                         cross_zone=cross_zone, center_distance_m=center, edge_gap_m=gap,
+                         routed_m=path.one_way_m, usable_lead_m=usable, extension_m=extension,
+                         uses_crossing_ids=list(path.uses_crossing_ids))
+
+
 def _route_circuits(network, strings, siting, spec, vmp, imp, power, voltage, phases):
     used_edges = set()
 
@@ -126,12 +160,23 @@ def _route_circuits(network, strings, siting, spec, vmp, imp, power, voltage, ph
 
     dc, ac = [], []
     options = _sizing(spec, "dc")
+    usable = spec.get("module_lead_usable_m", _SIZING_DEFAULTS["module_lead_usable_m"])
     for string in strings:
-        inv = string["inverter_id"]
-        path = route(string["home_run_start_m"], siting[inv]["point_m"], string["string_id"], inv, "dc")
-        cable = size_circuit_cable(**options, one_way_m=path.one_way_m, design_current_a=imp,
+        sid, inv = string["string_id"], string["inverter_id"]
+        end = siting[inv]["point_m"]
+        plus = route(string["first_module_m"], end, f"{sid}+", inv, "dc_pos")
+        minus = route(string["last_module_m"], end, f"{sid}-", inv, "dc_neg")
+        paths, jumpers = [plus, minus], []
+        for path, jumper in _jumpers(network, used_edges, string, usable, spec.get("module_lead_reach_m")):
+            used_edges.update(path.edge_keys)
+            paths.append(path)
+            jumpers.append(jumper)
+        extension = fsum(j["extension_m"] for j in jumpers)
+        loop = plus.one_way_m + minus.one_way_m + extension
+        cable = size_circuit_cable(**options, loop_m=loop, design_current_a=imp,
                                    system_voltage_v=string["module_count"] * vmp)
-        dc.append(dict(cable, paths=[path], **string))
+        dc.append(dict(cable, **string, paths=paths, pole_plus_m=plus.one_way_m, pole_minus_m=minus.one_way_m,
+                       jumper_extension_m=extension, jumper_count=len(jumpers), jumpers=jumpers))
 
     pcc, pcs = spec.get("pcc_point_m"), spec.get("pcs_point_m")
     if pcc is None:
@@ -170,9 +215,12 @@ def _polyline(path):
 
 def _schedule_row(circuit):
     fields = ("string_id", "zone", "subarray_id", "module_count", "inverter_id", "mppt", "one_way_m",
-              "loop_m", "section_mm2", "voltage_drop_pct", "resistance_mohm", "purchase_m")
-    path, = circuit["paths"]
-    return dict(start_m=list(path.waypoints_m[0]), end_m=list(path.waypoints_m[-1]),
+              "loop_m", "section_mm2", "voltage_drop_pct", "resistance_mohm", "purchase_m",
+              "pole_plus_m", "pole_minus_m", "jumper_extension_m", "jumper_count", "jumpers")
+    plus, minus = circuit["paths"][:2]
+    home = plus if circuit["home_run_start_m"] == circuit["first_module_m"] else minus
+    return dict(start_m=list(home.waypoints_m[0]), end_m=list(home.waypoints_m[-1]),
+                pole_plus_start_m=list(circuit["first_module_m"]), pole_minus_start_m=list(circuit["last_module_m"]),
                 cable_spec=f"铜 {circuit['parallel_runs']} × 2 × {circuit['section_mm2']} mm²",
                 **{key: circuit[key] for key in fields})
 
@@ -194,6 +242,9 @@ def _quantities(dc, ac, tray, segments, inverter_count):
     return dict(
         routed_sync=True, module_count=sum(c["module_count"] for c in dc), inverter_count=inverter_count,
         string_count=len(dc), dc_one_way_m=fsum(c["one_way_m"] for c in dc),
+        dc_pole_plus_m=fsum(c["pole_plus_m"] for c in dc), dc_pole_minus_m=fsum(c["pole_minus_m"] for c in dc),
+        dc_jumper_extension_m=fsum(c["jumper_extension_m"] for c in dc),
+        dc_jumper_count=sum(c["jumper_count"] for c in dc),
         dc_loop_m=fsum(c["loop_m"] for c in dc), dc_cable_purchase_m=fsum(c["purchase_m"] for c in dc),
         ac_one_way_m=fsum(c["one_way_m"] for c in ac), ac_cable_purchase_m=fsum(c["purchase_m"] for c in ac),
         ac_total_core_m=fsum(c["total_core_m"] for c in ac), shared_tray_m=tray["shared_tray_m"],
@@ -223,7 +274,7 @@ def _scope(spec, siting, mode, siting_mode):
                 selected_site_ids=selected, keep_out_count=obstacles, crossing_count=crossings, shaft_count=shafts)
 
 
-def _disclosures(spec, scope, circuits, module_count, supplied_schedule):
+def _disclosures(spec, scope, circuits, bom, supplied_schedule):
     origins, checks = [], []
 
     def record(key, value, supplied):
@@ -231,7 +282,7 @@ def _disclosures(spec, scope, circuits, module_count, supplied_schedule):
         source = "用户输入" if supplied else "三维布点与走线估算"
         origins.append(asdict(InputProvenance("routing." + key, str(value), kind, source)))
 
-    record("modules", module_count, True)
+    record("modules", bom["module_count"], True)
     record("mppt_schedule", "指定组串分配" if supplied_schedule else "模型组串分配", supplied_schedule)
     record("candidate_sites", scope["candidate_site_count"], True)
     record("mode", scope["mode"], "mode" in spec)
@@ -239,9 +290,12 @@ def _disclosures(spec, scope, circuits, module_count, supplied_schedule):
     for key, default in _SIZING_DEFAULTS.items():
         record(key, spec.get(key, default), key in spec)
     for key in ("pcc_point_m", "pcs_point_m", "equipment_cost_usd", "energy_price_usd_kwh", "min_dc_section_mm2",
-                "min_ac_section_mm2", "ac_weight", "clearance_m", "bend_allowance_m", "shared_tray_discount"):
+                "min_ac_section_mm2", "ac_weight", "clearance_m", "bend_allowance_m", "shared_tray_discount",
+                "module_lead_reach_m"):
         if spec.get(key) is not None:
             record(key, spec[key], True)
+    if bom["dc_jumper_count"] and "module_lead_usable_m" not in spec:
+        checks.append("组串跳线按默认出厂引线可用长度估算，请现场核实组件出厂引线长度及跨区跳线路径。")
     for site in spec["candidate_sites"]:
         if not site.get("verified", False):
             checks.append(f"候选位置 {site['id']} 未经现场核实，请确认可达性、通风和检修净距。")
@@ -287,7 +341,7 @@ def plan_siting_candidate(
                 cable_segments=segments, shared_tray=tray, shared_tray_m=tray["shared_tray_m"], bom=bom,
                 native_wiring=native, lifecycle_inputs=_lifecycle_inputs(spec, bom, ac, siting_mode),
                 search_scope=scope, cost_model=dict(spec.get("cost_model", {})),
-                **_disclosures(spec, scope, dc + ac, len(modules), supplied))
+                **_disclosures(spec, scope, dc + ac, bom, supplied))
 
 
 def project_wiring_overrides(plan) -> dict[str, object]:
