@@ -160,7 +160,8 @@ def component_reference(value, kind, path, *, source_id=None):
         allowed = selectors | (set(_CURRENTS) if kind == "OND" else set())
         if "path" in value and "model" in value:  # A catalog entry also carries preview ratings.
             allowed.update(("name", "source", "kind", "manufacturer", "rated_power_w", "rated_power_kw",
-                            "voc_v", "isc_a", "vmp_v", "imp_a", "vmin_mppt_v", "vmax_mppt_v", "mppt_count"))
+                            "voc_v", "isc_a", "vmp_v", "imp_a", "vmin_mppt_v", "vmax_mppt_v", "mppt_count",
+                            "vmax_abs_v", "batt_technol", "nominal_voltage_v", "capacity_ah", "energy_kwh"))
         _object(value, path, allowed)
         require(not ("path" in value and "file" in value), f"{path}: choose path or file")
         params = {k: value[k] for k in _CURRENTS if k in value}
@@ -200,8 +201,11 @@ def _storage_fields(value):
     if "power_kw" in raw:
         power = finite_number(raw.pop("power_kw"))
         require(power > 0, "storage.power_kw must be positive")
-        raw.setdefault("max_charge_kw", power)
-        raw.setdefault("max_discharge_kw", power)
+        for key in ("max_charge_kw", "max_discharge_kw"):
+            limit = raw.get(key, power)
+            require(type(limit) in (int, float) and limit == power,
+                    "storage.power_kw conflicts with max_charge_kw/max_discharge_kw")
+            raw[key] = power
     return raw
 
 

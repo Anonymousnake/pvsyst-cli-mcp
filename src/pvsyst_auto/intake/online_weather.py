@@ -6,6 +6,7 @@ from datetime import timedelta
 from http.client import HTTPException
 from io import StringIO
 import json
+import math
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -240,7 +241,7 @@ def _horizon_points(rows, latitude):
         require(isinstance(row, dict), "invalid PVGIS horizon row")
         az = finite_number(row.get("A", row.get("A_hor")))
         height = finite_number(row.get("H_hor"))
-        require(height <= 90, "invalid PVGIS horizon height")
+        require(-90 <= height <= 90, "invalid PVGIS horizon height")
         raw = az if latitude >= 0 else 180 - az
         angle = round((raw + 180) % 360 - 180, 1)
         if angle == 180:
@@ -298,10 +299,13 @@ def _online_site(site):
 def _validate_csv(data, site, year):
     offset = site.utc_offset_minutes
     tags = weather.station_metadata(data, offset, 3600, year)
-    expected = {"#Site": site.name.strip(), "#Latitude": str(site.latitude), "#Longitude": str(site.longitude),
-                "#Altitude": str(site.elevation_m), "#Time step": "60", "#Year": str(year),
-                "#Time Zone": str(offset / 60)}
+    expected = {"#Site": site.name.strip(), "#Time step": "60", "#Year": str(year)}
     require(all(tags.get(k, (None,))[0] == v for k, v in expected.items()), "weather cache station mismatch")
+    numeric = {"#Latitude": site.latitude, "#Longitude": site.longitude,
+               "#Altitude": site.elevation_m, "#Time Zone": offset / 60}
+    for key, value in numeric.items():
+        require(key in tags and math.isclose(float(tags[key][0]), value, rel_tol=0, abs_tol=1e-9),
+                f"weather cache station mismatch ({key})")
     require("#Data Source" in tags, "missing weather data source")
     series = weather.extract_weather(data, utc_offset_minutes=offset, cadence_seconds=3600)
     require(len(series.timestamps_utc) == 8760 and series.dhi_w_m2 is not None and series.wind_m_s is not None,
@@ -338,11 +342,16 @@ def acquire_online_weather(spec, *, site, external_horizon_active, cache_dir=Non
                            opener=None) -> OnlineWeatherResult:
     """Resolve one provider and keep external terrain out of PVGIS irradiance."""
     require(isinstance(spec, dict) and spec.get("provider") in WEATHER_PROVIDERS, "unknown weather provider")
+    extra = set(spec) - {"provider", "year", "horizon"}
+    if extra:
+        raise ValueError(f"weather.{min(extra)} is unknown")
     require(spec.get("horizon") in (None, "pvgis"), "unknown weather horizon")
     site = _online_site(site)
     provider = spec["provider"]
     pvgis = provider == "pvgis_tmy"
-    year = spec.get("year", 2021 if pvgis else 2023)
+    year = spec.get("year")
+    if year is None:
+        year = 2021 if pvgis else 2023
     _start(site.latitude, site.longitude, year, site.utc_offset_minutes)
     terrain = spec.get("horizon") == "pvgis"
     use_horizon = int(not (external_horizon_active or terrain)) if pvgis else None

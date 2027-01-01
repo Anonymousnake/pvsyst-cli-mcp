@@ -33,13 +33,19 @@ class PacketTests(unittest.TestCase):
         self.assertIsNone(auto.storage.battery)
         with self.assertRaisesRegex(ValueError, "resolve online horizon"):
             parse_features({"horizon": {"provider": "pvgis"}}, geometry=geometry, references=())
+        for key in ("max_charge_kw", "max_discharge_kw"):
+            with self.assertRaisesRegex(ValueError, "storage.power_kw conflicts"):
+                parse_features({"storage": {"power_kw": 12, key: 10}}, geometry=geometry, references=())
+        pack = dict(path="Pack.BTR", model="Cell", batt_technol="LFP", nominal_voltage_v=48, capacity_ah=100,
+                    energy_kwh=4.8)
+        inverter = dict(path="Grid20", model="Grid20", vmax_abs_v=1000, imax_mppt_a=36)
         raw = dict(family="ci_roof", geometry=dict(orientation="landscape", tracking=dict(backtracking=False),
                    electrical_shading=dict(mode="partition", partitions_x=2, partitions_y=1)),
                    obstacles=[dict(kind="wall", id="w", start_m=[0, 0, 0], end_m=[2, 0, 0], height_m=2)],
                    horizon=dict(points_deg=[[-180, 0], [-90, 3], [90, 5], [180, 0]]),
                    module="Mono361", bifacial=dict(ground_albedo=0.3),
-                   storage=dict(battery={"file": "Pack.BTR"}, power_kw=12, max_charge_kw=10),
-                   subarrays=[dict(id="A", plane_id="South", inverter=dict(path="Grid20", imax_mppt_a=36),
+                   storage=dict(battery=pack, power_kw=12, max_charge_kw=12),
+                   subarrays=[dict(id="A", plane_id="South", inverter=inverter,
                                    target_kwp=20, inverter_group="Bus"),
                               dict(id="B", plane_id="South", inverter="Other", target_kwp=10)],
                    losses=dict(albedo=[0.2] * 12, soiling=0, ac_wiring=dict(length_m=10, section_mm2=50),
@@ -54,7 +60,7 @@ class PacketTests(unittest.TestCase):
         with patch("pvsyst_auto.intake.bundle.codecs.decode_component", return_value=battery):
             packet = prepare_design(spec, component_snapshots=(other,), documents=(doc,), **self.inputs)
         storage = packet.design.features.storage
-        self.assertEqual((storage.battery.source_id, storage.max_charge_kw, storage.max_discharge_kw), ("Cell", 10, 12))
+        self.assertEqual((storage.battery.source_id, storage.max_charge_kw, storage.max_discharge_kw), ("Cell", 12, 12))
         self.assertEqual(features.subarrays[0].inverter_group, "Bus")
         self.assertTrue(any("衰减" in note for note in packet.unverified_items))
         self.assertFalse(features.mounts[0].tracking.backtracking)

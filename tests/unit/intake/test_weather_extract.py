@@ -61,13 +61,22 @@ class WeatherExtractionTests(unittest.TestCase):
 
         with TemporaryDirectory() as cache:
             args = dict(site=site, external_horizon_active=False, cache_dir=cache)
-            result = acquire_online_weather(spec, opener=opener, **args)
+            with self.assertRaisesRegex(ValueError, "weather.horizon_provider is unknown"):
+                acquire_online_weather(dict(spec, horizon_provider="pvgis"), opener=opener, **args)
+            result = acquire_online_weather(dict(spec, year=None), opener=opener, **args)
+            data = result.csv_bytes.replace(b"#Latitude,-33.0", b"#Latitude,-33")
+            data = data.replace(b"#Longitude,90.0", b"#Longitude,90").replace(b"#Altitude,20.0", b"#Altitude,20")
+            (Path(cache) / result.filename).write_bytes(data.replace(b"#Time Zone,5.5", b"#Time Zone,5.50"))
             cached = acquire_online_weather(spec, opener=opener, **args)
         self.assertEqual((len(calls), result.cache_hit, cached.cache_hit), (2, False, True))
         self.assertIn("usehorizon=0", calls[0])
         self.assertTrue(result.warnings)
         self.assertEqual(result.horizon_profile, cached.horizon_profile)
         self.assertIn((120, 30), cached.horizon_profile.points_deg)
+        self.assertIn((-180, 0), cached.horizon_profile.points_deg)
+        horizon[0]["H_hor"] = -999
+        with self.assertRaisesRegex(ValueError, "invalid PVGIS horizon height"):
+            online_weather.acquire_pvgis_horizon(latitude=-33, longitude=90, opener=opener)
         self.assertLessEqual(len(cached.horizon_profile.points_deg), 36)
         series = extract_weather(cached.csv_bytes, utc_offset_minutes=330, cadence_seconds=3600)
         self.assertEqual((series.temperature_c[0], series.dhi_w_m2[0]), (18.5, 2))
