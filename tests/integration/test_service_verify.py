@@ -98,6 +98,51 @@ class OfflineServiceTests(unittest.TestCase):
 
 
 class ServiceVerificationTests(unittest.TestCase):
+    def test_routed_design_and_imported_project_comparison(self):
+        with TemporaryDirectory() as temporary, patch.dict(os.environ, {}, clear=True):
+            root = Path(temporary)
+            for doc in plant.documents()[1:]:
+                (root / doc.name).write_bytes(doc.data)
+            engine = OfflineEngine(root)
+            service = build_service(engine, extensions=("bess", "bom", "routing"))
+            design = dict(family="ci_roof", site="Station.json", weather="Weather.csv", module="Panel.PAN",
+                          inverter="Grid.OND", geometry=dict(width_m=40, depth_m=30, tilt_deg=10),
+                          wiring=dict(modules_per_string=18, string_count=3))
+            modules = [dict(id=str(i), zone="A", center_m=[i % 18, i // 18 * 2, 0], width_m=1, length_m=2,
+                            pmax_wp=361) for i in range(54)]
+            routing = dict(modules=modules, pcc_point_m=[30, 2, 0], cost_model={"study_years": 15})
+            near = dict(name="near", candidate_sites=[dict(id="A", point_m=[21, 2, 0])])
+            far = dict(name="far", candidate_sites=[dict(id="B", point_m=[68, 2, 0])])
+            bare = build_service(engine).design(root, design=design, routing=routing)
+            self.assertEqual(bare["errors"][0]["code"], "capability_unavailable")
+            baseline = dict(routing, candidate_sites=[dict(id="base", point_m=[25, 2, 0])])
+            run = service.design(root, design=design, routing=baseline)
+            self.assertEqual(run["status"], "ok", run.get("errors"))
+            self.assertNotRegex(str(run["unverified_items"]), "固定百分比假设|ACWireLength=0")
+            self.assertEqual(len(run["routing"]["string_schedule"]), 3)
+            self.assertTrue(service.results(root, run_id=run["run_id"], view="bom")["bom"]["routed_sync"])
+            native = service.export(root, run_id=run["run_id"], format="native")["path"]
+            project = native + "/Projects/Field.PRJ"
+            result = service.run_native(root, project=project, variant="VC0", study_id="sites",
+                                        routing=dict(routing, candidates=[near, far]))
+            self.assertEqual(result["status"], "ok", result.get("errors"))
+            ranking = result["routing_comparison"]
+            self.assertEqual((ranking["currency"], result["winner"]), ("USD", "near"))
+            self.assertTrue(ranking["energy_loss_already_in_net_yield"])
+            self.assertEqual([c["run_id"] for c in result["candidates"]], ["sites-1", "sites-2"])
+            for row in (run, *result["candidates"]):
+                with ZipFile(root / ".pvsyst/studies" / row["study_id"] / (row["run_id"] + ".zip")) as archive:
+                    variant = archive.read("runs/01/native/Field.VC0").decode("utf-8-sig")
+                wiring = row["routing"]["native_wiring"]
+                self.assertIn(f"RSCablageCh={wiring['dc_by_subarray_mohm']['1'][0]:.3f}", variant)
+                self.assertIn(f"Length={wiring['ac_by_inverter'][0]['length_m']:g} m", variant)
+            report = service.export(root, study_id="sites", format="markdown")
+            text = (root / report["path"]).read_text(encoding="utf-8")
+            for label in ("三维布点与全生命周期（USD）对比排序", "15年运维折现", "逐串 MPPT 接线表"):
+                self.assertIn(label, text)
+            archive = service.export(root, study_id="sites", format="zip")["path"]
+            self.assertEqual(service.verify(root, artifact=archive, mode="integrity")["status"], "ok")
+
     def test_subarray_met_revision_and_recompute(self):
         with TemporaryDirectory() as temporary, patch.dict(os.environ, {}, clear=True):
             root = Path(temporary)

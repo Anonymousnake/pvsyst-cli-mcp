@@ -38,7 +38,7 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
         async with Client(create_server(self.operations)) as client:
             self.assertEqual(client.server_info.version, expected_version)
             self.assertEqual(client.instructions, SERVER_INSTRUCTIONS)
-            for term in ("pv_catalog", "pv_inspect", "pv_design", "pv_compare", "provenance",
+            for term in ("pv_catalog", "pv_inspect", "pv_design", "pv_compare", "routing", "provenance",
                          "facts", "assumptions", "defaults", "unverified_items", "厂家官方规格书",
                          'pv_component(action="create")', "无法联网", "现场照片", "遮挡", "azimuth_deg=0", "pitch_m"):
                 self.assertIn(term, SERVER_INSTRUCTIONS)
@@ -71,7 +71,8 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
         origins = dict(facts=["weather.csv"], assumptions=["tilt 10°"], defaults=["mismatch 2%"])
         risks = ["Check roof bearing capacity"]
         scenarios = (
-            ("pv_design", self.service.design, {"design": roof, "pdf": True, "bess": {"energy_kwh": 100}},
+            ("pv_design", self.service.design,
+             {"design": roof, "pdf": True, "bess": {"energy_kwh": 100}, "routing": {"mode": "centralized"}},
              {"preview_only": False}),
             ("pv_compare", self.service.compare, dict(base=roof, candidates=options),
              dict(objective="energy", preview_only=False)),

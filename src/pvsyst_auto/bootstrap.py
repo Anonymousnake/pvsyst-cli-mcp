@@ -16,6 +16,9 @@ def maintenance_extension(name):
     if name == "bom":
         from .extensions import bom
         return bom
+    if name == "routing":
+        from .extensions import routing
+        return routing
     raise ValueError("unknown maintenance extension")
 
 
@@ -86,7 +89,7 @@ def build_operations(*, root=None, provider=None):
 
     workspace = Path(root or os.environ.get("PVSYST_WORKSPACE", ".")).resolve(strict=True)
     service = build_service(provider if provider is not None else _provider(workspace),
-                            extensions=("bess", "bom"))
+                            extensions=("bess", "bom", "routing"))
     return StudyOperations(service, workspace)
 
 
