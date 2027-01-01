@@ -26,6 +26,11 @@ class NativeProjectionTests(unittest.TestCase):
         replacement.start()
         self.addCleanup(replacement.stop)
 
+    def test_battery_root_model_without_commercial_object(self):
+        self.objects.return_value = [("", 1, "pvBattery", 3, [], {"Model": [(1, "Bank")]})]
+        data = b"PVObject_=pvBattery\nModel=Bank\nEnd of pvBattery"
+        self.assertEqual(decode_component(data, kind="BTR").model, "Bank")
+
     def test_bytes_and_kind_guards_precede_kernel_use(self):
         for data in (None, "text", bytearray(b"mutable"), b"", b"a\x00b"):
             with self.subTest(data=data):
@@ -162,6 +167,65 @@ class NativeProjectionTests(unittest.TestCase):
 
 
 class CatalogTests(unittest.TestCase):
+    def test_pan_calibration_inputs_and_fitted_parameters(self):
+        plate = ("Panel", "Lab", 580, 51.5, 14.1, 43.3, 13.4, 2.278, 1.134)
+        matrix = [[1000, 25, 580, 43.3, 13.4], [200, 25, 113], [1000, 50, 536, 41]]
+        params = (0.0, 300, 900, 6.5, 1.01, -0.0003, 1e-11)
+        fit = Mock(return_value=(params, (), 7, True, []))
+        kernel = SimpleNamespace(calibrate_low_light_200_rs=Mock(return_value=(1.1, 0.21, 1e-11, -2.5, 0)),
+                                 calibrate_mu_gamma_rs=Mock(return_value=(-0.0006, -0.3)),
+                                 fit_single_diode_iec61853_lm_rs=fit)
+        with patch.dict(sys.modules, {"pvsyst_auto.native.kernel": kernel}):
+            low = catalog.build_pan_text(*plate, rel_eff_200_pct=-2.5)
+            self.assertIn("RSerie=0.21\n  Gamma=1.1\n  muGamma=-0.0006", low)
+            pan = catalog.build_pan_text(*plate, iec61853_matrix=matrix)
+            self.assertEqual(fit.call_args.kwargs, {"mu_pmp_pct_per_c": -0.3})
+            self.assertEqual(fit.call_args.args[-1][1:], [(200, 25, 113, None, None), (1000, 50, 536, 41, None)])
+            self.assertIn("RShunt=300\n  Rp_0=900\n  Rp_Exp=6.5\n  RSerie=0", pan)
+            fit.return_value = (params, (), 80, False, [])
+            with self.assertRaisesRegex(ValueError, "converge"):
+                catalog.build_pan_text(*plate, iec61853_matrix=matrix)
+        for options in (dict(rel_eff_200_pct=6), dict(iec61853_matrix=matrix[:2]),
+                        dict(iec61853_matrix=matrix[:2] + [[500, 25, float("nan")]]),
+                        dict(rel_eff_200_pct=0, iec61853_matrix=matrix)):
+            self.assertRaises(ValueError, catalog.build_pan_text, *plate, **options)
+
+    def test_three_voltage_converter_with_thermal_limits(self):
+        ratings = dict(vmin_mppt_v=400, vmax_mppt_v=900, vmax_abs_v=1000, imax_mppt_a=50)
+        curve = [[30, 0], [500, 450], [5000, 4850], [10300, 10000]]
+        ond = catalog.build_ond_text("Grid", "Lab", 10, **ratings, night_loss_w=0, p_seuil_w=30,
+                                     effic_euro_pct=98, tan_phi_min=-0.4, tan_phi_max=0.5,
+                                     three_voltage_voltages=[450, 600, 850], three_voltage_curves={"ProfilPIOV2": curve},
+                                     tp_lim1_c=55, p_lim1_kw=8, tp_lim_abs_c=70, p_lim_abs_kw=0)
+        for field in ("Flags=$00081560", "VNomEff=450.0,600.0,850.0,", "EfficMaxV=98.150,98.500,98.050,",
+                      "EfficEuroV=97.650,98.000,97.550,", "TanPhiMin=-0.4", "TanPhiMax=0.5",
+                      "TPLimAbs=70.0", "PLim1=8.000", "PLimAbs=0.000"):
+            self.assertIn(field, ond)
+        self.assertEqual(ond.count("ProfilPIOV"), 3)
+        self.assertEqual(ond.count("Point_4=10300,10000"), 2)
+        with TemporaryDirectory() as tmp:
+            file = Path(tmp, "grid.OND")
+            file.write_text(ond, encoding="utf-8")
+            inv = SimpleNamespace(**catalog.inspect_component_file(file))
+            self.assertEqual((inv.night_loss_w, inv.p_seuil_w, inv.effic_euro_pct, inv.warnings), (0, 30, 98, []))
+        for options in (dict(three_voltage_voltages=[500, 450, 800]), dict(p_lim1_kw=7, p_lim_abs_kw=8)):
+            self.assertRaises(ValueError, catalog.build_ond_text, "Grid", "Lab", 10, **ratings, **options)
+
+    def test_battery_module_and_catalog(self):
+        with TemporaryDirectory() as tmp:
+            file = Path(tmp, "bank.BTR")
+            file.write_text(catalog.build_btr_text("Rack", "Lab", n_cells_s=240, energy_kwh=76.8,
+                                                   n_cells_p=2, cycle_life_80dod=5000), encoding="utf-8")
+            pack = SimpleNamespace(**catalog.inspect_component_file(file))
+            self.assertEqual((pack.n_cells_s, pack.n_blocks_s, pack.n_cells_p, pack.warnings), (24, 10, 2, []))
+            self.assertEqual((pack.capacity_ah, pack.cycle_life_80dod, pack.lifetime_years_20c), (100, 5000, 15))
+            for kind in ("components", "batteries"):
+                item, = catalog.search_catalog(tmp, kind, query="rack", extra_roots=[])
+                self.assertEqual(item["kind"], "battery")
+                self.assertAlmostEqual(item["energy_kwh"], 76.8)
+            self.assertEqual(catalog.resolve_component_path(tmp, "Rack", "BTR", extra_roots=[]), file)
+        self.assertRaises(ValueError, catalog.build_btr_text, "Rack", "Lab", n_cells_s=29, capacity_ah=100)
+
     def test_discovery_order_and_scoped_search(self):
         with TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()

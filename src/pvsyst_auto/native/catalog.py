@@ -2,26 +2,29 @@
 
 from collections.abc import Iterable, Iterator
 from hashlib import sha256
-from math import exp, expm1, isfinite, log, sqrt
+from math import ceil, exp, expm1, floor, isfinite, log, sqrt
 import os
 from pathlib import Path
 import stat
 from sys import float_info
+from typing import NamedTuple
 
 from .materialize import is_path_link
 
 
 __all__ = (
     "discover_pvsyst_roots", "search_catalog", "resolve_component_path", "inspect_component_file",
-    "build_pan_text", "build_ond_text",
+    "build_pan_text", "build_ond_text", "build_btr_text",
 )
 
 _Roots = Iterable[str | Path] | None
 _SUFFIXES = {
-    "components": (".pan", ".ond"), "modules": (".pan",), "inverters": (".ond",),
+    "components": (".pan", ".ond", ".btr"),
+    "modules": (".pan",), "inverters": (".ond",), "batteries": (".btr",),
     "sites": (".sit", ".met", ".csv"), "projects": (".prj",), "variants": (".vc?",),
 }
-_KINDS = {".pan": "module", ".ond": "inverter", ".prj": "project", ".vc?": "variant"}
+_KINDS = {".pan": "module", ".ond": "inverter", ".btr": "battery", ".prj": "project", ".vc?": "variant"}
+_COMPONENT_ROOTS = {"PAN": "pvModule", "OND": "pvGInverter", "BTR": "pvBattery"}
 _SKIP = {"__pycache__", "node_modules", "venv", "cache", "pvmoduledb.csv", "inverterdb.csv"}
 _PAN_FIELDS = {"pnom": "pmax_w", "voc": "voc_v", "isc": "isc_a", "vmp": "vmp_v", "imp": "imp_a"}
 _OND_FIELDS = {
@@ -139,18 +142,26 @@ def _files(roots: tuple[Path, ...], kind: str) -> Iterator[tuple[Path, str, Path
             yield path, _KINDS.get(suffix, "site"), root
 
 
-def _field_owner(stack) -> str | None:
+def _field_owner(stack, key, value, expected) -> str | None:
+    if key == "pvobject_" and (stack or value != expected):
+        raise ValueError("unexpected component root type")
+    if key.startswith("pvobject_") or value in ("TConverter", "TCubicProfile"):
+        if len(stack) >= 64:
+            raise ValueError("excessive component nesting")
+        stack.append((key, value))
+        return None
     if not stack or stack[-1][0] == "pvobject_":
         return ""
     if len(stack) > 2 or len(stack) == 2 and stack[0][0] != "pvobject_":
         return None
-    if stack[-1] in (("pvobject_commercial", "pvCommercial"), ("converter", "TConverter")):
+    if stack[-1] in (("pvobject_commercial", "pvCommercial"), ("converter", "TConverter"),
+                     ("nbcyclemax", "TCubicProfile")):
         return stack[-1][0]
     return None
 
 
 def _assignments(text: str, expected: str) -> Iterator[tuple[str, str, str]]:
-    """Read direct ratings and commercial fields, ignoring curve contents."""
+    """Read direct ratings, commercial fields and battery cycle points."""
     stack = []
     closed = False
     for line in text.splitlines():
@@ -170,26 +181,20 @@ def _assignments(text: str, expected: str) -> Iterator[tuple[str, str, str]]:
         if not sep:
             continue
         key, value = key.strip().casefold(), value.strip()
-        if key == "pvobject_" and (stack or value != expected):
-            raise ValueError("unexpected component root type")
-        if key.startswith("pvobject_") or value in ("TConverter", "TCubicProfile"):
-            if len(stack) >= 64:
-                raise ValueError("excessive component nesting")
-            stack.append((key, value))
-        elif (owner := _field_owner(stack)) is not None:
+        if (owner := _field_owner(stack, key, value, expected)) is not None:
             yield owner, key, value
     if stack:
         raise ValueError("unclosed component object")
 
 
-def _number(raw: str | None, *, count: bool = False, signed: bool = False) -> float | int | None:
+def _number(raw: str | None, *, count: bool = False, signed: bool = False, allow_zero: bool = False) -> float | int | None:
     if not raw or "_" in raw:
         return None
     try:
         value = float(raw)
     except ValueError:
         return None
-    if not isfinite(value) or (not signed and value <= 0):
+    if not isfinite(value) or (not signed and (value < 0 or value == 0 and not allow_zero)):
         return None
     if count:
         return int(value) if value.is_integer() else None
@@ -247,12 +252,50 @@ def _inverter_parameters(root, converter):
     values["isc_max_mppt_a"] = _port_current(fields, "iscmax", fallback=short)
     if device is not None:
         values["imax_total_a"] = device
+    for key, name in (("pseuil", "p_seuil_w"), ("efficeuro", "effic_euro_pct")):
+        if key in fields:
+            values[name] = _number(fields[key])
+    if "night_loss" in fields:
+        values["night_loss_w"] = _number(fields["night_loss"], allow_zero=True)
     return values
 
 
+def _cycle_life(curve):
+    """DureeVie20 is calendar life in years. NbCycleMax uses depth of discharge in percent."""
+    count = _number(curve.get("nptseff"), count=True)
+    for i in range(1, min(count or 11, 11) + 1):
+        depth, _, cycles = (curve.get(f"point_{i}") or "").partition(",")
+        if _number(depth) == 80:
+            return _number(cycles, count=True)
+
+
+def _battery_parameters(root, commercial):
+    cells = _number(root.get("ncellserie"), count=True)
+    blocks = _number(root.get("nblockserie", "1"), count=True)
+    parallel = _number(root.get("nblockparall", "1"), count=True)
+    cell_v = _number(root.get("vnomcell"))
+    capacity = _number(root.get("capnomc10")) or _number(root.get("caparef"))
+    voltage = cell_v * (cells * blocks) if cell_v and cells and blocks else None
+    energy = voltage * capacity * parallel / 1000 if voltage and capacity and parallel else None
+    return dict(
+        batt_technol=root.get("batttechnol") or commercial.get("batttechnol"),
+        n_cells_s=cells, n_blocks_s=blocks, n_blocks_p=parallel,
+        n_cells_p=_number(root.get("ncellparall", "1"), count=True),
+        v_nom_cell_v=cell_v, capacity_ah=capacity,
+        nominal_voltage_v=voltage if voltage and isfinite(voltage) else None,
+        energy_kwh=energy if energy and isfinite(energy) else None,
+        internal_resistance_ohm=_number(root.get("resinterne")),
+        coulombic_efficiency=_number(root.get("effici")),
+        max_charge_current_a=_number(root.get("imaxcharge")),
+        max_discharge_current_a=_number(root.get("imaxdischarge")),
+        soc_min=_number(root.get("socld"), allow_zero=True), soc_max=_number(root.get("soclg")),
+        lifetime_years_20c=_number(root.get("dureevie20")),
+    )
+
+
 def _component_values(text: str, kind: str, warnings: list[str]) -> dict:
-    expected = "pvModule" if kind == "PAN" else "pvGInverter"
-    fields = {"": {}, "pvobject_commercial": {}, "converter": {}}
+    expected = _COMPONENT_ROOTS[kind]
+    fields = {"": {}, "pvobject_commercial": {}, "converter": {}, "nbcyclemax": {}}
     for owner, key, raw in _assignments(text, expected):
         group = fields[owner]
         if group.setdefault(key, raw) != raw:
@@ -266,10 +309,13 @@ def _component_values(text: str, kind: str, warnings: list[str]) -> dict:
     }
     if kind == "PAN":
         values.update(_panel_parameters(root, commercial))
-    else:
+    elif kind == "OND":
         values.update(_inverter_parameters(root, fields["converter"]))
-    if not values["model"] and not values.get("pmax_w") and not values.get("pnom_kw"):
-        raise ValueError("no recognizable component model or nominal power")
+    else:
+        values.update(_battery_parameters(root, commercial))
+        values["cycle_life_80dod"] = _cycle_life(fields["nbcyclemax"])
+    if not any(values.get(key) for key in ("model", "pmax_w", "pnom_kw", "capacity_ah")):
+        raise ValueError("no recognizable component model or nominal rating")
     if not text.lstrip().startswith("PVObject_"):
         warnings.append("missing PVObject envelope")
     missing = [key for key, value in values.items() if value is None or value == ""]
@@ -280,8 +326,8 @@ def _component_values(text: str, kind: str, warnings: list[str]) -> dict:
 
 def _read_component(path: Path) -> tuple[dict, bytes]:
     kind = path.suffix[1:].upper()
-    if kind not in ("PAN", "OND"):
-        raise ValueError("expected a PAN or OND file")
+    if kind not in _COMPONENT_ROOTS:
+        raise ValueError("expected a PAN, OND or BTR file")
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or not _visible(path.name, info):
         raise ValueError("expected a regular component file")
@@ -300,7 +346,7 @@ def _read_component(path: Path) -> tuple[dict, bytes]:
 
 
 def inspect_component_file(path: Path) -> dict[str, object]:
-    """Inspect a loose PAN/OND. Unavailable ratings are None and listed in warnings.
+    """Inspect a loose PAN, OND or BTR. Unavailable ratings are None and listed in warnings.
 
     Unreadable files raise OSError. Invalid envelopes and unsupported formats raise ValueError.
     """
@@ -320,6 +366,8 @@ def _summary(details: dict) -> dict:
     if details["kind"] == "PAN":
         result.update(rated_power_w=details["pmax_w"], voc_v=details["voc_v"], isc_a=details["isc_a"],
                       vmp_v=details["vmp_v"], imp_a=details["imp_a"])
+    elif details["kind"] == "BTR":
+        result.update((key, details[key]) for key in ("batt_technol", "nominal_voltage_v", "capacity_ah", "energy_kwh"))
     else:
         result.update(rated_power_kw=details["pnom_kw"], vmin_mppt_v=details["vmin_mppt_v"],
                       vmax_mppt_v=details["vmax_mppt_v"], vmax_abs_v=details["vmax_abs_v"],
@@ -341,7 +389,7 @@ def _catalog_matches(roots, kind, stem, words):
             continue
         summary = {}
         identity = None
-        if category in ("module", "inverter"):
+        if category in ("module", "inverter", "battery"):
             candidate = _candidate(path)
             if candidate is None:
                 continue
@@ -413,10 +461,11 @@ def _reference_files(path: Path, roots: tuple[Path, ...], kind: str) -> Iterator
 def resolve_component_path(workspace_root: str | Path, ref: str | Path, kind: str, *,
                            extra_roots: _Roots = None) -> Path:
     """Resolve exact paths, filenames or models. Report all distinct conflicting files."""
-    aliases = {"pan": "modules", "module": "modules", "ond": "inverters", "inverter": "inverters"}
+    aliases = {"pan": "modules", "module": "modules", "ond": "inverters", "inverter": "inverters",
+               "btr": "batteries", "battery": "batteries"}
     kind = aliases.get(kind.casefold(), kind.casefold())
-    if kind not in ("modules", "inverters", "components"):
-        raise ValueError("expected a module or inverter kind")
+    if kind not in ("modules", "inverters", "batteries", "components"):
+        raise ValueError("expected a module, inverter or battery kind")
     text = str(ref).strip()
     path = Path(text)
     if not text or ".." in path.parts:
@@ -453,6 +502,12 @@ def _positive(**ratings: float) -> None:
     for name, value in ratings.items():
         if type(value) not in (int, float) or not 0 < value <= float_info.max:
             raise ValueError(f"{name} must be a positive finite number")
+
+
+def _bounded(name, value, low, high):
+    if type(value) not in (int, float) or not low <= value <= high:
+        raise ValueError(f"{name} must be a finite number in [{low}, {high}]")
+    return float(value)
 
 
 def _header(root: str, flags: str, model: str, manufacturer: str, source: str) -> str:
@@ -635,12 +690,70 @@ def _iam_block(mode, profile):
   End of PVObject pvIAM"""
 
 
+_Matrix = list[list[float | None]] | tuple[tuple[float | None, ...], ...]
+
+
+def _matrix_points(matrix: _Matrix) -> list[tuple[float, float, float, float | None, float | None]]:
+    if not isinstance(matrix, (list, tuple)) or len(matrix) < 3:
+        raise ValueError("iec61853_matrix requires at least 3 operating points")
+    points = []
+    for row in matrix:
+        if not isinstance(row, (list, tuple)) or not 3 <= len(row) <= 5:
+            raise ValueError("expected an iec61853_matrix row [G, T, Pmp, Vmp?, Imp?]")
+        sun, temp, power, voltage, current = (*row, None, None)[:5]
+        _positive(G=sun, Pmp=power)
+        if voltage is not None:
+            _positive(Vmp=voltage)
+        if current is not None:
+            _positive(Imp=current)
+        points.append((float(sun), _bounded("T", temp, -50, 100), float(power),
+                       None if voltage is None else float(voltage), None if current is None else float(current)))
+    return points
+
+
+def _pan_parameters(voc, isc, vmp, imp, cells, mu_isc, mu_pmp, low_light, matrix):
+    if matrix is not None:
+        if low_light is not None:
+            raise ValueError("Choose either rel_eff_200_pct or iec61853_matrix, not both")
+        points = _matrix_points(matrix)
+        from .kernel import fit_single_diode_iec61853_lm_rs
+
+        params, _, _, converged, _ = fit_single_diode_iec61853_lm_rs(
+            voc, isc, vmp, imp, cells, mu_isc, points, mu_pmp_pct_per_c=mu_pmp)
+        series, shunt, rp_0, rp_exp, gamma, mu_gamma, _ = params
+        if not converged:
+            raise ValueError("IEC 61853 calibration did not converge")
+        if not (all(map(isfinite, params)) and series >= 0 and rp_0 >= shunt > 0
+                and 0 <= rp_exp <= 20 and 0.4 <= gamma <= 3.5):
+            raise ValueError("invalid IEC 61853 diode parameters")
+        return series, shunt, rp_0, rp_exp, gamma, mu_gamma, "IEC 61853 calibrated"
+
+    gamma, series, shunt, mu_gamma = _diode(voc, isc, vmp, imp, cells, mu_isc, mu_pmp)
+    rp_0, rp_exp = 4 * shunt, 5.5
+    _positive(shunt=shunt, shunt_zero=rp_0)
+    source = "estimated"
+    if low_light is not None:
+        target = _bounded("rel_eff_200_pct", low_light, -15, 5)
+        from .kernel import calibrate_low_light_200_rs, calibrate_mu_gamma_rs
+
+        gamma, series, i0_ref, _, _ = calibrate_low_light_200_rs(
+            target, voc, isc, vmp, imp, cells, shunt, rp_0, rp_exp, mu_isc)
+        mu_gamma, _ = calibrate_mu_gamma_rs(
+            mu_pmp, voc, isc, cells, gamma, series, shunt, rp_0, rp_exp, i0_ref, mu_isc)
+        if not (0.4 < gamma < 3.5 and isfinite(mu_gamma)):
+            raise ValueError("invalid low-light diode parameters")
+        source = "low-light 200 W/m2 calibrated"
+    _positive(series=series)
+    return series, shunt, rp_0, rp_exp, gamma, mu_gamma, source
+
+
 def build_pan_text(model: str, manufacturer: str, pmax_w: float, voc_v: float, isc_a: float,
                    vmp_v: float, imp_a: float, length_m: float, width_m: float, *,
                    cells_in_series: int = 72, temp_coeff_voc_pct_per_c: float = -0.26,
                    temp_coeff_isc_pct_per_c: float = 0.045, temp_coeff_pmax_pct_per_c: float = -0.30,
                    vmax_iec_v: float = 1500.0, bifaciality: float = 0.0, cells_in_parallel: int = 1,
-                   iam_mode: str = "FresnelAR", iam_profile: list[list[float] | tuple[float, float]] | None = None) -> str:
+                   iam_mode: str = "FresnelAR", iam_profile: list[list[float] | tuple[float, float]] | None = None,
+                   rel_eff_200_pct: float | None = None, iec61853_matrix: _Matrix | None = None) -> str:
     """Fit a mono-silicon PAN. Explicit IAM points override the selected glass curve."""
     iam = _iam_block(iam_mode, iam_profile)
     _positive(pmax_w=pmax_w, voc_v=voc_v, isc_a=isc_a, vmp_v=vmp_v, imp_a=imp_a,
@@ -655,13 +768,13 @@ def build_pan_text(model: str, manufacturer: str, pmax_w: float, voc_v: float, i
     mu_voc = voc_v * temp_coeff_voc_pct_per_c * 10
     _positive(mu_isc_ma=mu_isc * 1000, voc_drop_mv=-mu_voc)
     try:
-        gamma, series, shunt, mu_gamma = _diode(voc_v, isc_a, vmp_v, imp_a, cells_in_series,
-                                               mu_isc, temp_coeff_pmax_pct_per_c)
+        series, shunt, rp_0, rp_exp, gamma, mu_gamma, source = _pan_parameters(
+            voc_v, isc_a, vmp_v, imp_a, cells_in_series, mu_isc, temp_coeff_pmax_pct_per_c,
+            rel_eff_200_pct, iec61853_matrix)
     except ArithmeticError as error:
         raise ValueError("unrepresentable silicon diode parameters") from error
-    _positive(series=series, shunt_zero=4 * shunt)
     flags = "$00800000" if bifaciality else "$00"
-    header = _header("pvModule", flags, model, manufacturer, "estimated silicon diode parameters")
+    header = _header("pvModule", flags, model, manufacturer, f"{source} silicon diode parameters")
     return header + f"""    Width={width_m:.12g}
     Height={length_m:.12g}
     Depth=0.035
@@ -687,8 +800,8 @@ def build_pan_text(model: str, manufacturer: str, pmax_w: float, voc_v: float, i
   muVocSpec={mu_voc:.12g}
   muPmpReq={temp_coeff_pmax_pct_per_c:.12g}
   RShunt={shunt:.12g}
-  Rp_0={4 * shunt:.12g}
-  Rp_Exp=5.5
+  Rp_0={rp_0:.12g}
+  Rp_Exp={rp_exp:.12g}
   RSerie={series:.12g}
   Gamma={gamma:.12g}
   muGamma={mu_gamma:.12g}
@@ -697,41 +810,186 @@ End of PVObject pvModule
 """
 
 
-def _efficiency_profile(nominal: float, maximum: float, efficiency: float) -> str:
-    """Estimate a single-voltage Mode 1 input/output curve in watts from peak efficiency."""
-    threshold = 0.00475 * nominal
+def _cubic_profile(name, points, indent="    "):
+    rows = [f"{indent}{name}=TCubicProfile", f"{indent}  NPtsMax=11", f"{indent}  NPtsEff={len(points)}",
+            f"{indent}  LastCompile=$008D", f"{indent}  Mode=1"]
+    rows.extend(f"{indent}  Point_{i}={x:.17g},{y:.17g}" for i, (x, y) in enumerate(points, 1))
+    rows.extend(f"{indent}  Point_{i}=0,0" for i in range(len(points) + 1, 12))
+    return "\n".join((*rows, f"{indent}End of TCubicProfile"))
+
+
+_Voltages = list[float] | tuple[float, ...]
+_VOLTAGE_PROFILES = ("ProfilPIOV1", "ProfilPIOV2", "ProfilPIOV3")
+# Fraction of rated AC output, relative efficiency, European weighting.
+_LOADS = ((0.03, 0.935, 0), (0.05, 0.965, 0.03), (0.10, 0.98, 0.06),
+          (0.20, 0.993, 0.13), (0.30, 0.998, 0.10), (0.50, 1.0, 0.48))
+
+
+def _ond_curve(nominal, threshold, efficiency, euro):
+    """Mode 1 curve in whole watts. Shift the loads when startup exceeds the first input."""
     peak = efficiency / 100
-    _positive(threshold=threshold, full_efficiency=peak * 0.995)
+    gap = max(0.001, (efficiency - euro) / 100)
+    scale = min(1, peak / 0.98)
+    loads = ((0.03, 0.85, 4.5), (0.05, 0.88, 3), (0.10, 0.92, 1.6), (0.20, 0.94, 0.6),
+             (0.30, 0.95, 0.2), (0.50, 0.98, 0), (1.00, 0.94, 0.4))
+    ratios = [(load, min(peak, max(minimum * scale, peak - drop * gap))) for load, minimum, drop in loads]
+    start = round(threshold)
+    full = nominal / ratios[-1][1]
+    end = max(start + len(loads), round(full))
+    shifted = end * ratios[0][0] <= start + 1
+    offset = start if shifted else 0
+    span = max(len(loads), ceil(start + full) - start) if shifted else end
+    points = [(start, 0)]
+    for load, ratio in ratios:
+        pin = max(points[-1][0] + 1, round(offset + span * load))
+        cap = floor(pin * peak + 1e-9)
+        target = round((pin - offset) * ratio)
+        if shifted or pin < start * 5:
+            target = min(target, max(1, floor((pin - start) * peak + 1e-9)))
+        points.append((pin, max(points[-1][1] + 1, min(cap, target))))
+    return points
+
+
+def _check_curve(tag, points, threshold, efficiency):
+    if not isinstance(points, list) or not 4 <= len(points) <= 11:
+        raise ValueError(f"{tag} requires 4..11 [p_in_w, p_out_w] pairs")
+    previous_in, previous_out = -1, 0
+    for pair in points:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            raise ValueError(f"{tag} requires [p_in_w, p_out_w] pairs")
+        pin, pout = pair
+        _bounded("p_in_w", pin, 0, float_info.max)
+        _bounded("p_out_w", pout, 0, pin)
+        if pin <= previous_in or pout < previous_out:
+            raise ValueError(f"{tag} requires increasing input and non-decreasing output")
+        if pout and (pin < threshold or pout / pin * 100 > efficiency + 0.05):
+            raise ValueError(f"{tag} violates PSeuil or EfficMaxV")
+        previous_in, previous_out = pin, pout
+    if not previous_out:
+        raise ValueError(f"{tag} requires positive AC output")
+
+
+def _voltage_ratings(efficiency, euro, window, voltages, peaks, euros):
+    low, high, absolute = window
+    if voltages is None:
+        voltages = (low, low + (high - low) / 2, high)
+    if peaks is None:
+        peaks = (max(50, efficiency - 0.35), efficiency, max(50, efficiency - 0.45))
+    for name, values in (("VNomEff", voltages), ("EfficMaxV", peaks), ("EfficEuroV", euros)):
+        if values is not None and (not isinstance(values, (list, tuple)) or len(values) != 3):
+            raise ValueError(f"{name} requires three values")
+    v1, v2, v3 = (_bounded("VNomEff", v, low, absolute) for v in voltages)
+    if not round(v1, 1) < round(v2, 1) < round(v3, 1):
+        raise ValueError("three_voltage_voltages must increase strictly at 0.1 V resolution")
+    peaks = [_bounded("EfficMaxV", peak, 50, 100) for peak in peaks]
+    if euros is None:
+        gap = max(0.1, efficiency - euro)
+        euros = [round(max(50, peak - gap), 2) for peak in peaks]
+    for value, peak in zip(euros, peaks):
+        _positive(EfficEuroV=value)
+        if value > peak:
+            raise ValueError("each EfficEuroV must be at most its EfficMaxV")
+    return (v1, v2, v3), peaks, euros
+
+
+def _three_voltages(nominal, threshold, efficiency, euro, window, voltages, peaks, euros, curves):
+    (v1, v2, v3), peaks, euros = _voltage_ratings(efficiency, euro, window, voltages, peaks, euros)
+    if curves is None:
+        curves = {}
+    if not isinstance(curves, dict) or curves.keys() - set(_VOLTAGE_PROFILES):
+        raise ValueError("three_voltage_curves accepts ProfilPIOV1, ProfilPIOV2 and ProfilPIOV3")
+    rows = [f"    VNomEff={v1:.1f},{v2:.1f},{v3:.1f},",
+            "    EfficMaxV=" + "".join(f"{peak:.3f}," for peak in peaks),
+            "    EfficEuroV=" + "".join(f"{value:.3f}," for value in euros)]
+    profiles = {}
+    for tag, peak, weighted in zip(_VOLTAGE_PROFILES, peaks, euros):
+        if tag in curves:
+            points = curves[tag]
+            _check_curve(tag, points, threshold, peak)
+        else:
+            points = _ond_curve(nominal, threshold, peak, weighted)
+        profiles[tag] = points
+        rows.append(_cubic_profile(tag, points))
+    return profiles["ProfilPIOV2"], "\n".join(rows)
+
+
+def _efficiency_profile(nominal, maximum, efficiency, euro, threshold, window, voltage_inputs):
+    threshold = 0.00475 * nominal if threshold is None else threshold
+    peak = efficiency / 100
+    _positive(p_seuil_w=threshold, full_efficiency=peak * 0.995)
     _positive(maximum_input=maximum / (peak * 0.995))
-    # Fraction of rated AC output, relative efficiency, European weighting.
-    loads = ((0.03, 0.935, 0), (0.05, 0.965, 0.03), (0.10, 0.98, 0.06),
-             (0.20, 0.993, 0.13), (0.30, 0.998, 0.10), (0.50, 1.0, 0.48))
-    points = [(threshold, 0)]
-    for load, ratio, _ in loads:
-        watts = nominal * load
-        points.append((watts / (peak * ratio), watts))
-    points.append((maximum / (peak * 0.995), maximum))
-    full_load = 1 - 0.005 * (0.5 * nominal) / (maximum - 0.5 * nominal)
-    euro = efficiency * (sum(ratio * weight for _, ratio, weight in loads) + 0.20 * full_load)
-    rows = "\n".join(f"      Point_{i}={pin:.12g},{pout:.12g}" for i, (pin, pout) in enumerate(points, 1))
-    return f"""    PSeuil={threshold:.12g}
-    EfficMax={efficiency:.12g}
-    EfficEuro={euro:.12g}
-    PInEffMax={0.5 * nominal / peak:.12g}
-    PThreshEff={threshold:.12g}
-    ProfilPIO=TCubicProfile
+    if threshold >= nominal * 0.25:
+        raise ValueError("p_seuil_w must be below 25% of nominal power")
+    weighted = euro
+    if euro is None:
+        full_load = 1 - 0.005 * (0.5 * nominal) / (maximum - 0.5 * nominal)
+        weighted = efficiency * (sum(ratio * weight for _, ratio, weight in _LOADS) + 0.20 * full_load)
+    else:
+        _bounded("effic_euro_pct", euro, 50, efficiency)
+    three = any(value is not None for value in voltage_inputs)
+    if three:
+        points, extra = _three_voltages(nominal, threshold, efficiency, weighted, window, *voltage_inputs)
+        profile = "    HasdefaultPThresh=True\n" + _cubic_profile("ProfilPIO", points) + "\n" + extra
+    elif euro is not None or threshold >= nominal * 0.03 / (peak * 0.935):
+        points = _ond_curve(maximum, threshold, efficiency, weighted)
+        profile = _cubic_profile("ProfilPIO", points)
+    else:
+        points = [(threshold, 0)]
+        for load, ratio, _ in _LOADS:
+            watts = nominal * load
+            points.append((watts / (peak * ratio), watts))
+        points.append((maximum / (peak * 0.995), maximum))
+        rows = "\n".join(f"      Point_{i}={pin:.12g},{pout:.12g}" for i, (pin, pout) in enumerate(points, 1))
+        profile = f"""    ProfilPIO=TCubicProfile
       NPtsMax=11
       NPtsEff=8
       Mode=1
 {rows}
     End of TCubicProfile"""
+    best_input, _ = max((pair for pair in points if pair[0]), key=lambda pair: pair[1] / pair[0])
+    return (0x1560 if three else 0x0570), f"""    PSeuil={threshold:.12g}
+    EfficMax={efficiency:.12g}
+    EfficEuro={weighted:.12g}
+    PInEffMax={best_input:.12g}
+    PThreshEff={threshold * 0.5 if three else threshold:.12g}
+{profile}"""
+
+
+def _converter_limits(flags, pnom, pmax, nominal, maximum, first, power, absolute, final, tan_min, tan_max):
+    _bounded("tp_nom_c", nominal, -float_info.max, float_info.max)
+    _bounded("tp_max_c", maximum, -float_info.max, float_info.max)
+    first = nominal + 10 if first is None else _bounded("tp_lim1_c", first, nominal, float_info.max)
+    if pmax > pnom and maximum < nominal:
+        flags |= 0x00040000
+    rows = [f"    TPNom={nominal:.1f}", f"    TPMax={maximum:.1f}", f"    TPLim1={first:.1f}"]
+    if any(value is not None for value in (power, absolute, final)):
+        flags |= 0x00080000
+        absolute = first + 10 if absolute is None else _bounded("tp_lim_abs_c", absolute, first, float_info.max)
+        power = 0.85 * pnom if power is None else _bounded("p_lim1_kw", power, 0, pnom)
+        final = min(power, 0.5 * pnom) if final is None else _bounded("p_lim_abs_kw", final, 0, power)
+        rows.extend((f"    TPLimAbs={absolute:.1f}", f"    PLim1={power:.3f}", f"    PLimAbs={final:.3f}"))
+    if tan_min is not None:
+        rows.append(f"    TanPhiMin={_bounded('tan_phi_min', tan_min, -1.5, 1.5):.12g}")
+    if tan_max is not None:
+        lower = -1.5 if tan_min is None else tan_min
+        rows.append(f"    TanPhiMax={_bounded('tan_phi_max', tan_max, lower, 1.5):.12g}")
+    flag_text = f"${flags:08X}" if flags > 0xFFFF else f"${flags:04X}"
+    return flag_text, "\n".join(rows)
 
 
 def build_ond_text(model: str, manufacturer: str, pnom_kw: float, *, pmax_kw: float | None = None,
                    vmin_mppt_v: float, vmax_mppt_v: float, vmax_abs_v: float, imax_mppt_a: float,
                    isc_max_mppt_a: float | None = None, mppt_count: int = 1, terminals_per_mppt: int = 2,
-                   vac_v: float = 400.0, efficiency_pct: float = 98.5, phases: int = 3) -> str:
-    """Generate an MPPT OND with uniform ports and an estimated efficiency curve.
+                   vac_v: float = 400.0, efficiency_pct: float = 98.5, phases: int = 3,
+                   effic_euro_pct: float | None = None, p_seuil_w: float | None = None, night_loss_w: float = 3.0,
+                   tan_phi_min: float | None = None, tan_phi_max: float | None = None,
+                   three_voltage_voltages: _Voltages | None = None, three_voltage_effic_max: _Voltages | None = None,
+                   three_voltage_effic_euro: _Voltages | None = None,
+                   three_voltage_curves: dict[str, list[list[float]]] | None = None,
+                   tp_nom_c: float = 50.0, tp_max_c: float = 60.0, tp_lim1_c: float | None = None,
+                   p_lim1_kw: float | None = None, tp_lim_abs_c: float | None = None,
+                   p_lim_abs_kw: float | None = None) -> str:
+    """Generate an MPPT OND with uniform ports and one or three efficiency curves.
 
     Without a separate short-circuit limit, conservatively cap it at the operating limit.
     """
@@ -748,15 +1006,21 @@ def build_ond_text(model: str, manufacturer: str, pnom_kw: float, *, pmax_kw: fl
         raise ValueError("invalid MPPT voltage window")
     if maximum < pnom_kw or short < imax_mppt_a or efficiency_pct > 100:
         raise ValueError("invalid inverter power, current or efficiency")
-    source = "estimated efficiency curve"
+    night_loss_w = _bounded("night_loss_w", night_loss_w, 0, float_info.max)
+    source = "three-voltage efficiency curves" if three_voltage_curves else "estimated efficiency curve"
     if isc_max_mppt_a is None:
         source += ", short-circuit limit assumed equal to operating limit"
-    header = _header("pvGInverter", "$0570", model, manufacturer, source)
     _positive(mppt_count=mppt_count, total_inputs=terminals_per_mppt * mppt_count)
     dc_limit = imax_mppt_a * mppt_count
     ac_current = pnom_kw * 1000 / (sqrt(phases) * vac_v)
     _positive(dc_limit=dc_limit, ac_current=ac_current)
-    profile = _efficiency_profile(pnom_kw * 1000, maximum * 1000, efficiency_pct)
+    flags, profile = _efficiency_profile(
+        pnom_kw * 1000, maximum * 1000, efficiency_pct, effic_euro_pct, p_seuil_w,
+        (vmin_mppt_v, vmax_mppt_v, vmax_abs_v),
+        (three_voltage_voltages, three_voltage_effic_max, three_voltage_effic_euro, three_voltage_curves))
+    flag_text, limits = _converter_limits(flags, pnom_kw, maximum, tp_nom_c, tp_max_c, tp_lim1_c, p_lim1_kw,
+                                          tp_lim_abs_c, p_lim_abs_kw, tan_phi_min, tan_phi_max)
+    header = _header("pvGInverter", flag_text, model, manufacturer, source)
     return header + f"""  End of PVObject pvCommercial
   Transfo=Without
   Converter=TConverter
@@ -775,9 +1039,7 @@ def build_ond_text(model: str, manufacturer: str, pnom_kw: float, *, pmax_kw: fl
     UnitAffEnum=kW
     IDCMax={dc_limit:.12g}
     INomAC={ac_current:.12g}
-    TPNom=50.0
-    TPMax=60.0
-    TPLim1=60.0
+{limits}
 {profile}
   End of TConverter
   NbInputs={terminals_per_mppt * mppt_count}
@@ -785,6 +1047,169 @@ def build_ond_text(model: str, manufacturer: str, pnom_kw: float, *, pmax_kw: fl
   IMaxMain={imax_mppt_a:.12g}
   IscMax={short:.12g}
   MasterSlave=No_M_S
-  Night_Loss=3.0
+  Night_Loss={night_loss_w}
 End of PVObject pvGInverter
+"""
+
+
+class _BatteryChemistry(NamedTuple):
+    technology: str
+    cells: int
+    nominal: float
+    half_soc: float
+    alpha: float
+    charge: float
+    discharge: float
+    efficiency: float
+    cycles: int
+    years: float
+    drop_mv: float
+
+
+_BATTERIES = {
+    "LFP": _BatteryChemistry("Li_LFP", 16, 3.20, 3.30, 0.16, 3.60, 2.80, 0.985, 6000, 15, 16),
+    "NMC": _BatteryChemistry("Li_NMC", 14, 3.65, 3.70, 0.70, 4.15, 3.00, 0.980, 3500, 12, 18),
+    "NCA": _BatteryChemistry("Li_NCA", 14, 3.60, 3.70, 0.70, 4.20, 3.00, 0.980, 3000, 12, 18),
+    "LTO": _BatteryChemistry("Li_LTO", 22, 2.30, 2.35, 0.30, 2.80, 1.50, 0.990, 15000, 20, 12),
+    "LeadAcid": _BatteryChemistry("Pb_Sealed_AGM", 24, 2.00, 2.06, 0.20, 2.40, 1.80, 0.900, 800, 10, 20),
+}
+
+
+def _battery_layout(chem, cells, voltage):
+    """Factor the total series count into identical PVsyst BatteryModule blocks."""
+    if voltage is not None:
+        _positive(nominal_voltage_v=voltage)
+    if cells is not None:
+        if type(cells) is not int or not 2 <= cells <= 500:
+            raise ValueError("n_cells_s must be an integer in 2..500")
+        candidates = (cells,)
+    elif voltage is None:
+        candidates = (chem.cells,)
+    else:
+        # With voltage alone, allow a nearby factorable count within 2% of the chemistry estimate.
+        ideal = voltage / chem.nominal
+        candidates = sorted((n for n in range(2, 501) if abs(n - ideal) <= max(0.5, ideal * 0.02)),
+                            key=lambda n: abs(n - ideal))
+    for total in candidates:
+        cell_v = chem.nominal if voltage is None else voltage / total
+        if not chem.discharge < cell_v < chem.charge:
+            continue
+        limit = min(25, total, floor(80 / cell_v), floor(92 / chem.charge))
+        for size in range(limit, 1, -1):
+            if total % size == 0:
+                return size, total // size, cell_v
+    raise ValueError("BatteryModule requires a series divisor of 2..25 cells within 80 V nominal and 92 V charged")
+
+
+def _battery_ratings(chem, voltage, parallel, capacity, energy, resistance, efficiency, charge, discharge):
+    if type(parallel) is not int or not 1 <= parallel <= 200:
+        raise ValueError("n_cells_p must be an integer in 1..200")
+    if energy is not None:
+        _positive(energy_kwh=energy)
+        if capacity is None:
+            capacity = energy * 1000 / voltage
+    if capacity is None:
+        raise ValueError("supply capacity_ah or energy_kwh")
+    _positive(capacity_ah=capacity)
+    _positive(nominal_energy_kwh=voltage * capacity / 1000)
+    if energy is not None and abs(voltage * capacity / 1000 - energy) > 0.01 * energy:
+        raise ValueError("capacity_ah and energy_kwh must agree within 1 percent at nominal voltage")
+    i10 = capacity / parallel / 10
+    if resistance is None:
+        ohms = chem.drop_mv / 1000 / max(0.1, i10)
+        ohms = round(ohms, 5) or ohms
+    else:
+        _positive(internal_resistance_mohm=resistance)
+        if resistance * i10 > 40:
+            raise ValueError("internal_resistance_mohm exceeds a 40 mV drop per cell at I10")
+        ohms = resistance / 1000
+    bounds = (float_info.min, 1) if chem.technology == "Pb_Sealed_AGM" else (0.88, 0.99)
+    efficiency = chem.efficiency if efficiency is None else _bounded("coulombic_efficiency", efficiency, *bounds)
+    charge = 0.5 * capacity if charge is None else charge
+    discharge = capacity if discharge is None else discharge
+    _positive(max_charge_current_a=charge, max_discharge_current_a=discharge, internal_resistance_ohm=ohms)
+    return capacity, ohms, efficiency, charge, discharge
+
+
+def _battery_profiles(cycles):
+    if type(cycles) is not int or not 500 <= cycles <= 30000:
+        raise ValueError("cycle_life_80dod must be an integer in 500..30000")
+    rates = [(0.5, 0.94), (1, 0.97), (2, 0.99), (5, 1), (10, 1), (20, 1.01), (100, 1.02)]
+    temperatures = [(-10, 0.72), (0, 0.85), (10, 0.95), (20, 1), (25, 1), (45, 1.01)]
+    life = [(depth, round(cycles * ratio)) for depth, ratio in
+            ((10, 4.5), (20, 2.8), (50, 1.5), (80, 1), (90, 0.82), (100, 0.65))]
+    return "\n".join(_cubic_profile(tag, points, "  ") for tag, points in
+                     (("CapaCourant", rates), ("CapaTemper", temperatures), ("NbCycleMax", life)))
+
+
+def _battery_value(value, places):
+    """Keep PVsyst's usual decimal places unless they would change the rating."""
+    text = f"{value:.{places}f}"
+    return text if float(text) == value else str(value)
+
+
+def build_btr_text(model: str, manufacturer: str, chemistry: str = "LFP", *,
+                   nominal_voltage_v: float | None = None, capacity_ah: float | None = None,
+                   energy_kwh: float | None = None, n_cells_s: int | None = None, n_cells_p: int = 1,
+                   internal_resistance_mohm: float | None = None, coulombic_efficiency: float | None = None,
+                   max_charge_current_a: float | None = None, max_discharge_current_a: float | None = None,
+                   soc_min: float = 0.10, soc_max: float = 0.95, cycle_life_80dod: int | None = None,
+                   soh_eol: float = 0.80, lifetime_years_20c: float | None = None,
+                   width_m: float = 0.60, height_m: float = 0.25, depth_m: float = 0.55,
+                   weight_kg: float = 85.0) -> str:
+    """Build a BatteryModule. Capacity is for the pack and resistance is per cell."""
+    if type(chemistry) is not str or chemistry not in _BATTERIES:
+        raise ValueError("chemistry must be LFP, NMC, NCA, LTO or LeadAcid")
+    chem = _BATTERIES[chemistry]
+    cells, blocks, cell_v = _battery_layout(chem, n_cells_s, nominal_voltage_v)
+    capacity, ohms, efficiency, charge, discharge = _battery_ratings(
+        chem, cell_v * (cells * blocks), n_cells_p, capacity_ah, energy_kwh, internal_resistance_mohm,
+        coulombic_efficiency, max_charge_current_a, max_discharge_current_a)
+    life = chem.years if lifetime_years_20c is None else lifetime_years_20c
+    _positive(lifetime_years_20c=life, width_m=width_m, height_m=height_m, depth_m=depth_m, weight_kg=weight_kg)
+    _bounded("soh_eol", soh_eol, 0.5, 0.95)
+    _bounded("soc_min", soc_min, 0, 1)
+    _bounded("soc_max", soc_max, 0, 1)
+    if round(soc_min, 2) >= round(soc_max, 2):
+        raise ValueError("soc_min must be below soc_max at 0.01 resolution")
+    profiles = _battery_profiles(chem.cycles if cycle_life_80dod is None else cycle_life_80dod)
+    header = _header("pvBattery", "$0000", model, manufacturer, f"estimated {chemistry} battery parameters")
+    return header + f"""    Width={width_m:.3f}
+    Height={height_m:.3f}
+    Depth={depth_m:.3f}
+    Weight={weight_kg:.2f}
+  End of PVObject pvCommercial
+  BattModeAff=PackBatt
+  BattTechnol={chem.technology}
+  Category=BatteryModule
+  NCellSerie={cells}
+  NCellParall={n_cells_p}
+  NBlockSerie={blocks}
+  NBlockParall=1
+  CapNomC10={_battery_value(capacity, 2)}
+  DataSheetCap={_battery_value(capacity, 2)}
+  DataShDishHours=10.0
+  PeukertCoeff={1.15 if chemistry == "LeadAcid" else 1.02:.2f}
+  VNomCell={_battery_value(cell_v, 3)}
+  VHalfSOC_TRef={chem.half_soc:.3f}
+  AlphaSOC={chem.alpha:.3f}
+  BattTempRef=25.0
+  BattCoeffTemp=-0.0005
+  ResInterne={_battery_value(ohms, 5)}
+  EfficI={efficiency:.4f}
+  SOCLD={soc_min:.2f}
+  DVDech=0.15
+  SOCLG={soc_max:.2f}
+  VMax_Charge={chem.charge:.3f}
+  VMinDischarge={chem.discharge:.3f}
+  IMaxCharge={_battery_value(charge, 2)}
+  IMaxDischarge={_battery_value(discharge, 2)}
+  TempMinCharge=0.0
+  TempMinDisch=-10.0
+  ActivE_ResInt=0.000
+  IAutoDech=0.001
+  DureeVie20={_battery_value(life, 1)}
+  SOHEOL={soh_eol:.2f}
+{profiles}
+End of PVObject pvBattery
 """

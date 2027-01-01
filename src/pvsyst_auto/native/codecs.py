@@ -16,6 +16,7 @@ from ..domain import NativeComponentSnapshot, NativeField
 _ROOTS = {
     "PAN": "pvModule",
     "OND": "pvGInverter",
+    "BTR": "pvBattery",
     "PRJ": "pvProject",
     "VC0": "pvVCalcul",
     "SHD": "pvShading",
@@ -29,7 +30,7 @@ _Scalar = TypeVar("_Scalar")
 
 def _component_blocks(data: bytes, kind: str) -> list[_Block]:
     if type(kind) is not str or kind not in _ROOTS:
-        raise ValueError("unsupported_component: use PAN, OND, PRJ, VC0, SHD or SFI")
+        raise ValueError("unsupported_component: use PAN, OND, BTR, PRJ, VC0, SHD or SFI")
     if type(data) is not bytes or not data or b"\x00" in data:
         raise ValueError("component_bytes_required: supply nonempty native text without NULs")
     try:
@@ -159,13 +160,15 @@ def decode_component(data: bytes, *, kind: str) -> NativeComponentSnapshot:
     blocks = _component_blocks(data, kind)
     fields = _component_fields(blocks)
     digest = sha256(data).hexdigest()
-    if kind not in ("PAN", "OND"):
+    if kind not in ("PAN", "OND", "BTR"):
         return NativeComponentSnapshot(kind, digest, fields)
 
     root = blocks[0][5]
     commercial = _direct_fields(blocks, "PVObject_Commercial", "pvCommercial")
     models = commercial.get("Model", root.get("Model", ()))
     model = _unique({raw for _, raw in models}, "Model")
+    if kind == "BTR":
+        return NativeComponentSnapshot(kind, digest, fields, model=model)
     if kind == "PAN":
         return NativeComponentSnapshot(
             kind, digest, fields, model=model,
