@@ -193,10 +193,37 @@ def _ac_fields(length, material, section, runs):
     return fields, effects.cable_definition(round(equivalent, 2), material, section)
 
 
+def _cable_counts(rows, spans, total):
+    """Accept one cable per native block or one per physical inverter."""
+    if total and total == len(spans):
+        return [1] * total
+    sizes = [count(rows[start:rows.index("Children=Start", start, stop)], "NElements")
+             for start, stop in spans]
+    require(sizes and min(sizes) > 0 and total == sum(sizes),
+            f"expected {len(spans)} InverterNode cables or {sum(sizes)} physical inverter cables")
+    return sizes
+
+
+def _inverter_edit(source, rows, start, stop, profiles):
+    node = rows[start:stop]
+    first, last = effects.cable_span(node)
+    template = source[start + first]
+    if len(profiles) == 1:
+        return start + first, start + last, _wire_lines(template, profiles[0][1])
+    # Clone the complete node, changing only the parent count and its cable.
+    body = source[start:stop]
+    index = next(i for i, row in enumerate(node) if row.partition("=")[0].strip() == "NElements")
+    body[index] = _wire_lines(body[index], ("NElements=1",))
+    prefix = source[start - 1] + "".join(body[:first])
+    suffix = "".join(body[last:]) + source[stop]
+    expanded = "".join(prefix + _wire_lines(template, definition) + suffix for _, definition in profiles)
+    return start - 1, stop + 1, expanded
+
+
 def _patch_ac(source, rows, cables):
     (base, end), = block_spans(rows, "pvCircuit")
-    spans = list(effects.inverter_spans(rows[base:end]))
-    require(cables and len(cables) == len(spans), f"expected {len(spans)} InverterNode cables")
+    spans = [(base + start, base + stop) for start, stop in effects.inverter_spans(rows[base:end])]
+    sizes = _cable_counts(rows, spans, len(cables))
     profiles = [_ac_fields(*cable) for cable in cables]
     default = profiles[0][0]
     (span,) = block_spans(rows, "pvMainArray")
@@ -206,14 +233,15 @@ def _patch_ac(source, rows, cables):
     _patch_fields(source, rows, span, main)
     owners = {}
     edits = []
-    for (start, stop), (fields, definition) in zip(spans, profiles, strict=True):
-        node = rows[base + start:base + stop]
-        members = {int(row.partition("=")[2]) for row in node if row.partition("=")[0].strip() == "SubArrayId"}
+    offset = 0
+    for (start, stop), size in zip(spans, sizes, strict=True):
+        group = profiles[offset:offset + size]
+        members = {int(row.partition("=")[2]) for row in rows[start:stop]
+                   if row.partition("=")[0].strip() == "SubArrayId"}
         for key in members - {0}:
-            owners[key] = default if key in owners else fields
-        first, last = effects.cable_span(node)
-        index = base + start + first
-        edits.append((index, base + start + last, _wire_lines(source[index], definition)))
+            owners[key] = default if size > 1 or key in owners else group[0][0]
+        edits.append(_inverter_edit(source, rows, start, stop, group))
+        offset += size
     return default, owners, edits
 
 
@@ -464,6 +492,28 @@ class NativeFiles:
     layout = staticmethod(relative)
     compile = staticmethod(compile_field)
     validate = staticmethod(check_observations)
+
+    @staticmethod
+    def inspect_project_electrical(root, project, variant) -> dict[str, object]:
+        """Read first-array component ratings and the physical inventory without materializing a run."""
+        assets = _project_files(root, project, variant)
+        main = single(lines(assets["variant"][1]), "pvMainArray")
+        arrays = [own_fields(block) for block in blocks(main, "pvSubArray")]
+        pan = lines(dict(_role_assets(assets, "PAN"))[value(arrays[0], "PVModule")])
+        ond = lines(dict(_role_assets(assets, "OND"))[value(arrays[0], "GInverter")])
+        subarrays = {}
+        for array in arrays:
+            key = count(array, "SubArrayId")
+            require(key > 0 and key not in subarrays, "duplicate or invalid SubArrayId")
+            series, strings = count(array, "NModSerie"), count(array, "NStringCh")
+            require(series > 0 and strings > 0, "invalid DC string counts")
+            subarrays[key] = dict(subarray_id=key, orientation_id=count(array, "NoOrientation"),
+                                  modules_per_string=series, parallel_strings=strings, module_count=series * strings)
+        return dict(pan_vmp_v=float(number(pan, "Vmp")), pan_imp_a=float(number(pan, "Imp")),
+                    pan_pmax_w=float(number(pan, "PNom")), ac_power_kw=float(number(ond, "PNomConv")),
+                    ac_voltage_v=float(_optional_number(ond, "VOutConv", 380)),
+                    inverter_count=sum(node.size for node in _inverter_nodes(main)),
+                    subarrays=[subarrays[key] for key in sorted(subarrays)])
 
     @staticmethod
     def project(root, project, variant, year, *, wiring_overrides=None):
