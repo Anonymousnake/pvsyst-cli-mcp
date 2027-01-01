@@ -18,6 +18,7 @@ from pvsyst_auto.domain import require
 
 Point3D = tuple[float, float, float]
 _EdgeKey = tuple[Point3D, Point3D]
+_AXIS_LIMIT = 80
 _DROP_ERROR = "vertical elevation drop requires a declared vertical shaft"
 
 
@@ -130,15 +131,23 @@ def load_module_placements(source: Path | str | Sequence[Mapping[str, object]]) 
 @dataclass(frozen=True, slots=True)
 class _Block:
     id: str
+    raw_left: float
+    raw_right: float
+    raw_bottom: float
+    raw_top: float
     left: float
     right: float
     bottom: float
     top: float
 
-    def intersects(self, a: Point3D, b: Point3D) -> bool:
-        """A grid segment may follow the boundary of the clearance envelope."""
-        return (min(a[0], b[0]) < self.right and max(a[0], b[0]) > self.left
-                and min(a[1], b[1]) < self.top and max(a[1], b[1]) > self.bottom)
+    def intersects(self, a: Point3D, b: Point3D, *, physical: bool = False) -> bool:
+        """An orthogonal segment may touch or follow the selected boundary."""
+        if physical:
+            left, right, bottom, top = self.raw_left, self.raw_right, self.raw_bottom, self.raw_top
+        else:
+            left, right, bottom, top = self.left, self.right, self.bottom, self.top
+        return (min(a[0], b[0]) < right and max(a[0], b[0]) > left
+                and min(a[1], b[1]) < top and max(a[1], b[1]) > bottom)
 
 
 def _blocks(zones: Sequence[KeepOutZone], clearance: float, z: float) -> tuple[_Block, ...]:
@@ -154,7 +163,10 @@ def _blocks(zones: Sequence[KeepOutZone], clearance: float, z: float) -> tuple[_
                 continue
         require(left < right or clearance > 0, "zero keep-out width")
         require(bottom < top or clearance > 0, "zero keep-out length")
-        active.append(_Block(zone.id, left - clearance, right + clearance, bottom - clearance, top + clearance))
+        active.append(_Block(
+            zone.id, left, right, bottom, top,
+            left - clearance, right + clearance, bottom - clearance, top + clearance,
+        ))
     return tuple(active)
 
 
@@ -168,15 +180,15 @@ def _sample(values: list[float], slots: int) -> list[float]:
 def _coordinates(fixed: Iterable[float], anchors: Iterable[float], extras: Iterable[float]) -> tuple[float, ...]:
     """Preserve construction coordinates and spread spare grid lines over the roof."""
     exact = set(fixed)
-    require(len(exact) <= 40, "more than 40 required construction coordinates on one axis")
-    exact.update(_sample(sorted(set(anchors) - exact), 40 - len(exact)))
+    require(len(exact) <= _AXIS_LIMIT, f"more than {_AXIS_LIMIT} required construction coordinates on one axis")
+    exact.update(_sample(sorted(set(anchors) - exact), _AXIS_LIMIT - len(exact)))
     candidates = []
     for value in sorted(set(extras)):
         if candidates and value - candidates[-1] <= 0.25:
             continue
         if all(abs(value - x) > 0.25 for x in exact):
             candidates.append(value)
-    exact.update(_sample(candidates, 40 - len(exact)))
+    exact.update(_sample(candidates, _AXIS_LIMIT - len(exact)))
     return tuple(sorted(exact))
 
 
@@ -248,8 +260,30 @@ class _Layer:
         self.ys = _coordinates(ys + [p[1] for p in fixed], (p[1] for p in anchors), (p[1] for p in extras))
 
     def check(self, point: Point3D) -> None:
-        require(not any(block.intersects(point, point) for block in self.blocks),
+        require(not any(block.intersects(point, point, physical=True) for block in self.blocks),
                 "route endpoint inside a keep-out")
+
+    def _entry(self, graph: _Graph, point: Point3D) -> Point3D:
+        """Only a terminal stub can traverse the clearance margin."""
+        self.check(point)
+        if not any(block.intersects(point, point) for block in self.blocks):
+            return point
+
+        # Overlapping envelopes can put the first clear exit on a different block.
+        x, y, z = point
+        candidates = set()
+        for block in self.blocks:
+            if block.bottom < y < block.top:
+                candidates.update(((block.left, y, z), (block.right, y, z)))
+            if block.left < x < block.right:
+                candidates.update(((x, block.bottom, z), (x, block.top, z)))
+        for exit_pt in sorted(candidates, key=lambda p: (abs(p[0] - x) + abs(p[1] - y), p)):
+            if any(block.intersects(exit_pt, exit_pt) or block.intersects(point, exit_pt, physical=True)
+                   for block in self.blocks):
+                continue
+            _link(graph, point, exit_pt)
+            return exit_pt
+        raise ValueError("no unobstructed exit from keep-out clearance")
 
     def connect(self, graph: _Graph, a: Point3D, b: Point3D) -> None:
         if a != b and not any(block.intersects(a, b) for block in self.blocks):
@@ -274,10 +308,9 @@ class _Layer:
 
     def attach(self, graph: _Graph, *points: Point3D) -> None:
         """Connect each endpoint to the surrounding corners, splitting overlapping stubs."""
+        points = tuple(self._entry(graph, p) for p in points)
         links = set()
-        for point in points:
-            self.check(point)
-            x, y, z = point
+        for x, y, z in points:
             if x in self.xs and y in self.ys:
                 continue
             xs = _cell(self.xs, x, [p[0] for p in points])
@@ -390,7 +423,7 @@ class RoutableNetwork3D:
     """Reusable grids with a maximum layer span of min(2 m, max_roof_step_m).
 
     Shaft landings, bridges and clearance lines take priority over tray anchors
-    and module coordinates. A grid allows 40 construction lines per axis.
+    and module coordinates. A grid allows 80 construction lines per axis.
     """
 
     def __init__(
@@ -437,8 +470,8 @@ class RoutableNetwork3D:
         top = self._snap(shaft.top_m)
         bottom = self._snap(shaft.bottom_m)
         require(top[2] != bottom[2], "shaft endpoints must serve separate layers")
-        self._layers[top[2]].check(top)
-        self._layers[bottom[2]].check(bottom)
+        self._layers[top[2]].attach(self._graph, top)
+        self._layers[bottom[2]].attach(self._graph, bottom)
         _link(self._graph, top, bottom, shaft=shaft)
         joined = self._components[top[2]] | self._components[bottom[2]]
         for z in joined:

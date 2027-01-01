@@ -27,7 +27,10 @@ class RoutingTests(unittest.TestCase):
                     max(p[i], q[i]) <= zone.min_xy[i] - 0.25 or min(p[i], q[i]) >= zone.max_xy[i] + 0.25
                     for i in (0, 1)
                 ))
-        with self.assertRaises(ValueError):
+        wall = (6.90, 0, 32)
+        edge = net.route_path(wall, b, source_id="s", target_id="t", kind="dc")
+        self.assertEqual(edge.waypoints_m, (wall, (6.75, 0, 32), (6.75, -1.25, 32), (12, -1.25, 32), b))
+        with self.assertRaisesRegex(ValueError, "route endpoint inside a keep-out"):
             net.route_path((8, 0, 32), b, source_id="s", target_id="t", kind="dc")
         bridge = CrossingPoint("C", (3.5, 0, 32), "G")
         net = RoutableNetwork3D(zones, (bridge,), extra_points=(a, b))
