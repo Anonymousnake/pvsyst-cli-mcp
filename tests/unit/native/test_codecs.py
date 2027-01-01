@@ -223,7 +223,7 @@ class CatalogTests(unittest.TestCase):
 
     def test_battery_module_and_catalog(self):
         with TemporaryDirectory() as tmp:
-            file = Path(tmp, "bank.BTR")
+            file = Path(tmp, "bank.BTR").resolve()
             file.write_text(catalog.build_btr_text("Rack", "Lab", n_cells_s=240, energy_kwh=76.8,
                                                    n_cells_p=2, cycle_life_80dod=5000), encoding="utf-8")
             pack = SimpleNamespace(**catalog.inspect_component_file(file))
