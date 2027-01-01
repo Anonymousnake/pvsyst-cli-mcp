@@ -8,6 +8,7 @@ from unittest.mock import patch
 from pvsyst_auto import domain
 from pvsyst_auto.intake import Document
 from pvsyst_auto.modeling import evidence_holds, expand_wiring, placement, resolve_fields, resolve_scene, solve
+from pvsyst_auto.modeling.storage import resolve_storage
 from tests.support.electrical import SurveyCase, known_kernel
 from tests.support.plant import inverter_sample, panel_sample
 
@@ -41,6 +42,41 @@ class ProjectOptionsTests(SurveyCase):
         self.assertEqual(kinds["wiring.total_modules"], "system_default")
         with self.assertRaisesRegex(ValueError, "47.*48"):
             self.expand(replace(design, total_quantity=47))
+
+    def test_shared_bank_packs_compatible_strings_without_mixing_owners(self):
+        self.inverter = inverter_sample("Grid", roof=True)
+        mount = domain.PlaneMount("plane-1", "portrait", 0, 0, "fixed")
+        arrays = tuple(domain.SubarraySpec(key, "plane-1", domain.ComponentRef("PAN", "Mono"),
+                                           domain.ComponentRef("OND", "Grid"), domain.WiringSpec(12, 2, 2, 1),
+                                           inverter_group="G") for key in ("A", "B"))
+        features = domain.DesignFeatures((mount,), (), None, None, arrays, domain.PhysicalLossSpec())
+        design = domain.DetailedDesignSpec("site", "fixed_ground", geometry=(self.plane,), features=features,
+                                           approved_capacity_kw=20)
+        runs = self.expand(design)[0].strings
+        self.assertEqual({s.inverter_id for s in runs}, {"G:INV1"})
+        self.assertEqual({s.mppt for s in runs}, {1, 2, 3})
+        self.assertTrue({s.mppt for s in runs[:2]}.isdisjoint(s.mppt for s in runs[2:]))
+        third = replace(arrays[0], id="C", wiring=domain.WiringSpec(12, 1, 1))
+        with self.assertRaisesRegex(ValueError, "converter"):
+            self.expand(replace(design, features=replace(features, subarrays=arrays + (third,))))
+
+    def test_storage_sizing_limits_and_dispatch(self):
+        fields = dict(VNomCell="3.2", NCellSerie="16", NBlockParall="2", CapaRef="100",
+                      IMaxCharge="25", IMaxDischarge="100")
+        btr = domain.NativeComponentSnapshot("BTR", "a" * 64, tuple(
+            domain.NativeField((), key, raw) for key, raw in fields.items()), "Bank")
+        spec = domain.StorageSpec(strategy="power_shift", energy_kwh=20, discharge_start_hour=18, discharge_end_hour=0)
+        bank = resolve_storage(spec, btr, load=None, battery_file="Battery.BTR")
+        self.assertEqual((bank.series_count, bank.parallel_count, bank.nominal_energy_kwh), (2, 1, 20.48))
+        self.assertEqual((bank.max_charge_kw, bank.discharging_power_kw), (5.12, 10.24))
+        self.assertEqual((bank.charging_pv_fraction, bank.discharging_strategy), (.5, "MinMaxHour"))
+        with self.assertRaisesRegex(ValueError, "ceiling"):
+            resolve_storage(replace(spec, max_charge_kw=6), btr, load=None, battery_file="Battery.BTR")
+        with self.assertRaisesRegex(ValueError, "8760h"):
+            resolve_storage(domain.StorageSpec(energy_kwh=50), btr, load=None, battery_file="Battery.BTR")
+        with self.assertRaisesRegex(ValueError, "PeakShaving"):
+            resolve_storage(replace(spec, strategy="peak_shaving"), btr, battery_file="Battery.BTR",
+                            load=domain.LoadSeries("a" * 64, (0,), 3600, (1.,)))
 
     def test_port_distribution_respects_converter_total_and_fixed_device_count(self):
         self.inverter = inverter_sample("Grid", roof=True)

@@ -242,7 +242,7 @@ def _fact(facts, key, subject=None, *, scope=None, optional=False):
 
 def _equipment(ledger, facts, components):
     entries = []
-    files = {d.logical_id for d in ledger.documents if d.display_name.lower().endswith((".pan", ".ond"))}
+    files = {d.logical_id for d in ledger.documents if d.display_name.lower().endswith((".pan", ".ond", ".btr"))}
     sources = {(s.source_id, s.revision): s for s in ledger.sources}
     equipment = defaultdict(list)
     for fact in facts:
@@ -250,7 +250,7 @@ def _equipment(ledger, facts, components):
             equipment[fact.scope, fact.normalized].append(fact)
     require(len(components) != 2 or len(equipment) == 2, "conflicting equipment")
     for snapshot in components:
-        kind = "module" if snapshot.kind == "PAN" else "inverter"
+        kind = {"PAN": "module", "OND": "inverter", "BTR": "battery"}[snapshot.kind]
         matches = equipment[kind, snapshot.model]
         require(matches, f"equipment identity mismatch: {snapshot.model}")
         direct = {"input:" + kind, f"input:{kind}:{snapshot.model}"}
@@ -364,6 +364,9 @@ def _grid(design, facts, components, devices):
         check_capacity(devices, components, approved)
         if design.export_limit_kw is not None:
             require(design.export_limit_kw <= approved, "export_limit_kw exceeds approved_capacity_kw")
+        storage = design.features.storage if isinstance(design, domain.DetailedDesignSpec) else None
+        if storage and storage.grid_limit_kw is not None:
+            require(storage.grid_limit_kw <= approved, "grid_limit_kw exceeds approved_capacity_kw")
 
 
 def _check_ports(topology):
@@ -382,6 +385,16 @@ def _losses(field):
     return domain.Loss("dc_wiring", field.wiring_loss), domain.Loss("mismatch", field.mismatch)
 
 
+def _pv_findings(spec, devices, components):
+    """Qualify the complete PV circuit independently of the AC-coupled battery bank."""
+    if any(c.kind == "BTR" for c in components):
+        equipment = tuple(e for e in spec.equipment if e.kind != "battery")
+        components = tuple(c for c in components if c.kind != "BTR")
+        intent = replace(spec.intent, plant=replace(spec.intent.plant, storage=None))
+        spec = replace(spec, equipment=equipment, intent=intent)
+    return list(validate_electrical(spec, devices, components=components))
+
+
 def _model(spec, facts, design, components, fields):
     if isinstance(spec.intent, domain.DetailedIntent):
         devices = physical_inverters(array_circuits(design, spec.wiring.topology, components))
@@ -390,10 +403,11 @@ def _model(spec, facts, design, components, fields):
         ids = _check_ports(spec.wiring.topology)
         devices = tuple(domain.Inverter(name, inverter.model, inverter.mppt_count) for name in ids)
     _grid(design, facts, components, devices)
-    findings = list(validate_electrical(spec, devices, components=components))
+    findings = _pv_findings(spec, devices, components)
     failures = [item.detail for item in findings if item.status == "hard_infeasible"]
     require(not failures, "hard_infeasible: " + "; ".join(failures))
-    if spec.intent.export_limit_kw is None:
+    storage = spec.intent.plant.storage if isinstance(spec.intent, domain.DetailedIntent) else None
+    if spec.intent.export_limit_kw is None and not (storage and storage.grid_limit_kw is not None):
         findings.append(domain.Finding("review", design.scope, (spec.intent.site_fact_id,),
                                        "No additional export cap applied. Verify the grid setpoint."))
     if spec.family == "ci_roof":
@@ -420,11 +434,14 @@ def solve(
     mapped_wind: bool,
     candidate_id: str = "base",
     parent: domain.NativeReceipt | None = None,
+    load: domain.LoadSeries | None = None,
 ) -> tuple[domain.ModelPlan, tuple[Field, ...]]:
     """Build a cited, placeable model from the prepared design and expanded wiring."""
     require(ledger.purpose == design.purpose, "wrong design purpose")
     detailed = isinstance(design, domain.DetailedDesignSpec)
     if detailed:
+        require(any(c.kind == "BTR" for c in components) == (design.features.storage is not None),
+                "supply BTR equipment exactly when storage is requested")
         components = study_components(design, components)
     else:
         require(tuple(c.kind for c in components) == ("PAN", "OND"), "supply PAN and OND in order")
@@ -434,7 +451,7 @@ def solve(
     equipment = _equipment(ledger, facts, components)
     modules = {e.model: ledger.cite(e.fact_id, "equipment") for e in equipment if e.kind == "module"}
     planes, derived = _bind_geometry(ledger, facts, design, fields, topology, modules)
-    plant = resolve_scene(design, fields, topology, components, ledger=ledger) if detailed else None
+    plant = resolve_scene(design, fields, topology, components, ledger=ledger, load=load) if detailed else None
     intent = _intent(design, facts, topology, weather_digest, mapped_wind, derived, plant)
     _bind_temperatures(design, modules, facts, derived, topology)
     wiring, lineage = _circuits(design, topology, facts, parent)

@@ -10,7 +10,8 @@ from .effects import resolve_effects
 from .electrical import _fields, _number
 from .ground import _check_edges, _fits
 from .roof import _Frame, _ring
-from .wiring import Circuit, checked_circuits, dome_faces, physical_inverters
+from .storage import battery_matches, resolve_storage
+from .wiring import Circuit, array_wiring, checked_circuits, dome_faces, physical_inverters
 
 
 def _native(point):
@@ -401,12 +402,53 @@ def _wired_design(design, circuits):
     resolved = []
     for array, circuit in zip(arrays, circuits, strict=True):
         topology = array.wiring.topology or domain.Topology(array.id, circuit.strings)
-        resolved.append(replace(array, wiring=replace(array.wiring, topology=topology)))
+        resolved.append(replace(array, wiring=array_wiring(array, topology)))
     return replace(design, wiring=replace(design.wiring, topology=None),
                    features=replace(design.features, subarrays=tuple(resolved)))
 
 
-def resolve_scene(design, fields, topology, components, *, ledger) -> domain.ResolvedPlant:
+def _sharing(arrays):
+    """Use the lowest logical ID in each connected set of inverter owners."""
+    owners = defaultdict(set)
+    for array in arrays:
+        for device in array.inverter_ids:
+            owners[device].add(array.native_id)
+    peers = {a.native_id: set().union(*(owners[key] for key in a.inverter_ids)) for a in arrays}
+    leaders = {}
+    for array in arrays:
+        key = array.native_id
+        if key not in leaders and len(peers[key]) > 1:
+            pending = [key]
+            while pending:
+                member = pending.pop()
+                if member not in leaders:
+                    leaders[member] = key
+                    pending.extend(peers[member])
+    return tuple(replace(a, power_sharing_id=leaders[a.native_id]) if a.native_id in leaders else a for a in arrays)
+
+
+def _storage(design, components, load, ledger):
+    spec = design.features.storage
+    if spec is None:
+        return None
+    batteries = sorted((c for c in components if c.kind == "BTR"), key=lambda c: c.model)
+    if ledger and spec.battery:
+        for doc in ledger.documents:
+            if doc.display_name.lower().endswith(".btr") and spec.battery.source_id in (doc.logical_id, doc.display_name):
+                spec = replace(spec, battery=domain.ComponentRef("BTR", doc.sha256))
+                break
+    choices = []
+    for index, battery in enumerate(batteries, 1):
+        name = "Battery.BTR" if len(batteries) == 1 else f"Battery_{index}.BTR"
+        if battery_matches(spec.battery, battery, name):
+            choices.append((battery, name))
+    require(len(choices) == 1, "missing or ambiguous BTR battery")
+    battery, name = choices[0]
+    return resolve_storage(spec, battery, load=load, battery_file=name, export_limit_kw=design.export_limit_kw)
+
+
+def resolve_scene(design, fields, topology, components, *, ledger=None,
+                  load: domain.LoadSeries | None = None) -> domain.ResolvedPlant:
     """Resolve all physical placements before asking the effects solver for circuit losses.
 
     Positions and obstacle vertices in the solved scene are native west/south/up.
@@ -432,4 +474,5 @@ def resolve_scene(design, fields, topology, components, *, ledger) -> domain.Res
     effects = resolve_effects(_wired_design(design, circuits), components=components,
                               topology=topology, inverters=devices)
     return domain.ResolvedPlant(features.mounts, tuple(_obstacles(design, fields, mounts)),
-                                _horizon(features.horizon), tuple(arrays), tuple(tables), tuple(bifacial), effects)
+                                _horizon(features.horizon), _sharing(arrays), tuple(tables), tuple(bifacial), effects,
+                                storage=_storage(design, components, load, ledger))

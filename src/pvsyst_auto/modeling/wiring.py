@@ -38,7 +38,7 @@ def _capacity(panel, limits, ports, requested):
     if limits.total_operating is not None:
         capacity = min(capacity, math.floor(limits.total_operating / operating))
     require(capacity > 0, "no string meets MPPT and converter current limits")
-    return parallel, capacity
+    return parallel, capacity, operating
 
 
 def _watts(module):
@@ -268,7 +268,7 @@ def _automatic(design, module, inverter, dome=None):
     panel = _module(module, {"cell_min_temperature": temperatures["min_cell_c"],
                              "cell_max_temperature": temperatures["max_cell_c"]})
     ports = inverter.mppt_count
-    parallel, capacity = _capacity(panel, limits, ports, wiring.strings_per_mppt)
+    parallel, capacity, operating = _capacity(panel, limits, ports, wiring.strings_per_mppt)
     max_devices = wiring.inverter_count
     if design.approved_capacity_kw is not None:
         allowed = int(Decimal(str(design.approved_capacity_kw)) // ac_rating(inverter))
@@ -281,7 +281,7 @@ def _automatic(design, module, inverter, dome=None):
         runs = _dome_runs(inventory, wiring, ports, parallel, capacity, max_devices, dome.wiring)
     strings = tuple(domain.StringAssignment(f"S{i}", plane, module.model, length, f"INV{device}", port)
                     for i, (device, port, length) in enumerate(runs, 1))
-    return domain.Topology("auto", strings)
+    return domain.Topology("auto", strings), parallel, Decimal(str(operating))
 
 
 def _provenance(design, topology, quantity):
@@ -318,7 +318,7 @@ def component_pool(components, module=None, inverter=None):
         if item is not None:
             require(item.kind == kind and (not components or item in components), f"conflicting {kind} identity")
     pool = components or tuple(c for c in (module, inverter) if c is not None)
-    require(all(c.kind in ("PAN", "OND") and c.model for c in pool), "supply identified PAN and OND components")
+    require(all(c.kind in ("PAN", "OND", "BTR") and c.model for c in pool), "supply identified PAN and OND components")
     require(len({(c.kind, c.model) for c in pool}) == len(pool), "duplicate component snapshot")
     return pool
 
@@ -393,6 +393,12 @@ def _group_strings(design, topology, panels):
     return groups
 
 
+def array_wiring(array, topology):
+    # A shared count describes the entire bank, even if a member only uses part of it.
+    count = array.wiring.inverter_count if array.inverter_group is None else None
+    return replace(array.wiring, topology=topology, inverter_count=count)
+
+
 def array_circuits(design, topology, components):
     """Recover ownership from typed connections, independently of component tuple order."""
     arrays = _arrays(design)
@@ -412,7 +418,7 @@ def array_circuits(design, topology, components):
         if a.wiring.topology:
             require(strings == a.wiring.topology.strings, f"changed subarray topology: {a.id}")
         else:
-            replace(a.wiring, topology=domain.Topology(a.id, strings))
+            array_wiring(a, domain.Topology(a.id, strings))
         inverter = _component(components, "OND", a.inverter)
         circuit = Circuit(a.id, a.plane_id, panels[a.id], inverter, strings, a.face, a.bifacial)
         require(a.total_quantity in (None, circuit.module_count), f"total_quantity mismatch for {a.id}")
@@ -477,7 +483,34 @@ def _balanced_faces(groups, target):
                  for front in (True, False))
 
 
+def _check_shared_owners(design, circuits):
+    """Recheck the group-wide counts and exclusive ports on externally supplied wiring."""
+    arrays = _arrays(design)
+    if not any(a.inverter_group is not None for a in arrays):
+        return
+    devices = defaultdict(set)
+    ports = {}
+    owners = {}
+    for array, circuit in zip(arrays, circuits, strict=True):
+        group = array.inverter_group
+        if group is not None:
+            require(design.wiring.topology is None and array.wiring.topology is None,
+                    "inverter_group requires automatic wiring")
+        for string in circuit.strings:
+            key = string.inverter_id
+            require(owners.setdefault(key, group) == group, f"conflicting inverter_group for {key}")
+            if group is not None:
+                devices[group].add(key)
+                port = key, string.mppt
+                require(ports.setdefault(port, array.id) == array.id, f"mixed subarrays on MPPT {port}")
+    for array in arrays:
+        if array.inverter_group is not None:
+            require(array.wiring.inverter_count in (None, len(devices[array.inverter_group])),
+                    f"{array.inverter_group}: shared inverter_count mismatch")
+
+
 def _connections(design, circuits):
+    _check_shared_owners(design, circuits)
     mounts = {m.plane_id: m for m in design.features.mounts}
     planes = {g.plane_id: g for g in design.geometry}
     ports = {}
@@ -530,28 +563,216 @@ def check_capacity(devices, components, approved):
             f"inverter capacity {total.normalize():f} kW exceeds approved_capacity_kw {approved:g} kW")
 
 
+@dataclass(frozen=True, slots=True)
+class _Batch:
+    """Strings from one array, one series length and one compatible orientation."""
+    strings: tuple[domain.StringAssignment, ...]
+    parallel: int
+    amps: Decimal
+    watts: Decimal
+
+
+def _member(design, array, pool, plane, mount):
+    panel = _component(pool, "PAN", array.module)
+    ond = _component(pool, "OND", array.inverter)
+    wiring = array.wiring
+    shared = array.inverter_group is not None
+    if shared:
+        require(wiring.topology is None, "inverter_group requires automatic subarray wiring")
+        if wiring.string_count or wiring.target_kwp or array.total_quantity:
+            wiring = replace(wiring, inverter_count=None)
+    local = domain.DirectDesignSpec(design.scope, design.family, design.purpose, geometry=(plane,),
+                                    wiring=wiring, total_quantity=array.total_quantity,
+                                    min_cell_c=design.min_cell_c, max_cell_c=design.max_cell_c)
+    if wiring.topology:
+        return local, ond, wiring.topology.strings, ()
+    require(design.purpose != "as_built", "supply installed topology for as_built")
+    dome = None if array.face else mount.dome
+    topology, parallel, amps = _automatic(local, panel, ond, dome)
+    strings = tuple(replace(s, string_id=f"{array.id}:{s.string_id}", inverter_id=f"{array.id}:{s.inverter_id}")
+                    for s in topology.strings)
+    if not shared:
+        return local, ond, strings, ()
+    faces = (strings,)
+    if dome and dome.wiring == "dual_mppt":
+        faces = dome_faces(Circuit(array.id, array.plane_id, panel, ond, strings), dome)
+    batches = []
+    for face in faces:
+        lengths = defaultdict(list)
+        for string in face:
+            lengths[string.module_count].append(string)
+        for length, runs in lengths.items():
+            batches.append(_Batch(tuple(runs), parallel, amps, _watts(panel) * length))
+    return local, ond, strings, batches
+
+
+def _port_options(loads, batch, remaining, limits):
+    """Try a full tracker first, then smaller groups if another device needs the headroom."""
+    ports, current, power = limits
+    seen = set()
+    for index in sorted(range(len(loads)), key=loads.__getitem__):
+        load = loads[index]
+        if load in seen or load[0] == ports:
+            continue
+        seen.add(load)
+        used, amps, watts = load
+        count = min(batch.parallel, remaining)
+        if current is not None:
+            count = min(count, int((current - amps) // batch.amps))
+        if power is not None:
+            count = min(count, int((power - watts) // batch.watts))
+        for size in range(count, 0, -1):
+            yield index, (used + 1, amps + size * batch.amps, watts + size * batch.watts), size
+
+
+def _pack(batches, devices, limits):
+    """Backtrack over independent ports, treating equally loaded inverters as interchangeable."""
+    loads = [(0, 0, 0)] * devices
+    slots = []
+    choices = []
+    pos = offset = 0
+    # Suffix lower bounds rule out splits that leave too few ports for later arrays.
+    minimum = [0] * (len(batches) + 1)
+    for i in reversed(range(len(batches))):
+        minimum[i] = minimum[i + 1] + math.ceil(len(batches[i].strings) / batches[i].parallel)
+    while pos < len(batches):
+        batch = batches[pos]
+        if len(choices) == len(slots):
+            remaining = len(batch.strings) - offset
+            needed = math.ceil(remaining / batch.parallel) + minimum[pos + 1]
+            if len(slots) + needed > devices * limits[0]:
+                choices.append(iter(()))
+            else:
+                choices.append(_port_options(loads, batch, remaining, limits))
+        option = next(choices[-1], None)
+        if option is None:
+            choices.pop()
+            if not slots:
+                return None
+            pos, offset, index, previous, _ = slots.pop()
+            loads[index] = previous
+            continue
+        index, new_load, size = option
+        slots.append((pos, offset, index, loads[index], size))
+        loads[index] = new_load
+        offset += size
+        if offset == len(batch.strings):
+            pos += 1
+            offset = 0
+    layout = [[] for _ in range(devices)]
+    for pos, start, index, _, size in slots:
+        layout[index].append(batches[pos].strings[start:start + size])
+    return layout
+
+
+def _spread(layout, extra):
+    """Split a feasible assignment to connect an explicit number of identical inverters."""
+    for groups in layout.copy():
+        while extra and (len(groups) > 1 or len(groups[0]) > 1):
+            strings = groups.pop()
+            if len(strings) > 1:
+                groups.append(strings[1:])
+            layout.append([strings[:1]])
+            extra -= 1
+    return extra
+
+
+def _assign_ports(group, layout, ports):
+    # Once the inverter count is fixed, use spare independent trackers before paralleling.
+    for index, groups in enumerate(layout, 1):
+        while len(groups) < ports:
+            largest = max(groups, key=len)
+            if len(largest) == 1:
+                break
+            groups.remove(largest)
+            split = len(largest) // 2
+            groups.extend((largest[:split], largest[split:]))
+        for port, strings in enumerate(groups, 1):
+            for string in strings:
+                yield string.string_id, replace(string, inverter_id=f"{group}:INV{index}", mppt=port)
+
+
+def _shared_layout(group, ond, batches, requested, approved):
+    ports = ond.mppt_count
+    total = _limits(ond, {}).total_operating
+    current = Decimal(str(total)) if total else None
+    converter = _fields(ond, converter=True)
+    # Only a declared DC input ceiling constrains array watts. PMaxOUT limits AC capacity.
+    dc_kw = _number(converter, "PMaxDC", "PMaxIN", optional=True)
+    require(dc_kw is None or dc_kw >= 0, "invalid converter DC power limit")
+    power = Decimal(str(dc_kw)) * 1000 if dc_kw else None
+    minimum = math.ceil(sum(math.ceil(len(b.strings) / b.parallel) for b in batches) / ports)
+    count = sum(len(b.strings) for b in batches)
+    for attr, limit in (("amps", current), ("watts", power)):
+        if limit is not None:
+            sizes = [getattr(b, attr) for b in batches]
+            capacity = int(limit // min(sizes))
+            require(max(sizes) <= limit, f"{group}: string exceeds converter {attr} limit")
+            demand = sum(len(b.strings) * getattr(b, attr) for b in batches)
+            minimum = max(minimum, math.ceil(demand / limit), math.ceil(count / capacity))
+    maximum = count if approved is None else min(count, int(Decimal(str(approved)) // ac_rating(ond)))
+    if requested is not None:
+        require(requested <= maximum, f"{group}: inverter_count exceeds string count or approved_capacity_kw")
+        maximum = requested
+    for devices in range(minimum, maximum + 1):
+        layout = _pack(batches, devices, (ports, current, power))
+        if layout is not None:
+            if requested:
+                _spread(layout, requested - devices)
+            return layout
+    raise ValueError(f"{group}: MPPT ports or converter current/power exceed inverter_count or approved_capacity_kw")
+
+
+def _shared_strings(design, groups, independent):
+    layouts = {}
+    flexible = []
+    for group, items in groups.items():
+        ond = items[0][0]
+        require(all(item[0].model == ond.model for item in items), f"{group}: shared arrays require the same OND")
+        counts = {count for _, _, count in items if count is not None}
+        require(len(counts) <= 1, f"{group}: conflicting shared inverter_count")
+        batches = [b for _, parts, _ in items for b in parts]
+        layout = _shared_layout(group, ond, batches, next(iter(counts), None), design.approved_capacity_kw)
+        layouts[group] = layout, ond.mppt_count
+        if not counts and design.wiring.inverter_count:
+            flexible.append((ac_rating(ond), group))
+    if groups and design.wiring.inverter_count:
+        extra = design.wiring.inverter_count - len(independent) - sum(len(layout) for layout, _ in layouts.values())
+        require(extra >= 0, "project inverter_count below required shared MPPT or converter capacity")
+        for _, group in sorted(flexible):
+            extra = _spread(layouts[group][0], extra)
+        require(not extra, "project inverter_count exceeds available strings or fixed group counts")
+    assigned = {}
+    for group, (layout, ports) in layouts.items():
+        assigned.update(_assign_ports(group, layout, ports))
+    return assigned
+
+
 def _expand_arrays(design, pool):
     planes = {g.plane_id: g for g in design.geometry}
     mounts = {m.plane_id: m for m in design.features.mounts}
-    strings, origins = [], []
+    members = []
+    groups = defaultdict(list)
+    independent = set()
     for a in _arrays(design):
-        panel = _component(pool, "PAN", a.module)
-        ond = _component(pool, "OND", a.inverter)
-        local = domain.DirectDesignSpec(design.scope, design.family, design.purpose, geometry=(planes[a.plane_id],),
-                                        wiring=a.wiring, total_quantity=a.total_quantity,
-                                        min_cell_c=design.min_cell_c, max_cell_c=design.max_cell_c)
-        topology = a.wiring.topology
-        if topology is None:
-            require(design.purpose != "as_built", "supply installed topology for as_built")
-            topology = _automatic(local, panel, ond, None if a.face else mounts[a.plane_id].dome)
-            strings.extend(replace(s, string_id=f"{a.id}:{s.string_id}", inverter_id=f"{a.id}:{s.inverter_id}")
-                           for s in topology.strings)
+        local, ond, strings, batches = _member(design, a, pool, planes[a.plane_id], mounts[a.plane_id])
+        members.append((a, local, strings))
+        if a.inverter_group is None:
+            independent.update(s.inverter_id for s in strings)
         else:
-            strings.extend(topology.strings)
+            groups[a.inverter_group].append((ond, batches, a.wiring.inverter_count))
+    assigned = _shared_strings(design, groups, independent)
+    strings, origins = [], []
+    for a, local, runs in members:
+        topology = a.wiring.topology or domain.Topology("auto", tuple(assigned.get(s.string_id, s) for s in runs))
+        strings.extend(topology.strings)
         quantity = sum(s.module_count for s in topology.strings)
         origins.extend(replace(p, parameter=f"subarrays.{a.id}.{p.parameter}")
                        for p in _provenance(local, topology, quantity))
-    return domain.Topology("subarrays", tuple(strings)), tuple(origins)
+    topology = domain.Topology("subarrays", tuple(strings))
+    if groups:
+        replace(design.wiring, topology=topology)
+    return topology, tuple(origins)
 
 
 def expand_wiring(
@@ -575,6 +796,6 @@ def expand_wiring(
     if topology is None:
         require(design.purpose != "as_built", "supply installed topology for as_built")
         mounts = design.features.mounts if isinstance(design, domain.DetailedDesignSpec) else ()
-        topology = _automatic(design, module, inverter, mounts[0].dome if mounts else None)
+        topology, _, _ = _automatic(design, module, inverter, mounts[0].dome if mounts else None)
     quantity = check_inventory(design, module, topology, components=pool)
     return topology, tuple(_provenance(design, topology, quantity))
