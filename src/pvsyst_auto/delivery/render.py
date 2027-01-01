@@ -45,7 +45,7 @@ _DISPATCH = {
 _SITING = {"roof_room": "屋顶机房", "roof_distributed": "屋顶分散布置", "downstairs_room": "楼下机房"}
 _METALS = {"copper": "铜", "aluminium": "铝"}
 _STRINGS = {
-    "string_id": "串号", "plane_id": "分区", "module_count": "块数", "inverter_id": "逆变器", "mppt": "MPPT",
+    "string_id": "串号", "zone": "分区", "module_count": "块数", "inverter_id": "逆变器", "mppt": "MPPT",
     "start_m": "起点 (m)", "end_m": "终点 (m)", "one_way_m": "单程长 m", "loop_m": "回路长 m",
     "cable_spec": "线缆规格", "voltage_drop_pct": "压降 %",
 }
@@ -233,29 +233,60 @@ def _routing_ranking(lines, comparison):
     lines.extend(("注：交直流线损已由 PVsyst 原生仿真直接计入净有效发电量，经济评估不重复扣减线损电量。", ""))
 
 
+def _routing_point(point):
+    if isinstance(point, (list, tuple)) and len(point) == 3 and all(type(v) in (int, float) for v in point):
+        return f"({point[0]:.2f}, {point[1]:.2f}, {point[2]:.2f})"
+    return point
+
+
+def _string_row(item):
+    zone = item.get("zone") if item.get("zone") is not None else item.get("plane_id")
+    return dict(item, zone=zone, start_m=_routing_point(item.get("start_m")), end_m=_routing_point(item.get("end_m")))
+
+
+def _tray_summary(lines, routing):
+    tray = routing.get("shared_tray") or {}
+    length = tray.get("shared_tray_m")
+    if length is None:
+        length = routing.get("shared_tray_m")
+    parts = []
+    if length is not None:
+        parts.append(f"共用桥架净长合计　{_markdown(length)} m")
+    if (riser := tray.get("vertical_riser_m")) is not None:
+        parts.append(f"竖井长度 {_markdown(riser)} m")
+    if (ratio := tray.get("tray_sharing_ratio")) is not None:
+        parts.append(f"桥架共用率 {ratio:.2%}")
+    if (circuits := tray.get("max_circuits_in_tray")) is not None:
+        parts.append(f"桥架内最大回路数 {_markdown(circuits)}")
+    if parts:
+        lines.extend(("，".join(parts), ""))
+
+
 def _routing(lines, views):
     comparison = views.get("routing_comparison") or {}
     if comparison.get("candidates"):
         _routing_ranking(lines, comparison)
-    for row in views["runs"]:
-        if "routing" not in row:
-            continue
+    routed = (row for row in views["runs"] if "routing" in row)
+    for index, row in enumerate(routed):
         routing = row["routing"]
         lines.extend((f"## 三维布点与走线 · {_markdown(row['name'])}", ""))
-        _routing_table(lines, "### 逐串 MPPT 接线表", _STRINGS, routing.get("string_schedule", ()))
+        strings = [_string_row(item) for item in routing.get("string_schedule", ())]
+        _routing_table(lines, "### 逐串 MPPT 接线表", _STRINGS, strings)
         segments = []
         for segment in routing.get("cable_segments", ()):
             material = segment.get("material")
             segments.append(dict(segment, material=_METALS.get(material, material)))
         _routing_table(lines, "### 分段线缆规格与共用桥架工程量", _SEGMENTS, segments)
-        if routing.get("shared_tray_m") is not None:
-            lines.extend((f"共用桥架净长合计　{_markdown(routing['shared_tray_m'])} m", ""))
+        _tray_summary(lines, routing)
         lines.extend(("### 路由搜索范围与待核实边界", ""))
         scope = routing.get("search_scope")
         if isinstance(scope, dict):
             scope = scope.get("summary") or "，".join(f"{key} {value}" for key, value in scope.items())
-        lines.extend((f"- 搜索范围　{_markdown(scope)}", f"- {ROUTING_SITE_CHECK}"))
-        lines.extend(f"- {_markdown(item)}" for item in routing.get("unverified_items", ()))
+        lines.append(f"- 搜索范围　{_markdown(scope)}")
+        checks = dict.fromkeys((ROUTING_SITE_CHECK, *routing.get("unverified_items", ())))
+        if index:
+            del checks[ROUTING_SITE_CHECK]
+        lines.extend(f"- {_markdown(item)}" for item in checks)
         lines.append("")
 
 

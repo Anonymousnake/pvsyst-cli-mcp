@@ -76,12 +76,22 @@ def _factors(terms):
     return sum(pv for *_, pv in energy), -sum(pv for *_, pv in opex)
 
 
+def _observations(item):
+    fields = ("grid_kwh", "year1_revenue_usd", "ac_ohmic_loss_kwh", "dc_ohmic_loss_pct")
+    values = {key: finite_number(item[key]) for key in fields if item.get(key) is not None}
+    require(values.get("year1_revenue_usd", 0) >= 0, "expected non-negative year1_revenue_usd")
+    require(values.get("ac_ohmic_loss_kwh", 0) >= 0 and 0 <= values.get("dc_ohmic_loss_pct", 0) <= 100,
+            "invalid ohmic loss observation")
+    return values
+
+
 def _candidate(item, model, origins):
     require(isinstance(item, Mapping), "expected a routing candidate")
     name, mode = item.get("name"), item.get("siting_mode")
     require(isinstance(name, str) and name.strip() and name.isprintable(), "missing or invalid candidate name")
     require(isinstance(mode, str) and mode in model["site_equip_install_usd_per_inverter"], "invalid siting_mode")
-    row = dict(name=name, siting_mode=mode)
+    row = dict(name=name, siting_mode=mode, **_observations(item))
+    row.update({key: item[key] for key in ("run_id", "site_ids") if key in item})
     for key in _QUANTITIES:
         row[key] = _nonnegative(item.get(key), key)
     for key, minimum in (("crossing_count", 0), ("inverter_count", 1)):
@@ -92,11 +102,6 @@ def _candidate(item, model, origins):
         if item.get(key) is not None:
             row[key] = _nonnegative(item[key], key)
             origins.append(_origin(f"candidates[{name}].{key}", item[key], True))
-    for key in ("grid_kwh", "year1_revenue_usd", "ac_ohmic_loss_kwh", "dc_ohmic_loss_pct"):
-        if item.get(key) is not None:
-            row[key] = finite_number(item[key])
-    require(row.get("ac_ohmic_loss_kwh", 0) >= 0 and 0 <= row.get("dc_ohmic_loss_pct", 0) <= 100,
-            "invalid ohmic loss observation")
     items = item.get("unverified_items", ())
     require(isinstance(items, (list, tuple)) and all(isinstance(s, str) and s.strip() for s in items),
             "expected a list of unverified items")

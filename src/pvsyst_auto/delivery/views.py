@@ -210,10 +210,16 @@ def _routing_disclosures(rows, comparison, provenance, unverified_items):
         provenance = tuple(dict.fromkeys((*provenance, *origins)))
         checks.extend(comparison.get("unverified_items", ()))
     routed = [row for row in rows if "routing" in row]
-    if routed and not comparison.get("unverified_items"):
-        checks.append(ROUTING_SITE_CHECK)
     for row in routed:
         checks.extend(f"{row['name']} · {item}" for item in row["routing"].get("unverified_items", ()))
+    if routed:
+        # The routing section shows the common check once, including when a candidate supplied it.
+        sites = (*routed, *(comparison.get("candidates") or ()))
+        common = {f"{site.get('name')} · {ROUTING_SITE_CHECK}" for site in sites}
+        common.add(ROUTING_SITE_CHECK)
+        checks = [item for item in checks if item not in common]
+        if not checks:
+            checks.append("候选位置与施工通道（详见路由搜索范围与待核实边界）")
     return provenance, list(dict.fromkeys(checks))
 
 

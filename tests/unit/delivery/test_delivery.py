@@ -12,7 +12,7 @@ from pvsyst_auto import domain
 from pvsyst_auto.delivery import build_views, render_csv, render_report
 from pvsyst_auto.delivery.archive import check_sizes
 from pvsyst_auto.delivery.manifest import RUN, check_names, documents
-from pvsyst_auto.delivery.views import _observations
+from pvsyst_auto.delivery.views import ROUTING_SITE_CHECK, _observations
 from pvsyst_auto.extensions.routing_lifecycle import evaluate_routing_lifecycle
 from tests.support.native_fixtures import detailed_field
 
@@ -74,12 +74,13 @@ class ReportTests(unittest.TestCase):
                     crossing_count=2, dc_one_way_m=100, ac_one_way_m=50, ac_ohmic_loss_kwh=7)
         model = dict(study_years=2, discount_rate=0.1, degradation=0.02, tariff_escalation=0.03,
                      opex_escalation=0.04, equipment_usd=500, site_annual_opex_usd_per_inverter={"roof_room": 80})
-        settled = dict(case, name="C", year1_revenue_usd=1100, useful_yield_kwh=9000)
+        settled = dict(case, name="C", year1_revenue_usd=1100, useful_yield_kwh=9000, run_id="r1", site_ids=["R"])
         highest = dict(case, name="D", year1_revenue_usd=0, useful_yield_kwh=12000)
         result = evaluate_routing_lifecycle([highest, case, settled], cost_model=model)
         self.assertIs(result["energy_loss_already_in_net_yield"], True)
         self.assertEqual((result["currency"], result["winner"]), ("USD", "C"))
         winner, row, last = result["candidates"]
+        self.assertEqual((winner["run_id"], winner["site_ids"]), ("r1", ["R"]))
         self.assertEqual([r["name"] for r in result["candidates"]], ["C", "A", "D"])
         energy = 1 / 1.1 + 0.98 * 1.03 / 1.1 ** 2
         opex = 160 * (1 / 1.1 + 1.04 / 1.1 ** 2)
@@ -100,7 +101,8 @@ class ReportTests(unittest.TestCase):
         prefix = "routing.cost_model.site_annual_opex_usd_per_inverter."
         self.assertEqual(kinds[prefix + "roof_room"], "user_assumption")
         self.assertEqual(kinds[prefix + "roof_distributed"], "system_default")
-        for bad in (dict(useful_yield_kwh=-1), dict(dc_one_way_m=float("nan")), dict(inverter_count=True)):
+        for bad in (dict(useful_yield_kwh=-1), dict(dc_one_way_m=float("nan")), dict(inverter_count=True),
+                    dict(year1_revenue_usd=-1)):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 evaluate_routing_lifecycle([dict(case, **bad)])
 
@@ -118,24 +120,28 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(sha256(plain.encode()).hexdigest(),
                          "3a96c74f0e7f28a00763d95018c4cedc688c78c7964afb0a3698d325287cf2c6")
         string = dict(string_id="S|1", plane_id="东", module_count=15, inverter_id="I1", mppt=2,
-                      start_m=[1, 2, 3], end_m=[11, 2, 3], one_way_m=10, loop_m=20,
+                      start_m=[1, 2, 3], end_m=(11, 2, 3), one_way_m=10, loop_m=20,
                       cable_spec="铜 6 mm²", voltage_drop_pct=0.4)
         cable = dict(kind="DC", material="copper", section_mm2=6, one_way_m=10, conductor_count=2, parallel_runs=1,
                      shared_tray_m=8, purchase_allowance_pct=5, purchase_m=21, cost_usd=42)
-        routing = dict(string_schedule=[string], cable_segments=[cable], search_scope="东区两处机房",
-                       unverified_items=["确认竖井净宽"])
+        tray = dict(shared_tray_m=8, vertical_riser_m=0, tray_sharing_ratio=0.625, max_circuits_in_tray=3)
+        routing = dict(string_schedule=[string, dict(string, string_id="S2", zone=0)], cable_segments=[cable],
+                       shared_tray=tray, search_scope="东区两处机房", unverified_items=[ROUTING_SITE_CHECK, "确认竖井净宽"])
         candidate = dict(name="东区", siting_mode="roof_room", useful_yield_kwh=1000, inverter_count=1,
                          cable_cost_usd=42, shared_tray_m=8, vertical_riser_m=0, crossing_count=0,
-                         dc_one_way_m=10, ac_one_way_m=0)
+                         dc_one_way_m=10, ac_one_way_m=0, unverified_items=routing["unverified_items"])
         comparison = evaluate_routing_lifecycle([candidate], cost_model=dict(discount_rate=0, degradation=0))
         self.assertIsNone(comparison["delta_vs_runner_up_usd"])
         runs = (dict(self.runs[0], routing=routing),)
         self.assertIn("东区 · 确认竖井净宽", build_views(runs=runs)["unverified_items"])
         report = render_report(build_views(runs=runs, routing_comparison=comparison))
+        self.assertEqual(report.count(ROUTING_SITE_CHECK), 1)
         for text in ("## 三维布点与全生命周期（USD）对比排序", "25年运维折现 USD", "净现值 USD",
                      "| 东区 | 屋顶机房 | 1,000 | 450 | 42 | 224 | 12 | 728 | 2,375 | 3,103 | 2,500 | -603 | 1 |",
                      "注：交直流线损已由 PVsyst 原生仿真直接计入净有效发电量，经济评估不重复扣减线损电量。",
                      "### 逐串 MPPT 接线表", r"| S\|1 | 东 | 15 | I1 | 2 |", "| 10 | 20 | 铜 6 mm² | 0.4 |",
+                     "| S2 | 0 | 15 | I1 | 2 | (1.00, 2.00, 3.00) | (11.00, 2.00, 3.00) |",
+                     "共用桥架净长合计　8 m，竖井长度 0 m，桥架共用率 62.50%，桥架内最大回路数 3",
                      "### 分段线缆规格与共用桥架工程量", "| DC | 铜 | 6 | 10 | 2 | 1 | 8 | 5 | 21 | 42 |",
                      "### 路由搜索范围与待核实边界", "东区两处机房", "确认竖井净宽"):
             self.assertIn(text, report)
