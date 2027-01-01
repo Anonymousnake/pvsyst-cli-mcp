@@ -458,7 +458,7 @@ def _simulation_detail(data, directory):
     """Read structured Admin records only for the workspace named by this command."""
     matched = False
     preferred = ""
-    component_detail = ""
+    component_details = []
     fallback_specific = ""
     fallback_err = ""
     fallback_warn = ""
@@ -478,14 +478,15 @@ def _simulation_detail(data, directory):
                 if component == "TSimulation":
                     preferred = detail
                     break
-                if component in ("TSimulationHandl", "PVsystCLI"):
-                    component_detail = component_detail or detail
+                if component in ("TSimulationHandl", "PVsystCLI") and detail and detail not in component_details:
+                    component_details.append(detail)
                 if any(clue in lowered for clue in clues):
                     fallback_specific = fallback_specific or detail
                 fallback_err = fallback_err or detail
             elif level == "Warn" and any(clue in lowered for clue in clues):
                 fallback_warn = fallback_warn or detail
-    return _sanitize_detail(preferred or component_detail or fallback_specific or fallback_err or fallback_warn)
+    joined = " ".join(component_details)
+    return _sanitize_detail(preferred or joined or fallback_specific or fallback_err or fallback_warn)
 
 
 def _transcript_detail(transcript: bytes) -> str:

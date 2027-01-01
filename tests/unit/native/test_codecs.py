@@ -176,14 +176,14 @@ class NativeProjectionTests(unittest.TestCase):
         storage, station, weather, load = _weak_fixture()
         grid = render_grid_storage_block(storage, station=station, weather=weather)
         self.assertTrue(any(line.strip() == "PVObject_GridUnavail=pvUnavail" for line in grid))
-        self.assertTrue(any(line.strip() == "Day_0101=+0+0+G8" + "+G8" * 21 for line in grid))
+        self.assertTrue(any(line.strip() == "Day_0101=+G8+G8+0" + "+0" * 21 for line in grid))
         body = [line.strip() for line in [*render_load_block(load, station, weather), *grid]]
         system = ["Flags=$10000040", *system_storage_fields(storage, "B.BTR")]
         verify_storage_readback(storage, body, system, 0x00080000)
         tampered = list(body)
         day = next(i for i in range(body.index("PVObject_GridUnavail=pvUnavail"), len(body)
                    ) if body[i].startswith("Day_0101="))
-        tampered[day] = tampered[day].replace("+0", "+G8", 1)
+        tampered[day] = tampered[day].replace("+G8", "+0", 1)
         with self.assertRaises(ValueError):
             verify_storage_readback(storage, tampered, system, 0x00080000)
         start, end = body.index("PVObject_GridUnavail=pvUnavail"), body.index("End of PVObject pvUnavail")
@@ -194,10 +194,13 @@ class NativeProjectionTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             data = (f"|Norm|PVsystCLI|CMD INPUT|run-simulation -w:{root} -p:A.PRJ\n"
-                    f"|Err|TGridStorage||Grid storage: The grid Unavailability profile is not well defined. {root}/x\n"
+                    "|Err|PVsystCLI|CMD OUTPUT|Simulation cannot be run.\n"
+                    f"|Err|PVsystCLI|CMD OUTPUT|Grid storage: The grid Unavailability profile is not well defined. {root}/x\n"
                     f"|Norm|PVsystCLI|CMD INPUT|run-simulation -w:{root}2 -p:A.PRJ\n"
                     "|Err|TSimulation||later").encode()
-            self.assertIn("Grid storage: The grid", _simulation_detail(data, root))
+            detail = _simulation_detail(data, root)
+            self.assertIn("Simulation cannot be run.", detail)
+            self.assertIn("Grid storage: The grid", detail)
             transcript = f"Simulation done in 1s\nGrid storage: The grid Unavailability profile is not well defined. {root}/x".encode()
             with self.assertRaisesRegex(ValueError, r"Grid storage:.*\[path\]") as error:
                 _check_exit("run-simulation", 0, transcript, root, 0)
