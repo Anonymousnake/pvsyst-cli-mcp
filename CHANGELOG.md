@@ -2,6 +2,15 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## [0.240.0]
+
+- **Online weather, local EPW/TMY3 and PVGIS far horizon**: `design.weather` now accepts local `.epw` and TMY3 `.csv` files (auto-populating site coordinates when omitted) as well as online providers (`pvgis_tmy`, `nasa_power`, `open_meteo`) fetched and cached under `.pvsyst/weather_cache/` during both `preview_only=true` and live runs. `design.horizon` adds `{"provider": "pvgis"}`, automatically setting `usehorizon=0` for `pvgis_tmy` whenever any external horizon is active.
+- **Single-pass official PVsyst PDF report**: Pass `pdf=true` (defaults to Chinese `zh`) or `pdf={"language": "zh"|"en", "pages": [...]}` on `pv_design`, `pv_compare` or `pv_run` to generate PVsystCLI's official PDF in the same simulation pass, seal it inside the study ZIP (`role="report"`), and export it read-only via `pv_export(format="pdf")`.
+- **Dual-engine PV+BESS storage and BOM**:
+  - *Native PVsyst grid storage*: Search `.BTR` files via `pv_catalog(kind="batteries")`, create/inspect `.BTR` via `pv_component(kind="BTR")` (or auto-synthesize default LFP from `energy_kwh`), configure `design.storage` (`self_consumption`, `peak_shaving`, `power_shift`, `weak_grid`) with embedded 8,760h `pvLoad`, and read back native storage SFI channels (`E_User`, `EFrGrid`, `EDirUse`, `EBatCh`, `EBatDis`, `SOC_End`, `CL_Chrg`, `CL_InvB`).
+  - *Post-dispatch BESS & BOM*: Default operations wire `bess` and `bom` extensions cleanly (`max_core_to_extensions = 0`). Evaluate AC TOU peak shaving, DC clipping recovery and multi-candidate screening sweeps (`screening=true, verified=false`) via `bess` on `pv_design`/`pv_compare`/`pv_run`/`pv_price` with zero relaunches, and inspect equipment counts plus 3D Manhattan cable routing via `pv_results(view="bom", routes=...)`.
+- **Full PAN/OND/BTR component modeling and shared-inverter PowerSharing**: `pv_component(action="create")` adds lazy Rust low-light (`rel_eff_200_pct`) and IEC 61853 (`iec61853_matrix`) single-diode calibration for `.PAN`, three-voltage efficiency curves (`VNomEff`/`ProfilPIOV1..3`) and thermal derating (`TPLim1`/`PLim1`/`TPLimAbs`/`PLimAbs`) for `.OND`, and full `.BTR` synthesis/inspection. `subarrays[].inverter_group` automatically packs multiple subarrays onto shared physical inverters (`PowerSharingInverterId`).
+
 ## [0.230.0]
 
 - **External 3D shading and far horizon**: `pv_design` and `pv_compare` now model external buildings, walls, trees and triangle meshes (`obstacles`), automatic roof parapets (`parapet_height_m`), explicit or DEM-derived far horizons (`horizon`), and optional partition electrical shading (`electrical_shading`).

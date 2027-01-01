@@ -16,16 +16,22 @@ from .schemas import InvalidObject, decode_object
 
 
 SERVER_INSTRUCTIONS = (
-    "先用 pv_catalog 查本机设备与气象（kind=sites），或用 pv_inspect 读取工作区文件。"
-    '未找到组件或逆变器型号时，若能联网，先搜索厂家官方规格书（datasheet），'
-    '提取铭牌电性能和尺寸，再用 pv_component(action="create") 创建 .PAN 或 .OND。'
+    "先用 pv_catalog 查本机设备（含 kind=batteries）与气象（kind=sites），或用 pv_inspect 读取工作区文件。"
+    '未找到组件、逆变器或电池型号时，若能联网，先搜索厂家官方规格书（datasheet），'
+    '提取铭牌电性能和尺寸，再用 pv_component(action="create") 创建 .PAN（支持 rel_eff_200_pct 低照度或 iec61853_matrix 矩阵校准）、'
+    '.OND（支持三电压效率曲线与高温降额）或 .BTR。'
     "无法联网或找不到官方规格书时，向用户索取规格书或铭牌参数，或与用户改选本机相近型号。"
-    "向用户说明自建模型中的拟合值和默认值，以及它与厂家官方 .PAN 或 .OND 的区别。"
+    "向用户说明自建模型中的拟合值和默认值，以及它与厂家官方 .PAN/.OND/.BTR 文件的区别。"
+    "气象输入支持本机 .MET/.CSV/.EPW/TMY3，也可直接传在线气象对象（pvgis_tmy/nasa_power/open_meteo，预览即联网拉取并缓存；"
+    '配置外部地平线或 horizon={"provider":"pvgis"} 时自动关闭 PVGIS 内置地平线避免重复扣减）。'
     "查勘场地朝向、屋面障碍物（可用 geometry.exclusions 避让或写入 obstacles 参与遮挡计算）及周边建筑、女儿墙、树木、山体遮挡时，"
     "优先以用户提供的现场照片/踏勘图片为主，公开卫星地图、街景或地形数据为辅（冲突时以现场照片为准）。"
-    "pv_design 已支持外部 3D 障碍物（obstacles：building/wall/tree/mesh）、屋面女儿墙（parapet_height_m）、远景地平线（horizon：points_deg 或 dem）、"
+    "pv_design 已支持外部 3D 障碍物（obstacles：building/wall/tree/mesh）、屋面女儿墙（parapet_height_m）、远景地平线（horizon：points_deg/dem/pvgis）、"
     "横竖排与间隙（orientation/spacing_x_m/spacing_y_m）、双面（bifacial）、平单轴逆跟踪（tracking）、东西人字架（dome）、"
-    "异构多子阵混装（subarrays）及细项物理损耗（albedo/u_const/u_wind/soiling/lid_loss/module_quality_loss/ac_wiring/transformers）。"
+    "异构多子阵混装与跨子阵共逆变器（subarrays + inverter_group）、细项物理损耗（albedo/u_const/u_wind/soiling/lid_loss/module_quality_loss/ac_wiring/transformers），"
+    "以及双引擎光储仿真：原生 PVsyst 交流母线光储（design.storage + load + .BTR 或默认 LFP）与后处理储能调度/直流限发回收/多容量初筛（bess 参数，pv_price 复用时序零重启）。"
+    "需要官方 PVsyst PDF 报告时在 pv_design/pv_compare/pv_run 传 pdf=true（默认中文 zh，也可指定 language 与 pages）在同一次仿真中直出，再由 pv_export(format=\"pdf\") 只读导出；"
+    '需要设备清单与线缆统计时调 pv_results(view="bom", routes=...)。'
     "若现场有显著周边或远景遮挡但尚未建模输入，必须在 unverified_items 中保留提示并告知发电量偏乐观。"
     "建模时注意 PVsyst 北半球正南为 azimuth_deg=0（东负西正），场址坐标为 ENU（米）；平屋面有倾角时应结合冬至日遮挡角显式给定合理行距 pitch_m。"
     "只补问计算仍缺少的物理参数。可采用明确的工程假设，直接调用 pv_design 或 pv_compare。"

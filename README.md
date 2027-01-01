@@ -2,9 +2,9 @@
 
 **English** · [简体中文](README.zh-CN.md) · [Migration from v0.109.0](docs/v2/migration-guide.md) · [MIT license](LICENSE)
 
-**V2 · 0.230.0 engineering contract**
+**V2 · 0.240.0 engineering contract**
 
-Design fixed-tilt, single-axis tracking, east-west dome ground arrays and conventional commercial and industrial roofs on Windows x64, including external 3D obstacles, roof parapets, far horizons, bifacial modules, heterogeneous multi-model subarrays and granular physical losses. The CLI and MCP server share 11 tools for finding local equipment, simulating options, pricing results (including IRR and LCOE) and exporting a study. The [contract](docs/v2/v2-contracts.md) defines the requests and the [capability ledger](docs/v2/capability-ledger.json) identifies their checks.
+Design fixed-tilt, single-axis tracking, east-west dome ground arrays, conventional commercial and industrial roofs and PV+BESS storage systems on Windows x64, with local EPW/TMY3 or online weather (PVGIS, NASA POWER, Open-Meteo), PVGIS/DEM far horizons, external 3D obstacles, roof parapets, bifacial modules, heterogeneous multi-model subarrays with shared-inverter PowerSharing, full PAN/OND/BTR component modeling, granular physical losses and single-pass official PVsyst PDF reports. The CLI and MCP server share 11 tools for finding local equipment, simulating options, evaluating pricing/BESS/BOM and exporting a study. The [contract](docs/v2/v2-contracts.md) defines the requests and the [capability ledger](docs/v2/capability-ledger.json) identifies their checks.
 
 ## Start in a project workspace
 
@@ -13,7 +13,7 @@ Use a tested Windows wheel and a licensed PVsyst 8 installation for native simul
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install ".\pvsyst_cli_mcp-0.230.0-cp310-abi3-win_amd64.whl[pdf]"
+python -m pip install ".\pvsyst_cli_mcp-0.240.0-cp310-abi3-win_amd64.whl[pdf]"
 ```
 
 Set `PVSYST_WORKSPACE` to a dedicated project directory or start in that directory. Launch `pvsyst-mcp` or `pvsyst-cli-mcp` from the same environment for MCP over stdio. Set `PVSYST_CLI` if the executable is outside the default installation. Internal study data belongs in `.pvsyst/studies/<study_id>/`. Use relative paths and new destination names for exports.
@@ -58,13 +58,13 @@ Use the returned `study_id` or `run_id` for results, pricing and export. For exa
 | `pv_status` | `status` | Check the local runtime and capabilities. No arguments. |
 | `pv_catalog` | `catalog` | Find components, sites, weather files, projects and variants. |
 | `pv_inspect` | `inspect` | Read a nonempty list of workspace paths. |
-| `pv_component` | `component` | Inspect a PAN or OND, or create one from nameplate data. |
-| `pv_design` | `design` | Simulate one design or revise a saved run using `base_run`. |
+| `pv_component` | `component` | Inspect a PAN, OND or BTR, or create one from nameplate data. |
+| `pv_design` | `design` | Simulate one design (with optional PDF/BESS) or revise via `base_run`. |
 | `pv_compare` | `compare` | Compare two or more named candidates with optional shared inputs. |
 | `pv_run` | `run` | Run a native project variant, a saved run or an artifact. |
-| `pv_results` | `results` | Read summary, monthly, hourly or diagnostic data. |
-| `pv_price` | `price` | Apply a rate and cost object or a JSON file to saved results. |
-| `pv_export` | `export` | Export Markdown, CSV, native files or ZIP. |
+| `pv_results` | `results` | Read summary, monthly, hourly, diagnostic or BOM data. |
+| `pv_price` | `price` | Apply pricing and/or BESS dispatch to saved results. |
+| `pv_export` | `export` | Export Markdown, CSV, PDF, native files or ZIP. |
 | `pv_verify` | `verify` | Check artifact integrity or recompute engineering results. |
 
 ## Engineering boundaries

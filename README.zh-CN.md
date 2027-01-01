@@ -2,9 +2,9 @@
 
 [English](README.md) · **简体中文** · [从 v0.109.0 迁移](docs/v2/migration-guide.md) · [MIT 许可证](LICENSE)
 
-**V2 · 0.230.0 工程契约**
+**V2 · 0.240.0 工程契约**
 
-面向 Windows x64 上的固定倾角、平单轴跟踪、东西人字架地面电站及常规工商业屋顶，支持外部 3D 遮挡与女儿墙、远景地平线、双面组件、异构多型号子阵及细项物理损耗建模。CLI 与 MCP 共用 11 个工具，可查本机设备、模拟方案、评估收益（含项目 IRR 与 LCOE）并交付项目。[接口契约](docs/v2/v2-contracts.md)列出参数，[能力台账](docs/v2/capability-ledger.json)列出对应验证。
+面向 Windows x64 上的固定倾角、平单轴跟踪、东西人字架地面电站、常规工商业屋顶及光储一体化系统，支持本机 EPW/TMY3 与在线气象源（PVGIS/NASA POWER/Open-Meteo）、PVGIS/DEM 远景地平线、外部 3D 遮挡与女儿墙、双面组件、异构多型号子阵与共逆变器 PowerSharing、PAN 弱光/IEC 61853 校准、OND 三电压/热降额与 BTR 电池建模、细项物理损耗以及同次仿真直出官方 PVsyst PDF 报告。CLI 与 MCP 共用 11 个工具，可查本机设备、模拟方案、评估收益/储能/BOM 并交付项目。[接口契约](docs/v2/v2-contracts.md)列出参数，[能力台账](docs/v2/capability-ledger.json)列出对应验证。
 
 ## 在项目工作区开始
 
@@ -13,7 +13,7 @@
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install ".\pvsyst_cli_mcp-0.230.0-cp310-abi3-win_amd64.whl[pdf]"
+python -m pip install ".\pvsyst_cli_mcp-0.240.0-cp310-abi3-win_amd64.whl[pdf]"
 ```
 
 将 `PVSYST_WORKSPACE` 设为独立项目目录，默认使用当前目录。MCP 客户端可从同一环境启动 `pvsyst-mcp` 或 `pvsyst-cli-mcp`，通过标准输入输出通信。若程序装在其他位置，可设置 `PVSYST_CLI`。研究数据保存在 `.pvsyst/studies/<study_id>/`。文件使用工作区相对路径，导出请选择新文件名。
@@ -58,13 +58,13 @@ pvsyst inspect --paths roof.dxf --paths wiring.csv
 | `pv_status` | `status` | 查看本机运行环境与能力，无参数。 |
 | `pv_catalog` | `catalog` | 查找设备、站点、气象文件、项目和变体。 |
 | `pv_inspect` | `inspect` | 读取工作区文件，路径列表不能为空。 |
-| `pv_component` | `component` | 检查 PAN 或 OND 文件，或根据铭牌数据新建。 |
-| `pv_design` | `design` | 模拟单方案，或用 `base_run` 修改已有方案。 |
+| `pv_component` | `component` | 检查 PAN、OND 或 BTR 文件，或根据铭牌数据新建。 |
+| `pv_design` | `design` | 模拟单方案（可选官方 PDF/储能调度），或用 `base_run` 修改。 |
 | `pv_compare` | `compare` | 比较至少两个具名候选方案，可共用基础参数。 |
 | `pv_run` | `run` | 运行原生项目变体、已有运行或交付文件。 |
-| `pv_results` | `results` | 读取摘要、逐月、逐时数据或诊断。 |
-| `pv_price` | `price` | 用费率与造价对象或 JSON 文件对已有结果重新计价。 |
-| `pv_export` | `export` | 导出 Markdown、CSV、原生文件或 ZIP 包。 |
+| `pv_results` | `results` | 读取摘要、逐月、逐时、诊断或 BOM 工程量数据。 |
+| `pv_price` | `price` | 用电价/造价和（或）储能调度对已有结果重新评估。 |
+| `pv_export` | `export` | 导出 Markdown、CSV、PDF、原生文件或 ZIP 包。 |
 | `pv_verify` | `verify` | 检查交付文件完整性或复算工程结果。 |
 
 ## 工程边界

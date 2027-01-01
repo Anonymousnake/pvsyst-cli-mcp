@@ -1,4 +1,4 @@
-# W2 interfaces for v0.230.0
+# W2 interfaces for v0.240.0
 
 ## Public requests and Python dispatch
 
@@ -55,7 +55,7 @@ native.codecs.decode_sfi_csv(data: bytes) -> tuple[tuple[str, ...], tuple[str, .
 native.pvobject.parse_pvobjects(data: bytes) -> tuple[PVObject, ...]
 ```
 
-Kinds: `PAN`, `OND`, `PRJ`, `VC0`, `SHD`, `SFI`. Preserve source digest, ordered
+Kinds: `PAN`, `OND`, `BTR`, `PRJ`, `VC0`, `SHD`, `SFI`. Preserve source digest, ordered
 `NativeField(path, key, raw)` occurrences and object boundaries. `PVObject` lives
 in `native.pvobject`. Never infer `mppt_count` from `terminals_per_mppt`, or operating
 current from short-circuit current. Absent optional summary values stay `None`.
