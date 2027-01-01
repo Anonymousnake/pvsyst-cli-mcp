@@ -177,6 +177,7 @@ class Candidate(Request):
     model_config = ConfigDict(json_schema_extra={"oneOf": [{"required": ["design"]}, {"required": ["run_id"]}]})
     name: Text
     design: DesignInput | None = None
+    routing: Values | None = None
     run_id: Identifier | None = Field(None, validate_default=True)
 
     @field_validator("run_id")

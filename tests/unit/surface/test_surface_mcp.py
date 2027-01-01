@@ -66,6 +66,7 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
                     obstacles=[], horizon={"enabled": False}, bifacial={"enabled": False},
                     subarrays=[{"id": "A", "plane_id": "plane-1", "target_kwp": 60}], storage={"battery": "BTR", "energy_kwh": 100})
         options = [{"name": f"south-{tilt}", "design": {"geometry": {"tilt_deg": tilt}}} for tilt in (10, 15)]
+        options[0]["routing"] = {"mode": "centralized"}
         plate = dict(model="M580", manufacturer="Example", pmax_w=580, voc_v=51.5, isc_a=14.1,
                      vmp_v=43.3, imp_a=13.4, length_m=2.278, width_m=1.134)
         origins = dict(facts=["weather.csv"], assumptions=["tilt 10°"], defaults=["mismatch 2%"])

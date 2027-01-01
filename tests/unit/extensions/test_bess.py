@@ -144,9 +144,10 @@ class ExtensionCompositionTests(unittest.TestCase):
     def test_only_explicit_maintenance_extensions_are_wired(self):
         self.assertIs(maintenance_extension("bess").BessInputs, PublicInputs)
         self.assertIs(maintenance_extension("bom").ElectricalBom, ElectricalBom)
+        self.assertTrue(callable(maintenance_extension("routing").plan_siting_candidate))
         provider = OfflineProvider()
         self.assertFalse(build_service(provider).extensions)
-        self.assertEqual(set(build_operations(provider=provider).service.extensions), {"bess", "bom"})
+        self.assertEqual(set(build_operations(provider=provider).service.extensions), {"bess", "bom", "routing"})
         enabled = build_service(provider, extensions=("bess", "bom"))
         self.assertEqual(set(enabled.extensions), {"bess", "bom"})
         with self.assertRaises(TypeError):
