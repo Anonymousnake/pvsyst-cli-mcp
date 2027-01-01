@@ -91,34 +91,37 @@ def _file_field(key: str) -> bool:
             or key in ("nomf", "pvmodule", "ginverter", "batteryfile"))
 
 
-def _reference_fields(data: bytes, role: str) -> Iterator[tuple[str, str]]:
+def _reference_fields(data: bytes, role: str) -> Iterator[tuple[str, str, str]]:
     hourly_load = False
     for line in native_text(data).splitlines():
-        key, sep, raw = line.partition("=")
-        key = key.strip().casefold()
+        field, sep, raw = line.partition("=")
+        field = field.strip()
+        key = field.casefold()
         if not sep:
             if key == "end of thourlyparams":
                 hourly_load = False
             continue
         value = raw.strip()
+        if key == "batteryfile" and not value and role in ("variant", "parent_variant"):
+            continue
         if key == "hourlyload" and value.casefold() == "thourlyparams" and role in ("variant", "parent_variant"):
             require(not hourly_load, "nested hourly load")
             hourly_load = True
         # The inline load records its source and hourly cadence here.
         if hourly_load and (key in ("filename", "pathname") or (key == "varaccfile" and value.casefold() == "hour")):
             continue
-        yield key, value
+        yield field, key, value
     require(not hourly_load, "unterminated hourly load")
 
 
-def _references(data: bytes, role: str) -> set[str]:
+def _references(data: bytes, role: str) -> dict[str, tuple[str, str]]:
     if role == "BTR":
-        return set()
+        return {}
     if role == "MET":
         data = data.partition(b"End of PVObject pvMeteo")[0]
         require(data.lstrip(b"\xef\xbb\xbf \n\r\t").startswith(b"PVObject_=pvMeteo"), "native MET required")
-    names = set()
-    for key, value in _reference_fields(data, role):
+    names = {}
+    for field, key, value in _reference_fields(data, role):
         if role == "MET" and key in ("nomfsource", "nomformat"):
             continue
         if key == "iamprofile" and value == "TCubicProfile":
@@ -130,17 +133,29 @@ def _references(data: bytes, role: str) -> set[str]:
         reference = _REFERENCE.search(value)
         if reference or _file_field(key):
             require(reference, "missing or unrecognized native file reference")
-            names.add(safe_name(value))
+            names.setdefault(safe_name(value), (value, field))
     return names
+
+
+def _reference_folder(name: str) -> str:
+    path = PurePosixPath(name)
+    extension = path.suffix[1:].upper()
+    if extension.startswith("V"):
+        return FOLDERS["variant"]
+    if extension == "SHD":
+        return FOLDERS["scene"]
+    return FOLDERS.get(extension, path.parent.as_posix() if len(path.parts) > 1 else "UserData")
 
 
 def check_inventory(plan: NativeExecutionPlan, inputs: Mapping[str, bytes]) -> None:
     require(materialization_digest(plan.dependencies) == plan.materialization_sha256,
             "materialization digest mismatch")
-    require(set(inputs) == {item.name for item in plan.dependencies}, "missing or unbound dependency")
     names = {}
     links = {}
     for item in plan.dependencies:
+        # Resolve references against available bytes before reporting any other inventory gaps.
+        if item.name not in inputs:
+            continue
         data = inputs[item.name]
         require(digest(data) == item.sha256, "stale native dependency")
         path = relative(item)
@@ -148,15 +163,18 @@ def check_inventory(plan: NativeExecutionPlan, inputs: Mapping[str, bytes]) -> N
         require(base not in names, "ambiguous native dependency basename")
         names[base] = names[safe_name(path)] = item
         links[item] = _references(data, item.role)
-    pending = [item for item in plan.dependencies if item.role != "transitive"]
+    pending = [item for item in links if item.role != "transitive"]
     seen = set()
     while pending:
         item = pending.pop()
         if item not in seen:
             seen.add(item)
-            for key in links[item]:
-                require(key in names, "unbound transitive dependency")
+            for key, (name, field) in links[item].items():
+                if key not in names:
+                    raise ValueError(f"unbound transitive dependency: {name} referenced by {item.name} ({field}); "
+                                     f"expected in {_reference_folder(name)}")
                 pending.append(names[key])
+    require(set(inputs) == {item.name for item in plan.dependencies}, "missing or unbound dependency")
     require(len(seen) == len(plan.dependencies), "unreachable transitive dependency")
     project, variant = one(plan, "PRJ"), one(plan, "variant")
     require(Path(project.name).stem.casefold() == Path(variant.name).stem.casefold(), "project/variant mismatch")

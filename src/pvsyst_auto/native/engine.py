@@ -15,7 +15,7 @@ from .cli import NativeBackend, PVsystCLI
 from .compiler import Compilation, _component_inputs, compile_field, verify_scene
 from .conversion import convert_station
 from .materialize import (
-    PDF_REPORT, RESULT, check_inventory, digest, guard_path, materialization_digest, many, one, read_regular,
+    FOLDERS, PDF_REPORT, RESULT, check_inventory, digest, guard_path, materialization_digest, many, one, read_regular,
     relative, safe_name,
 )
 from .outputs import emit_sfi
@@ -72,17 +72,50 @@ def check_observations(receipt, inputs, results, weather, origins):
             "missing or altered verification findings")
 
 
-def _workspace_file(root, name, *, folder=None):
+def _workspace_file(root, name, *, folder=None, source=None, field=None):
     safe_name(name)
     if folder:
         require(Path(name).name == name, "expected a native dependency filename")
         choices = {path for path in (root / folder / name, root / name) if path.is_file()}
     else:
         choices = {root / name} if (root / name).is_file() else set()
-    require(len(choices) == 1, f"missing or ambiguous file {name}")
+    if len(choices) != 1:
+        reason = "ambiguous" if choices else "missing"
+        message = f"{reason} native file {name}"
+        if source:
+            message += f" referenced by {source}"
+        if field:
+            message += f" ({field})"
+        if folder:
+            message += f" in {folder}"
+        raise ValueError(message)
     path = choices.pop()
     require(path.resolve().is_relative_to(root), "native path outside workspace")
     return path, read_regular(path, within=root)
+
+
+def _project_references(base, prj, project_rows, vc, body):
+    met = value(own_fields(single(project_rows, "pvProject")), "MeteoFileName")
+    yield "MET", met, prj.name, "pvProject.MeteoFileName"
+    yield "scene", prj.with_suffix(".SHD").name, prj.name, "<project>.SHD"
+    arrays = [own_fields(array) for array in blocks(body, "pvSubArray")]
+    for role, key in (("PAN", "PVModule"), ("OND", "GInverter")):
+        refs = sorted({value(array, key) for array in arrays})
+        require(refs, "project has no equipment reference")
+        for reference in refs:
+            yield role, reference, vc.name, f"pvSubArray.{key}"
+    system = own_fields(single(body, "pvSystem"))
+    batteries = [row.partition("=")[2].strip() for row in system
+                 if row.partition("=")[0].strip().casefold() == "batteryfile"]
+    require(len(batteries) <= 1, "ambiguous pvSystem.BatteryFile")
+    if batteries and batteries[0]:
+        yield "BTR", batteries[0], vc.name, "pvSystem.BatteryFile"
+    site = single(project_rows, "pvSite")
+    sit = next((row.partition("=")[2] for row in site if row.startswith("NomF=")), None)
+    if not sit:
+        candidates = list((base / FOLDERS["SIT"]).glob("*.SIT"))
+        sit = candidates[0].name if len(candidates) == 1 else Path(met).with_suffix(".SIT").name
+    yield "SIT", sit, prj.name, "pvSite.NomF"
 
 
 def _project_files(root, project, variant):
@@ -106,25 +139,12 @@ def _project_files(root, project, variant):
         require(len(matches) == 1, "select one project variant")
         vc = matches[0]
     saved = read_regular(vc, within=root)
-    body = lines(saved)
-    arrays = [own_fields(array) for array in blocks(body, "pvSubArray")]
-    names = [("MET", "Meteo", value(own_fields(single(lines(data), "pvProject")), "MeteoFileName")),
-             ("scene", "Shadings", prj.with_suffix(".SHD").name)]
-    for role, folder, key in (("PAN", "ComposPV/PVmodules", "PVModule"), ("OND", "ComposPV/Inverters", "GInverter")):
-        refs = sorted({value(array, key) for array in arrays})
-        require(refs, "project has no equipment reference")
-        names.extend((role, folder, reference) for reference in refs)
+    names = tuple(_project_references(base, prj, lines(data), vc, lines(saved)))
     assets = {"PRJ": (prj.name, data), "variant": (vc.name, saved)}
-    counts = Counter(role for role, _, _ in names)
-    for role, folder, name in names:
+    counts = Counter(role for role, *_ in names)
+    for role, name, source, field in names:
         key = role if counts[role] == 1 else f"{role}:{name}"
-        assets[key] = name, _workspace_file(base, name, folder=folder)[1]
-    site = single(lines(data), "pvSite")
-    sit = next((row.partition("=")[2] for row in site if row.startswith("NomF=")), None)
-    if not sit:
-        candidates = list((base / "Sites").glob("*.SIT"))
-        sit = candidates[0].name if len(candidates) == 1 else Path(assets["MET"][0]).with_suffix(".SIT").name
-    assets["SIT"] = sit, _workspace_file(base, sit, folder="Sites")[1]
+        assets[key] = name, _workspace_file(base, name, folder=FOLDERS[role], source=source, field=field)[1]
     return assets
 
 
@@ -187,6 +207,29 @@ def _axis(met, site):
     return start.year, int(start.timestamp()) - 60 * offset, int((end - start).total_seconds() / 3600) + 1
 
 
+def _optional_number(fields, key, default=None):
+    if any(row.partition("=")[0].strip() == key for row in fields):
+        return number(fields, key)
+    return default
+
+
+def _wiring_warnings(rows):
+    main = single(rows, "pvMainArray")
+    circuit = single(main, "pvCircuit")
+    header = own_fields(main)
+    arrays = [own_fields(array) for array in blocks(main, "pvSubArray")]
+    has_ac = any(_optional_number(fields, "ACWireLength", 0) > 0 for fields in (header, *arrays))
+    has_grid_wire = any(_optional_number(fields, key, 0) > 0
+                        for fields in (header, circuit, *arrays) for key in ("MVWireLength", "HVWireLength"))
+    if not has_ac and not has_grid_wire and "TransformerNode Start;" not in circuit:
+        yield "导入工程交流线缆长度 ACWireLength=0 且未配置变压器/中压线缆，仿真未计入交流线损，请核对逆变器至配电柜/并网点的实际走线与截面"
+    dc = [array for array in arrays if number(array, "RSCablagePC") > 0]
+    if any(_optional_number(array, "RSCablageCh") == 0 for array in dc):
+        yield "导入工程直流线损百分比 RSCablagePC>0 但等效电阻 RSCablageCh=0，原生实算直流线损将为 0%，请核对各子阵毫欧电阻值"
+    elif dc:
+        yield "导入工程直流线损按固定百分比/等效电阻建模，未按逐串实际走线复核，请结合现场桥架与回路长度确认"
+
+
 def _project_record(assets):
     rows = lines(assets["variant"][1])
     site = NativeFiles.inspect_site(assets["SIT"][1])
@@ -194,8 +237,10 @@ def _project_record(assets):
     component_assets = [(role, name, data) for role in ("PAN", "OND")
                         for name, data in _role_assets(assets, role)]
     topology, devices = _native_strings(rows, component_assets)
-    components = tuple({"kind": "module" if role == "PAN" else "inverter", "model": value(lines(data), "Model"),
-                        "file": name} for role, name, data in component_assets)
+    component_assets.extend(("BTR", name, data) for name, data in _role_assets(assets, "BTR"))
+    kinds = {"PAN": "module", "OND": "inverter", "BTR": "battery"}
+    components = tuple({"kind": kinds[role], "model": value(lines(data), "Model"), "file": name}
+                       for role, name, data in component_assets)
     per_plane = Counter()
     for string in topology.strings:
         per_plane[string.plane_id] += string.module_count
@@ -214,6 +259,7 @@ def _project_record(assets):
                   inverter=devices[0].model, components=components, geometry=planes,
                   total_quantity=sum(per_plane.values()), export_limit_kw=limit,
                   unverified_items=["Native project has no additional export limit"] if limit is None else [])
+    record["unverified_items"].extend(_wiring_warnings(rows))
     return record, topology, devices, start, duration
 
 
@@ -252,12 +298,17 @@ def _project_model(assets, record, topology, devices):
     ledger = domain.EvidenceLedger((source,), tuple(facts), "design", scope, tuple(f.fact_id for f in facts), clear)
     spec = domain.ProjectSpec(ledger, "fixed_ground", intent, tuple(planes), tuple(equipment),
                               domain.ProposedWiring(topology), None, clear)
-    first = blocks(lines(assets["variant"][1]), "pvSubArray")[0]
+    rows = lines(assets["variant"][1])
+    first = blocks(rows, "pvSubArray")[0]
     losses = tuple(domain.Loss(kind, float(number(first, key) / 100))
                    for kind, key in (("dc_wiring", "RSCablagePC"), ("mismatch", "PMismMPP")))
     findings = (domain.Finding("pass", scope, ("quantity",), "Native circuit inventory"),)
-    return domain.ModelPlan(spec, devices, losses, ("E_Grid", "EOutInv", "EArray", "IL_Imax", "IL_Pmax", "GlobInc"),
-                            findings, clear)
+    required = ("E_Grid", "EOutInv", "EArray", "IL_Imax", "IL_Pmax", "GlobInc")
+    if any(row.endswith("=pvGridStorage") for row in rows):
+        required += ("EBatCh", "EBatDis", "SOC_End", "CL_Chrg", "CL_InvB")
+    if any(row.endswith("=pvLoad") for row in rows):
+        required += ("E_User", "EFrGrid", "EDirUse")
+    return domain.ModelPlan(spec, devices, losses, required, findings, clear)
 
 
 @dataclass(frozen=True)
