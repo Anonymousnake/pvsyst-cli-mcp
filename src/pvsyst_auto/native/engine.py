@@ -218,12 +218,13 @@ def _wiring_warnings(rows):
     circuit = single(main, "pvCircuit")
     header = own_fields(main)
     arrays = [own_fields(array) for array in blocks(main, "pvSubArray")]
-    has_ac = any(_optional_number(fields, "ACWireLength", 0) > 0 for fields in (header, *arrays))
+    has_ac = ("CableDefinition=Start" in circuit
+              or any(_optional_number(fields, "ACWireLength", 0) > 0 for fields in (header, *arrays)))
     has_grid_wire = any(_optional_number(fields, key, 0) > 0
                         for fields in (header, circuit, *arrays) for key in ("MVWireLength", "HVWireLength"))
     if not has_ac and not has_grid_wire and "TransformerNode Start;" not in circuit:
         yield "导入工程交流线缆长度 ACWireLength=0 且未配置变压器/中压线缆，仿真未计入交流线损，请核对逆变器至配电柜/并网点的实际走线与截面"
-    dc = [array for array in arrays if number(array, "RSCablagePC") > 0]
+    dc = [array for array in arrays if _optional_number(array, "RSCablagePC", 0) > 0]
     if any(_optional_number(array, "RSCablageCh") == 0 for array in dc):
         yield "导入工程直流线损百分比 RSCablagePC>0 但等效电阻 RSCablageCh=0，原生实算直流线损将为 0%，请核对各子阵毫欧电阻值"
     elif dc:

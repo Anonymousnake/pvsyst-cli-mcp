@@ -150,12 +150,10 @@ def _reference_folder(name: str) -> str:
 def check_inventory(plan: NativeExecutionPlan, inputs: Mapping[str, bytes]) -> None:
     require(materialization_digest(plan.dependencies) == plan.materialization_sha256,
             "materialization digest mismatch")
+    require(set(inputs) == {item.name for item in plan.dependencies}, "missing or unbound dependency")
     names = {}
     links = {}
     for item in plan.dependencies:
-        # Resolve references against available bytes before reporting any other inventory gaps.
-        if item.name not in inputs:
-            continue
         data = inputs[item.name]
         require(digest(data) == item.sha256, "stale native dependency")
         path = relative(item)
@@ -163,7 +161,7 @@ def check_inventory(plan: NativeExecutionPlan, inputs: Mapping[str, bytes]) -> N
         require(base not in names, "ambiguous native dependency basename")
         names[base] = names[safe_name(path)] = item
         links[item] = _references(data, item.role)
-    pending = [item for item in links if item.role != "transitive"]
+    pending = [item for item in plan.dependencies if item.role != "transitive"]
     seen = set()
     while pending:
         item = pending.pop()
@@ -174,7 +172,6 @@ def check_inventory(plan: NativeExecutionPlan, inputs: Mapping[str, bytes]) -> N
                     raise ValueError(f"unbound transitive dependency: {name} referenced by {item.name} ({field}); "
                                      f"expected in {_reference_folder(name)}")
                 pending.append(names[key])
-    require(set(inputs) == {item.name for item in plan.dependencies}, "missing or unbound dependency")
     require(len(seen) == len(plan.dependencies), "unreachable transitive dependency")
     project, variant = one(plan, "PRJ"), one(plan, "variant")
     require(Path(project.name).stem.casefold() == Path(variant.name).stem.casefold(), "project/variant mismatch")
