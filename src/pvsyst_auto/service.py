@@ -933,6 +933,19 @@ def _pdf_origin(pdf, explicit):
                                   "user_input" if explicit else "default_pdf_language")
 
 
+def _wiring_notices(packet):
+    design = packet.design
+    features = design.features if isinstance(design, domain.DetailedDesignSpec) else None
+    notices = []
+    if features is None or (features.losses.ac_wiring is None and features.losses.transformers is None):
+        notices.append("交流线缆 ACWireLength=0 且未配置交流线缆或变压器损耗，结果未计入交流线损；"
+                       "如有逆变器至配电柜/并网点实际走线与截面，请通过 losses.ac_wiring 补充")
+    if design.wiring_loss is None or design.wiring_loss > 0:
+        notices.append("直流线损按固定百分比假设（RSCablageCh 由 STC 电阻换算）建模，未按逐串实际走线回算；"
+                       "请结合组串端点、桥架、竖井与直流正负极回路长度核对")
+    return tuple(notices)
+
+
 class StudyService:
     def __init__(self, provider: NativeProvider, sessions, *, extensions=None):
         self.provider = provider
@@ -1043,9 +1056,10 @@ class StudyService:
         pdf_origin = _pdf_origin(pdf_spec, isinstance(pdf, dict) and "language" in pdf)
         if pdf_origin is not None:
             origins.append(pdf_origin)
+        unverified = tuple(dict.fromkeys((*packet.unverified_items, *_wiring_notices(packet))))
         meta = dict(study_id=study, name=candidate or study, design=restored, base_run=base_run,
                     objective=objective, reference=reference, spec=json.loads(domain.canonical_bytes(spec)),
-                    warnings=list(packet.warnings), **_ledger(origins, packet.unverified_items))
+                    warnings=list(packet.warnings), **_ledger(origins, unverified))
         if missing := _missing_wiring(packet.design):
             return dict(status="needs_input", missing_inputs=missing, **_combined([meta]))
         try:
@@ -1056,7 +1070,7 @@ class StudyService:
         merged_origins = list(origins)
         if pdf_origin is not None:
             merged_origins.append(pdf_origin)
-        meta.update(_ledger(merged_origins, packet.unverified_items))
+        meta.update(_ledger(merged_origins, unverified))
         meta.update(self.files.ratings(model, **verify.component_inputs(packet, documents)))
         meta.update(module_count=model.spec.intent.module_count, inverter_count=len(model.inverters),
                     string_count=len(model.spec.wiring.topology.strings))
@@ -1217,7 +1231,10 @@ class StudyService:
             rows = []
             for run in runs:
                 summary = dict(bom_ext.summarize_bom(run.receipt.execution.model, routes=routes))
-                risks = summary.pop("unverified_items", ())
+                risks = list(summary.pop("unverified_items", ()))
+                if routes:
+                    risks.append('pv_results(view="bom", routes=...) 仅按给定单程路径统计工程量，'
+                                 "不会自动回写或重算已运行仿真的交直流原生线损；如需按实线长计损请更新 losses 后重算并避免重复扣损")
                 row = _summary(run.metadata)
                 row.update(bom=summary, **_ledger(_origins(row),
                                                  dict.fromkeys((*row.get("unverified_items", ()), *risks))))

@@ -2,6 +2,14 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## [0.241.0]
+
+- **Imported PV+BESS (`pv_run`) battery binding & actionable dependency errors**: `pv_run` now resolves `pvSystem.BatteryFile` from `ComposPV/Batteries/`, binds the `.BTR` dependency and `battery` equipment on imported PV+BESS projects, and automatically requests hourly storage/load SFI channels (`EBatCh`, `EBatDis`, `SOC_End`, `CL_Chrg`, `CL_InvB`, `E_User`, `EFrGrid`, `EDirUse`) when `pvGridStorage`/`pvLoad` are present. Missing/unbound dependency errors now cite the referring native file, field name, target filename, and expected PVsyst directory.
+- **DC ohmic wiring resistance (`RSCablageCh`) in mΩ**: Compiled `.VC0` subarrays now compute `RSCablageCh` in milliohms (`mΩ`) from each subarray's `NModSerie`, `NStringCh`, `.PAN` STC `Vmp`/`Imp`, and `losses.wiring_loss` (replacing the previous hardcoded `0.000` placeholder), verified by `saved_model()` readback so native PVsyst simulations compute real DC ohmic cable losses instead of `0.00%`.
+- **Zero-export self-consumption `PR` & `specific_yield`**: Diagnostics, views, handover manifests, and reports now compute `useful_yield_kwh` aligned with PVsyst 8.1.7 (`E_Grid + E_User - EFrGrid` / `E_Grid + EDirUse + EBatDis - CL_InvB`) when load/storage channels are present, while preserving net export `grid_kwh`. Zero-export PV+BESS runs no longer report `PR = 0` / `specific_yield = 0` or trigger false `PR_OUT_OF_RANGE` findings.
+- **`weak_grid` unavailability profile & native CLI diagnostics**: `design.storage` (`strategy="weak_grid"`) now requires non-empty `unavailability_periods` in preflight, compiles the native PVsyst 8.1.7 `PVObject_GridUnavail=pvUnavail` hourly snapshot inside `pvGridStorage`, and verifies it on readback. Native CLI failure handling now preserves full single-run Admin log and stdout diagnostic lines (such as `Grid storage: ...`) without path/hash leaks.
+- **Pre-simulation cable routing guidance & loss disclosures**: MCP instructions and `pv_design`/`pv_compare`/`pv_run`/`pv_results(view="bom")` `unverified_items` now proactively prompt pre-simulation routing checks (inverter/PCS/switchboard/tray/shaft layout, conductor multiplicity, and avoiding double-counted losses) and explicitly flag `ACWireLength=0`, fixed-percentage DC loss assumptions, and BOM routes not fed back into simulation.
+
 ## [0.240.0]
 
 - **Online weather, local EPW/TMY3 and PVGIS far horizon**: `design.weather` now accepts local `.epw` and TMY3 `.csv` files (auto-populating site coordinates when omitted) as well as online providers (`pvgis_tmy`, `nasa_power`, `open_meteo`) fetched and cached under `.pvsyst/weather_cache/` during both `preview_only=true` and live runs. `design.horizon` adds `{"provider": "pvgis"}`, automatically setting `usehorizon=0` for `pvgis_tmy` whenever any external horizon is active.
