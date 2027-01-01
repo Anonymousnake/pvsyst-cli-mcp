@@ -2,11 +2,13 @@
 
 from collections import UserString
 from dataclasses import FrozenInstanceError, replace
+from io import StringIO
 import math
 import unittest
 from unittest.mock import patch
 
 from pvsyst_auto import domain
+from pvsyst_auto.extensions import routing_sizing as routing
 from pvsyst_auto.extensions.bom import CableRun, ElectricalBom, RouteSegment, summarize_bom
 
 
@@ -163,3 +165,76 @@ class ElectricalBomTests(unittest.TestCase):
         for segments in cases:
             with self.subTest(segments=segments), self.assertRaises(ValueError):
                 ElectricalBom(self.plan, segments)
+
+
+class RoutingSizingTests(unittest.TestCase):
+    def test_mppt_counts_and_serpentine_zone_purity(self):
+        csv = "逆变器,MPPT,子阵,坡向编号,每串块数,并联路数,组件数\n1,1,1,1,3,2,6\n1,2,2,2,6,1,6"
+        with patch("pathlib.Path.open", return_value=StringIO(csv)):
+            rows = routing.load_mppt_schedule("MPPT.csv")
+        modules = [dict(id=i, zone="AB"[i // 6], center_m=(i % 3, i // 3, 0), pmax_wp=420)
+                   for i in reversed(range(12))]
+        strings = routing.cluster_modules_to_strings(modules, rows)
+        self.assertEqual([(s["mppt"], s["zone"], s["module_ids"]) for s in strings],
+                         [(1, "A", (0, 1, 2)), (1, "A", (5, 4, 3)), (2, "B", (6, 7, 8, 11, 10, 9))])
+        self.assertEqual(strings[2]["intra_string_jumper_m"], 5)
+        with self.assertRaisesRegex(ValueError, "orientations"):
+            routing.cluster_modules_to_strings(modules, [rows[0], dict(rows[1], mppt=1)])
+        with self.assertRaisesRegex(ValueError, "module_count"):
+            routing.load_mppt_schedule([dict(rows[0], module_count=5)])
+
+    def test_siting_reserves_the_only_near_slot_for_the_larger_saving(self):
+        strings = [dict(inverter_id="A", home_run_start_m=(4, 0, 0)),
+                   dict(inverter_id="B", first_module_m=(0, 0, 0), last_module_m=(1, 0, 0))]
+        sites = [dict(id="near", point_m=(2, 0, 0), max_inverters=1), dict(id="hub", point_m=(8, 0, 0))]
+        sites.extend({"id": key, "point_m": (4, 0, 0), key: False}
+                     for key in ("accessible", "ventilated", "maintenance_clearance_ok"))
+
+        def place(candidates, mode, pcc=5):
+            return routing.select_inverter_positions(
+                strings, candidates, inverter_ids=("A", "B"), mode=mode, pcc_point_m=(pcc, 0, 0),
+                route_distance_fn=lambda a, b: 2 * abs(a[0] - b[0]),
+            )
+
+        central = place(sites, "centralized")
+        distributed = place(sites, "distributed")
+        self.assertEqual([p["site_id"] for p in central.values()], ["hub", "hub"])
+        self.assertEqual([p["site_id"] for p in distributed.values()], ["hub", "near"])
+        self.assertEqual(distributed["B"]["dc_route_estimate_m"], 2)
+        self.assertEqual(distributed["B"]["ac_route_estimate_m"], 6)
+        self.assertEqual(strings[1]["home_run_start_m"], (1, 0, 0))
+        self.assertEqual(place(sites, "distributed", pcc=8)["B"]["site_id"], "hub")
+        with self.assertRaisesRegex(ValueError, "capacity"):
+            place(sites[:1], "distributed")
+
+    def test_sizing_electrical_limits_purchase_metres_and_loss_cost(self):
+        pv = dict(kind="dc", design_current_a=13, system_voltage_v=700)
+        dc = routing.size_circuit_cable(**pv, one_way_m=100)
+        self.assertEqual((dc["loop_m"], dc["purchase_m"], dc["resistance_mohm"]), (200, 216, 750))
+        self.assertAlmostEqual(dc["estimated_lifetime_loss_usd"], 13**2 * 0.75 * 0.45 * 1300 / 1000 * 0.1 * 10.5)
+        self.assertLessEqual(dc["voltage_drop_pct"], 2)
+        self.assertGreater(dc["section_mm2"], routing.size_circuit_cable(**pv, one_way_m=20)["section_mm2"])
+        economic = routing.size_circuit_cable(**pv, one_way_m=100, energy_price_usd_kwh=0.5)
+        self.assertGreater(economic["section_mm2"], dc["section_mm2"])
+        ac = routing.size_circuit_cable(kind="ac", one_way_m=100, design_current_a=350, system_voltage_v=400)
+        self.assertEqual((ac["parallel_runs"], ac["cores"], ac["purchase_m"], ac["total_core_m"]), (2, 4, 216, 864))
+        self.assertLess(ac["derated_ampacity_a"], 350 * 1.25)
+        self.assertGreaterEqual(ac["derated_ampacity_a"] * 2, 350 * 1.25)
+        self.assertAlmostEqual(ac["voltage_drop_pct"], math.sqrt(3) * 350 * 0.0215 * 100 / 240 / 400 * 100)
+        self.assertAlmostEqual(ac["power_loss_w"], 3 * 350**2 * 0.0215 * 100 / 240)
+        with self.assertRaises(ValueError):
+            routing.size_circuit_cable(**pv, one_way_m=100, max_vdrop_pct=0.01)
+
+    def test_native_single_deduction_uniform_and_unequal_routes(self):
+        def mapped(length):
+            strings = [dict(subarray_id=1, module_count=20, **routing.size_circuit_cable(
+                kind="dc", one_way_m=m, design_current_a=10, system_voltage_v=700)) for m in (20, length)]
+            ac = dict(inverter_id="A", one_way_m=length, material="copper", section_mm2=120, parallel_runs=2)
+            return routing.aggregate_native_wiring(strings, [ac], pan_vmp_v=35, pan_imp_a=10)
+
+        short, long = mapped(20), mapped(60)
+        self.assertTrue(long["single_deduction_verified"])
+        self.assertEqual(short["dc_by_subarray_mohm"][1], (112.5, round(112.5 / 35000, 6)))
+        self.assertEqual(long["dc_by_subarray_mohm"][1], ((225 + 675) / 4, round(225 / 35000, 6)))
+        self.assertEqual([r["ac_by_inverter"][0]["length_m"] for r in (short, long)], [20, 60])
+        self.assertEqual(long["ac_by_inverter"][0]["parallel_runs"], 2)
