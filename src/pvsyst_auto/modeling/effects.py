@@ -288,7 +288,7 @@ def _storage_variables(storage):
 def required_variables(plant, *, mapped_wind, export_limit_kw) -> tuple[domain.Variable, ...]:
     storage = getattr(plant, "storage", None)
     variables = ["E_Grid", "EOutInv", "EArray", "IL_Imax", "IL_Pmax", "GlobInc"]
-    if export_limit_kw is not None or getattr(storage, "grid_limit_kw", None) is not None:
+    if storage is None and export_limit_kw is not None:
         variables.append("EGrdLim")
     if mapped_wind:
         variables.append("WindVel")
