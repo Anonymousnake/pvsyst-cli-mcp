@@ -161,12 +161,12 @@ class DecisionCase(unittest.TestCase):
         return domain.EvidenceLedger((source,), facts, "design", "site", tuple(item.fact_id for item in facts), CLEAR)
 
     @staticmethod
-    def receipt(execution, launch, grid, loss=(0, 0, 0)):
+    def receipt(execution, launch, grid, loss=(0, 0, 0), **channels):
         model = execution.model
         output = execution.output
         stamps = tuple(output.start_utc + index * output.cadence_seconds for index in range(output.interval_count))
         values = {"E_Grid": grid, "EArray": (5, 5, 5), "IL_Imax": loss, "IL_Pmax": loss, "EGrdLim": (1, 1, 1),
-                  "GlobInc": (500, 250, 250), "EOutInv": (4, 4, 4)}
+                  "GlobInc": (500, 250, 250), "EOutInv": (4, 4, 4), **channels}
         series = tuple(domain.IntervalSeries(name, "W/m2" if name == "GlobInc" else "kWh", stamps, values[name])
                        for name in output.required_variables)
         losses = tuple(domain.LossObservation(name, sum(loss), 15) for name in output.loss_channels)
@@ -438,10 +438,25 @@ class QuickEstimateTests(DecisionCase):
         execution = replace(self.first, output=replace(self.first.output, required_variables=keys))
         result = summarize_diagnostics(self.receipt(execution, "run", (4, 1, 3)), dc_kwp=10)
         self.assertEqual(result["monthly_kwh"], [5, 3] + [0] * 10)
+        self.assertEqual(result["useful_yield_kwh"], result["grid_kwh"])
         self.assertEqual((result["grid_kwh"], result["specific_yield"], result["pr"]), (8, 0.8, 0.8))
         self.assertEqual((result["clipping_kwh"], result["current_limit_kwh"], result["curtailment_kwh"],
                           result["inverter_loss_kwh"]), (0, 0, 3, 3))
         self.assertNotIn(WEATHER, json.dumps(result, allow_nan=False))
+
+    def test_zero_export_uses_energy_supplied_to_load_for_pr(self):
+        # Reproduce the reference energy and irradiation with constant hourly samples.
+        hours = 2000
+        values = dict(GlobInc=748.05, E_User=45, EFrGrid=5.55395, EDirUse=30, EBatDis=10, CL_InvB=0.55395)
+        output = replace(self.first.output, required_variables=("E_Grid", *values), interval_count=hours)
+        run = self.receipt(replace(self.first, output=output), "storage", (0,) * hours,
+                           **{key: (value,) * hours for key, value in values.items()})
+        result = summarize_diagnostics(run, dc_kwp=62.64)
+        self.assertEqual((result["grid_kwh"], result["monthly_kwh"]), (0, [0] * 12))
+        self.assertEqual(result["useful_yield_kwh"], 78892.1)
+        self.assertEqual(result["specific_yield"], 78892.1 / 62.64)
+        self.assertEqual(result["pr"], 78892.1 / 62.64 / 1496.1)
+        self.assertNotIn("PR_OUT_OF_RANGE", [item["code"] for item in result["findings"]])
 
     def test_irradiance_loss_units_and_ac_balance_gate(self):
         run = self.bindings[0].receipt

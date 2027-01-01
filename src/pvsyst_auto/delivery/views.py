@@ -10,7 +10,7 @@ from .. import domain
 
 _DIGEST = re.compile("[0-9a-fA-F]{64}")
 _KINDS = ("document_fact", "user_assumption", "system_default")
-_METRICS = ("dc_kwp", "ac_kw", "grid_kwh", "specific_yield", "pr", "monthly_kwh", "clipping_kwh",
+_METRICS = ("dc_kwp", "ac_kw", "grid_kwh", "useful_yield_kwh", "specific_yield", "pr", "monthly_kwh", "clipping_kwh",
             "current_limit_kwh", "curtailment_kwh", "inverter_loss_kwh", "shading_irradiance_kwh_m2",
             "electrical_shading_kwh", "soiling_loss_kwh_m2", "bifacial_rear_kwh_m2", "ac_ohmic_loss_kwh",
             "mv_transformer_loss_kwh", "hv_transformer_loss_kwh", "mv_ohmic_loss_kwh", "hv_ohmic_loss_kwh",
@@ -65,14 +65,28 @@ def _ac_balance(totals):
     return None
 
 
+def _useful_energy_kwh(totals):
+    """Count export and on-site supply once, preferring the load and import meters."""
+    grid = totals.get("E_Grid")
+    if grid is None:
+        return None
+    if "E_User" in totals and "EFrGrid" in totals:
+        return grid + (totals["E_User"] - totals["EFrGrid"])
+    if "EDirUse" in totals or "EBatDis" in totals:
+        return grid + totals.get("EDirUse", 0.0) + totals.get("EBatDis", 0.0) - totals.get("CL_InvB", 0.0)
+    return grid
+
+
 def _observations(receipt, dc_kwp):
     output = receipt.execution.output
     series = {s.variable: s.samples for s in receipt.readback.series}
+    # Native readback supplies interval energy in kWh, while GlobInc is still in W/m2.
     totals = {key: fsum(samples) for key, samples in series.items()}
     storage = _storage_observations(totals)
-    if "E_Grid" not in series:
+    useful = _useful_energy_kwh(totals)
+    if useful is None:
         return storage
-    specific = totals["E_Grid"] / dc_kwp if dc_kwp else None
+    specific = useful / dc_kwp if dc_kwp and dc_kwp > 0 else None
     solar = totals.get("GlobInc", 0) * output.cadence_seconds / 3600000
     loss = None
     if "EArray" in totals and "EOutInv" in totals:
@@ -82,7 +96,7 @@ def _observations(receipt, dc_kwp):
     balance = _ac_balance(totals)
     tolerance = max(0.05, 0.0005 * len(series["E_Grid"]))
     return dict(storage, grid_kwh=totals["E_Grid"], monthly_kwh=_monthly(receipt, series["E_Grid"]),
-                specific_yield=specific,
+                useful_yield_kwh=useful, specific_yield=specific,
                 pr=specific / solar if specific is not None and solar > 0 else None,
                 clipping_kwh=totals.get("IL_Pmax"), current_limit_kwh=totals.get("IL_Imax"),
                 curtailment_kwh=totals.get("EGrdLim"), inverter_loss_kwh=loss,
@@ -149,6 +163,12 @@ def _optional_fields(run, observed):
     return values
 
 
+def specific_yield_from_energy(row):
+    energy = row["useful_yield_kwh"] if row["useful_yield_kwh"] is not None else row["grid_kwh"]
+    dc_kwp = row["dc_kwp"]
+    return energy / dc_kwp if energy is not None and dc_kwp and dc_kwp > 0 else None
+
+
 def _row(run, index, single, economics, diagnostics):
     key = str(run.get("candidate_id") or run.get("run_id") or run.get("name") or f"方案 {index}")
     observed = {**_metrics(diagnostics, key, single), **(run.get("diagnostics") or {}), **run}
@@ -161,8 +181,8 @@ def _row(run, index, single, economics, diagnostics):
     row.update({field: financial.get(field) for field in _FINANCIAL})
     row.update(_optional_fields(run, observed))
     row["warnings"] = notices
-    if row["specific_yield"] is None and row["dc_kwp"] and row["grid_kwh"] is not None:
-        row["specific_yield"] = row["grid_kwh"] / row["dc_kwp"]
+    if row["specific_yield"] is None:
+        row["specific_yield"] = specific_yield_from_energy(row)
     return row
 
 

@@ -11,7 +11,8 @@ from .views import display_text
 _SUMMARY = {
     "study_id": "研究", "candidate_id": "方案编号", "name": "方案名", "status": "工程状态",
     "dc_kwp": "直流装机 (kWp)", "ac_kw": "交流装机 (kW)", "grid_kwh": "年发电量 (kWh)",
-    "specific_yield": "等效小时 (h)", "pr": "PR", "currency": "币种", "capex": "投资额",
+    "useful_yield_kwh": "有效发电量 (kWh)", "specific_yield": "等效小时 (h)", "pr": "PR",
+    "currency": "币种", "capex": "投资额",
     "annual_opex": "年运维费", "year1_revenue": "首年收益", "year1_net_cashflow": "首年净现金流",
     "npv": "NPV", "irr_pct": "IRR (%)", "lcoe": "LCOE",
     "simple_payback_years": "简单回收期 (年)",
@@ -85,17 +86,22 @@ def _series(rows, field, columns):
 
 def _summary(views, *, brief):
     rows = views["runs"]
-    keys = list(_SUMMARY)
+    columns = _SUMMARY.copy()
+    if any(row.get("useful_yield_kwh") is not None and row["useful_yield_kwh"] != row["grid_kwh"] for row in rows):
+        columns["grid_kwh"] = "净上网电量 (kWh)"
+    else:
+        del columns["useful_yield_kwh"]
     if brief:
-        keys = [key for key in keys if key in ("study_id", "name", "dc_kwp", "ac_kw", "grid_kwh", "specific_yield", "pr")
-                or key != "candidate_id" and any(row.get(key) is not None for row in rows)]
+        required = ("study_id", "name", "dc_kwp", "ac_kw", "grid_kwh", "specific_yield", "pr")
+        columns = {key: label for key, label in columns.items() if key in required
+                   or key != "candidate_id" and any(row.get(key) is not None for row in rows)}
     values = []
     for row in rows:
         data = {**row, "study_id": views["study_id"]}
         if brief and row["pr"] is not None:
             data["pr"] = f"{row['pr']:.2%}"
-        values.append([data.get(key) for key in keys])
-    return keys, values
+        values.append([data.get(key) for key in columns])
+    return columns, values
 
 
 def _finding(finding):
@@ -190,7 +196,7 @@ def _bom(lines, rows):
              len(bom.get("missing_ac_inverter_ids", ()))] for name, bom in summaries))
 
 
-def _comparison(lines, views):
+def _comparison(lines, views, columns):
     comparison = dict(views["comparison"])
     rows = views["runs"]
     if len(rows) < 2:
@@ -208,9 +214,10 @@ def _comparison(lines, views):
                 value = "、".join(value)
             lines.append(f"- {label}　{_markdown(value)}")
     lines.append("")
-    fields = ("grid_kwh", "specific_yield", "year1_revenue", "npv", "simple_payback_years",
+    fields = ("grid_kwh", "useful_yield_kwh", "specific_yield", "year1_revenue", "npv", "simple_payback_years",
               "amount_minor", "incremental_npv_minor")
-    metrics = [[_SUMMARY[key], *(row[key] for row in rows)] for key in fields if any(row[key] is not None for row in rows)]
+    metrics = [[columns[key], *(row.get(key) for row in rows)] for key in fields
+               if key in columns and any(row.get(key) is not None for row in rows)]
     if comparison.get("objective") == "incremental_npv" and comparison.get("ranking"):
         values = {item["run_id"]: item["value"] for item in comparison["ranking"]}
         metrics.append(["增量 NPV", *(values.get(row["candidate_id"]) for row in rows)])
@@ -219,18 +226,18 @@ def _comparison(lines, views):
 
 def render_report(views: dict[str, object]) -> str:
     lines = [f"# 光伏工程报告 · {_markdown(views['study_id'])}", "", "## 工程 KPI 汇总", ""]
-    keys, summary = _summary(views, brief=True)
-    _table(lines, [_SUMMARY[key] for key in keys], summary)
+    columns, summary = _summary(views, brief=True)
+    _table(lines, columns.values(), summary)
     lines.extend(("## 输入依据分层台账", "", "资料事实取自列明的文件，工程假设由使用者提供，系统默认由计算程序补入。", ""))
     lines.extend(("### 待核实清单", ""))
     lines.extend(f"- {_markdown(item)}" for item in views["unverified_items"] or ["暂无待核实项"])
     lines.extend(("", "### 参数与来源", ""))
-    columns = {"parameter": "参数", "value": "采用值", "kind": "来源类别", "source": "具体依据/说明"}
+    input_columns = {"parameter": "参数", "value": "采用值", "kind": "来源类别", "source": "具体依据/说明"}
     inputs = []
     for item in views["provenance"]:
         note = " · ".join(str(value) for value in (item["source"], item.get("note")) if value)
         inputs.append((item["parameter"], item["value"], _KINDS[item["kind"]], note))
-    _table(lines, list(columns.values()), inputs)
+    _table(lines, input_columns.values(), inputs)
     if not inputs:
         lines.extend(("未提供分层输入依据。", ""))
     _diagnostics(lines, views)
@@ -238,9 +245,10 @@ def render_report(views: dict[str, object]) -> str:
     _bom(lines, views["runs"])
     _, months = _series(views["runs"], "monthly_kwh", ("grid_kwh",))
     if months:
-        lines.extend(("## 月度发电量", ""))
+        title = "月度净上网电量" if "useful_yield_kwh" in columns else "月度发电量"
+        lines.extend((f"## {title}", ""))
         _table(lines, ["月份", *(row["name"] + " (kWh)" for row in views["runs"])], months)
-    _comparison(lines, views)
+    _comparison(lines, views, columns)
     return "\n".join(lines)
 
 
