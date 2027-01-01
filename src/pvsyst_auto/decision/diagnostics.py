@@ -7,11 +7,9 @@ from hashlib import sha256
 from io import BytesIO
 from math import fsum, isfinite
 import re
-from typing import get_args
 
 from .. import domain
 from ..domain import IntervalSeries, LossObservation, OutputContract, VARIABLE_UNITS
-from ..domain.physical import Variable
 from ..domain.values import Digest, Value, distinct, require
 from .commercial import site_offset
 
@@ -63,19 +61,20 @@ def _header(lines, contract):
     names = tuple(name.strip() for name in header[1:])
     distinct(names, "SFI columns")
     require(all(names), "missing SFI column name")
-    observed = set(names).intersection(get_args(Variable))
-    require(observed == set(contract.required_variables), "required_channel_missing: SFI contract mismatch")
+    required = set(contract.required_variables)
+    require(required <= set(names) and (contract.mapped_wind or "WindVel" not in names),
+            "required_channel_missing: SFI contract mismatch")
     reader = csv.reader(lines, delimiter=delimiter, strict=True)
     units = tuple(unit.strip() for unit in next(reader, ()))
     require(len(units) == len(header) and units[0] in ("", "ISO8601") and all(units[1:]),
             "incompatible_units: supply the complete SFI units row")
     aliases = {"°C": "degC", "W/m²": "W/m2", "°": "deg"}
     for name, unit in zip(names, units[1:], strict=True):
-        expected = VARIABLE_UNITS.get(name)
-        if expected is None:
+        if name not in required:
             continue
+        expected = VARIABLE_UNITS[name]
         actual = aliases.get(unit, unit)
-        require(actual == expected or expected == "kWh" and unit == "kW",
+        require(actual == expected or (expected == "frac" and actual in ("frac", "ratio", "%", "-")),
                 f"incompatible_units: {name}")
     return reader, dict(zip(names, units[1:])), delimiter
 

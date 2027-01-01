@@ -64,7 +64,7 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
         roof = dict(family="ci_roof", site="Mesa.SIT", weather="weather.csv", module="M580", inverter="I50",
                     geometry={"width_m": 40, "depth_m": 30, "tilt_deg": 10}, target_kwp=60,
                     obstacles=[], horizon={"enabled": False}, bifacial={"enabled": False},
-                    subarrays=[{"id": "A", "plane_id": "plane-1", "target_kwp": 60}])
+                    subarrays=[{"id": "A", "plane_id": "plane-1", "target_kwp": 60}], storage={"battery": "BTR", "energy_kwh": 100})
         options = [{"name": f"south-{tilt}", "design": {"geometry": {"tilt_deg": tilt}}} for tilt in (10, 15)]
         plate = dict(model="M580", manufacturer="Example", pmax_w=580, voc_v=51.5, isc_a=14.1,
                      vmp_v=43.3, imp_a=13.4, length_m=2.278, width_m=1.134)
@@ -75,9 +75,10 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
              {"preview_only": False}),
             ("pv_compare", self.service.compare, dict(base=roof, candidates=options),
              dict(objective="energy", preview_only=False)),
-            ("pv_catalog", self.service.catalog, dict(kind="modules", query="580"),
+            ("pv_catalog", self.service.catalog, dict(kind="batteries", query="BTR"),
              dict(source="all", limit=50, offset=0)),
-            ("pv_component", self.service.component, dict(action="create", kind="PAN", nameplate=plate), {}),
+            ("pv_component", self.service.component, dict(action="create", kind="BTR",
+                                                          nameplate=dict(model="LFP-100", manufacturer="Demo", energy_kwh=100)), {}),
             ("pv_price", self.service.reprice, dict(run_id="south-10", pricing={"export_rate": 0.42},
                                                     bess={"energy_kwh": 100}), {}),
             ("pv_results", self.service.results, dict(run_id="south-10", view="bom", routes=[{"kind": "ac"}]),

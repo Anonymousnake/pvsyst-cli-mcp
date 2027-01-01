@@ -50,6 +50,14 @@ _CHANNELS = (
     ("EMVOhmL", "viEMVOhmL", "kWh"),
     ("EHVOhmL", "viEHVOhmL", "kWh"),
     ("GlobHrz", "viGlobHrz", "W/m2"),
+    ("E_User", "viE_User", "kWh"),
+    ("EFrGrid", "viEFrGrid", "kWh"),
+    ("EDirUse", "viEDirUse", "kWh"),
+    ("EBatCh", "viEBatCh", "kWh"),
+    ("EBatDis", "viEBatDis", "kWh"),
+    ("SOC_End", "viSOC_End", "frac"),
+    ("CL_Chrg", "viCL_Chrg", "kWh"),
+    ("CL_InvB", "viCL_InvB", "kWh"),
 )
 VARIABLE_TO_SFI = MappingProxyType({key: sfi for key, sfi, _ in _CHANNELS})
 SFI_TO_VARIABLE = MappingProxyType({sfi: key for key, sfi, _ in _CHANNELS})
@@ -117,6 +125,8 @@ class IntervalSeries(Value):
             require(min(self.samples) >= 0 and max(self.samples) <= 90, "inconsistent_results")
         elif self.variable == "T_Amb":
             require(min(self.samples) >= -273.15, "inconsistent_results")
+        elif self.variable == "SOC_End":
+            require(min(self.samples) >= 0 and max(self.samples) <= 1.0001, "inconsistent_results")
         elif self.variable not in ("E_Grid", "EOutInv"):
             require(min(self.samples) >= 0, "inconsistent_results")
 
@@ -170,7 +180,7 @@ class Runtime(Value):
 
 @dataclass(frozen=True, slots=True)
 class Dependency(Value):
-    role: Literal["PRJ", "variant", "parent_variant", "PAN", "OND", "SIT", "MET", "scene", "SFI", "transitive"]
+    role: Literal["PRJ", "variant", "parent_variant", "PAN", "OND", "BTR", "SIT", "MET", "scene", "SFI", "transitive"]
     name: str
     sha256: Digest
     redistributable: bool
@@ -200,7 +210,7 @@ class NativeExecutionPlan(Value):
             require(len(matches) == 1, f"missing or ambiguous {role} dependency")
             if role == "MET":
                 require(matches[0].sha256 == weather, "stale weather dependency")
-        for kind, role in (("module", "PAN"), ("inverter", "OND")):
+        for kind, role in (("module", "PAN"), ("inverter", "OND"), ("battery", "BTR")):
             required = {item.sha256 for item in self.model.spec.equipment if item.kind == kind}
             actual = {item.sha256 for item in self.dependencies if item.role == role}
             require(required == actual, "missing or stale component dependency")

@@ -42,13 +42,14 @@ def _object_or_file(value: str) -> str | dict[str, JsonValue]:
 
 
 def _bool_or_object(value: str) -> bool | dict[str, JsonValue]:
-    lowered = value.casefold()
+    token = value.strip()
+    lowered = token.casefold()
     if lowered == "true":
         return True
     if lowered == "false":
         return False
-    if value.startswith("{"):
-        return _json_object(value)
+    if token.startswith("{"):
+        return _json_object(token)
     raise argparse.ArgumentTypeError("expected true, false or a JSON object")
 
 

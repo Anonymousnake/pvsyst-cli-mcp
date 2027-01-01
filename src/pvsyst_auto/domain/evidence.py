@@ -121,7 +121,7 @@ def _component_fields():
                   declared, 0),
         FieldSpec("terminal_count", "count", "count", 1, None, ("terminals",), ("inverter", "mppt"),
                   declared, 0),
-        FieldSpec("equipment", "text", "id", None, None, (), ("module", "inverter"),
+        FieldSpec("equipment", "text", "id", None, None, (), ("module", "inverter", "battery"),
                   declared, 0),
     )
 

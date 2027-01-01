@@ -98,7 +98,7 @@ class Status(Request):
 
 
 class Catalog(Request):
-    kind: Literal["components", "modules", "inverters", "sites", "projects", "variants"] = "components"
+    kind: Literal["components", "modules", "inverters", "batteries", "sites", "projects", "variants"] = "components"
     query: Text | None = None
     source: Literal["all", "workspace", "pvsyst_user", "pvsyst_builtin"] = "all"
     project: Text | None = None
@@ -112,12 +112,11 @@ class Inspect(Request):
 
 class Component(Request):
     action: Literal["inspect", "create"]
-    kind: Literal["PAN", "OND"]
-    source: Text | None = Field(None, validate_default=True, description="Catalog reference or file to inspect.")
+    kind: Literal["PAN", "OND", "BTR"]
+    source: Text | None = Field(None, validate_default=True, description="Catalog reference or file.")
     nameplate: Values | None = Field(
-        None, validate_default=True, description="Include model and manufacturer. PAN needs pmax_w, voc_v, isc_a, vmp_v, imp_a, "
-                          "length_m and width_m. OND needs pnom_kw, vmin_mppt_v, vmax_mppt_v, "
-                          "vmax_abs_v and imax_mppt_a.",
+        None, validate_default=True,
+        description="Model, manufacturer and ratings (PAN/OND/BTR; OND supports 3-voltage/thermal, PAN supports rel_eff_200_pct/iec61853_matrix).",
     )
     destination: File | None = None
 
@@ -132,34 +131,35 @@ class Component(Request):
 
 class DesignInput(Request):
     family: Literal["fixed_ground", "ci_roof"] | None = None
-    site: Text | Values | None = Field(None, description="Site file or latitude, longitude, elevation_m and UTC offset.")
+    site: Text | Values | None = Field(None, description="Site file or latitude, longitude, elevation and UTC offset.")
     weather: Text | Values | None = Field(None, description="Weather file (.csv, .epw, .met) or online source (pvgis_tmy, nasa_power, open_meteo).")
     module: Text | Values | None = Field(None, description="PAN model, file or catalog entry.")
     inverter: Text | Values | None = Field(
-        None, description="OND model or file. Include MPPT limits when a path is used.",
+        None, description="OND model/file with MPPT limits if path.",
     )
     geometry: Values | list[Values] | None = Field(
         None,
-        description="Plane(s) with tilt, azimuth, width, depth and pitch in metres.",
+        description="Plane(s) with tilt, azimuth, width, depth and pitch.",
     )
-    obstacles: list[Values] | None = Field(None, description="3D objects in ENU metres.")
+    obstacles: list[Values] | None = Field(None, description="3D ENU objects.")
     horizon: Values | None = Field(None, description="points_deg, dem or {provider: pvgis}.")
     bifacial: Values | None = Field(None, description="Rear-side settings.")
-    subarrays: list[Values] | None = Field(None, description="Equipment and wiring.")
-    wiring: Values | None = Field(None, description="String counts, modules_per_string and inverter_count.")
+    subarrays: list[Values] | None = Field(None, description="Equipment/wiring.")
+    wiring: Values | None = Field(None, description="String counts, modules per string, inverter count.")
     target_kwp: Annotated[float, Field(gt=0)] | None = None
     total_quantity: Positive | None = None
     export_limit_kw: Annotated[float, Field(ge=0)] | None = Field(None, description="Zero means no export.")
     approved_capacity_kw: Annotated[float, Field(ge=0)] | None = None
-    losses: Values | None = Field(None, description="DC, thermal, soiling and AC losses.")
-    temperatures: Values | None = Field(None, description="Cell temperature limits min_cell_c and max_cell_c.")
+    losses: Values | None = Field(None, description="DC, thermal, soiling, AC losses.")
+    temperatures: Values | None = Field(None, description="Cell limits min_cell_c/max_cell_c.")
     load: Text | Values | None = None
     documents: list[File] | None = None
+    storage: Values | None = Field(None, description="PVsyst native storage (battery, energy_kwh, strategy, power_kw).")
 
 
 class Simulation(Request):
     study_id: Identifier | None = None
-    pricing: Pricing | None = Field(None, description="Rates and costs, or a workspace JSON file.")
+    pricing: Pricing | None = Field(None, description="Rates/costs or workspace JSON.")
     preview_only: bool = False
     request_id: Identifier | None = None
     pdf: bool | Values | None = Field(None, description="Official PVsyst PDF report (true=zh, or {language, pages}).")
@@ -191,9 +191,9 @@ class Candidate(Request):
 
 class Compare(Simulation):
     candidates: list[Candidate] = Field(min_length=2)
-    base: DesignInput | None = Field(None, description="Shared design. Each candidate may change only the differing fields.")
+    base: DesignInput | None = Field(None, description="Shared design inputs.")
     objective: Literal["energy", "year1_revenue", "npv", "incremental_npv"] = "energy"
-    reference: Text | None = Field(None, description="Reference candidate name for incremental NPV.")
+    reference: Text | None = Field(None, description="Incremental NPV reference.")
 
 
 class Run(Simulation):
@@ -223,7 +223,7 @@ class Results(Target):
 
 
 class Price(Target):
-    pricing: Pricing = Field(description="Rates and costs, e.g. export_rate per kWh and cost_per_w, or a JSON path.")
+    pricing: Pricing = Field(description="Rates/costs or JSON path.")
     bess: Values | None = Field(None, description="Optional BESS dispatch or sweep spec.")
 
 

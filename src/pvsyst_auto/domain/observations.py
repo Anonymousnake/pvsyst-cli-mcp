@@ -15,7 +15,7 @@ class NativeField(Value):
 
 @dataclass(frozen=True, slots=True)
 class NativeComponentSnapshot(Value):
-    kind: Literal["PAN", "OND", "PRJ", "VC0", "SHD", "SFI"]
+    kind: Literal["PAN", "OND", "BTR", "PRJ", "VC0", "SHD", "SFI"]
     sha256: Digest
     fields: tuple[NativeField, ...]
     model: str | None = None

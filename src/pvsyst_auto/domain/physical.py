@@ -18,6 +18,7 @@ Variable = Literal[
     "E_Grid", "EOutInv", "EArray", "IL_Imax", "IL_Pmax", "EGrdLim", "WindVel", "GlobInc", "T_Amb",
     "GlobShd", "ShdElec", "GlobSlg", "SlgLoss", "GlobBak", "PhiAng", "PlTilt", "EACOhmL", "EMVTrfL",
     "EHVTrfL", "EMVOhmL", "EHVOhmL", "GlobHrz",
+    "E_User", "EFrGrid", "EDirUse", "EBatCh", "EBatDis", "SOC_End", "CL_Chrg", "CL_InvB",
 ]
 XYZ = tuple[float, float, float]
 Face = tuple[int, int, int]
@@ -34,6 +35,8 @@ ProvenanceKind = Literal["document_fact", "user_assumption", "system_default"]
 Point = tuple[float, float]
 Polygon = tuple[Point, ...]
 Requirement = Literal["native_readback", "IL_Imax", "IL_Pmax", "settlement", "incremental_npv"]
+StorageStrategy = Literal["self_consumption", "peak_shaving", "power_shift", "weak_grid"]
+NativeStorageStrategy = Literal["SelfConsumption", "PeakShaving", "PowerShift", "WeakGrid"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -397,7 +400,7 @@ class PlaneMount(Value):
 
 @dataclass(frozen=True, slots=True)
 class ComponentRef(Value):
-    kind: Literal["PAN", "OND"]
+    kind: Literal["PAN", "OND", "BTR"]
     source_id: str
     imax_mppt_a: float | None = None
     isc_max_mppt_a: float | None = None
@@ -405,6 +408,68 @@ class ComponentRef(Value):
     def _check(self):
         for current in (self.imax_mppt_a, self.isc_max_mppt_a):
             require(current is None or (self.kind == "OND" and current > 0), "invalid inverter MPPT current")
+
+
+def _check_storage_soc(spec):
+    require(0 <= spec.soc_min < spec.soc_max <= 1, "invalid SOC bounds")
+    require(spec.soc_min <= spec.soc_init <= spec.soc_max, "invalid initial SOC")
+    require(spec.soc_min <= spec.reserve_soc <= spec.soc_max, "invalid reserve SOC")
+
+
+def _check_storage_efficiencies(spec):
+    for euro, maximum in ((spec.charger_euro_efficiency_pct, spec.charger_max_efficiency_pct),
+                          (spec.inverter_euro_efficiency_pct, spec.inverter_max_efficiency_pct)):
+        require(50 <= euro <= maximum <= 100, "invalid storage efficiency")
+
+
+def _check_storage_schedule(spec):
+    start, end = spec.discharge_start_hour, spec.discharge_end_hour
+    require((start is None) == (end is None), "incomplete discharge window")
+    if start is not None:
+        require(0 <= start <= 23 and 0 <= end <= 23 and start != end, "invalid discharge window")
+
+
+@dataclass(frozen=True, slots=True)
+class StorageSpec(Value):
+    battery: ComponentRef | None = None
+    strategy: StorageStrategy = "self_consumption"
+    energy_kwh: float | None = None
+    series_count: int | None = None
+    parallel_count: int | None = None
+    max_charge_kw: float | None = None
+    max_discharge_kw: float | None = None
+    soc_min: float = 0.10
+    soc_max: float = 0.95
+    soc_init: float = 0.50
+    reserve_soc: float = 0.10
+    charger_max_efficiency_pct: float = 97.0
+    charger_euro_efficiency_pct: float = 96.0
+    inverter_max_efficiency_pct: float = 97.0
+    inverter_euro_efficiency_pct: float = 96.0
+    grid_limit_kw: float | None = None
+    charging_strategy: str | None = None
+    discharging_strategy: str | None = None
+    discharge_start_hour: int | None = None
+    discharge_end_hour: int | None = None
+    charging_power_kw: float | None = None
+    discharging_power_kw: float | None = None
+    charging_pv_fraction: float | None = None
+    temperature_c: float = 20.0
+
+    def _check(self):
+        if self.battery is not None:
+            require(self.battery.kind == "BTR", "storage requires a BTR battery")
+        for value in (self.energy_kwh, self.series_count, self.parallel_count,
+                      self.max_charge_kw, self.max_discharge_kw, self.discharging_power_kw):
+            require(value is None or value > 0, "invalid storage positive value")
+        require(self.grid_limit_kw is None or self.grid_limit_kw >= 0, "invalid storage grid limit")
+        require(self.charging_power_kw is None or self.charging_power_kw >= 0, "invalid storage charging power")
+        require(self.charging_pv_fraction is None or 0 < self.charging_pv_fraction <= 1,
+                "invalid PV charging fraction")
+        require(-30 <= self.temperature_c <= 60, "invalid storage temperature")
+        _check_storage_soc(self)
+        _check_storage_efficiencies(self)
+        _check_storage_schedule(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -437,6 +502,7 @@ class SubarraySpec(Value):
     total_quantity: int | None = None
     face: Literal["front", "back"] | None = None
     bifacial: BifacialSpec | None = None
+    inverter_group: str | None = None
 
     def _check(self):
         require(self.module.kind == "PAN" and self.inverter.kind == "OND", "wrong subarray components")
@@ -536,6 +602,7 @@ class DesignFeatures(Value):
     bifacial: BifacialSpec | None
     subarrays: tuple[SubarraySpec, ...]
     losses: PhysicalLossSpec
+    storage: StorageSpec | None = None
 
     def _check(self):
         distinct((m.plane_id for m in self.mounts), "mounted planes", required=False)
@@ -605,7 +672,7 @@ class Plane(Value):
 
 @dataclass(frozen=True, slots=True)
 class Equipment(Value):
-    kind: Literal["module", "inverter"]
+    kind: Literal["module", "inverter", "battery"]
     model: str
     sha256: Digest
     fact_id: str
@@ -639,12 +706,14 @@ class ArrayBinding(Value):
     string_ids: tuple[str, ...]
     inverter_ids: tuple[str, ...]
     orientation_ids: tuple[int, ...]
+    power_sharing_id: int | None = None
 
     def _check(self):
         distinct(self.string_ids, "array strings")
         distinct(self.inverter_ids, "array inverters")
         distinct(self.orientation_ids, "array orientations")
         require(self.native_id > 0 and min(self.orientation_ids) > 0, "invalid native array or orientation ID")
+        require(self.power_sharing_id is None or self.power_sharing_id >= 0, "invalid power sharing ID")
 
 
 @dataclass(frozen=True, slots=True)
@@ -731,6 +800,53 @@ class ResolvedTransformer(Value):
 
 
 @dataclass(frozen=True, slots=True)
+class ResolvedStorage(Value):
+    battery_model: str
+    battery_file: str
+    series_count: int
+    parallel_count: int
+    nominal_voltage_v: float
+    nominal_energy_kwh: float
+    usable_energy_kwh: float
+    strategy: NativeStorageStrategy
+    charging_strategy: str
+    discharging_strategy: str
+    max_charge_kw: float
+    max_discharge_kw: float
+    soc_min: float
+    soc_max: float
+    soc_init: float
+    reserve_soc: float
+    charger_max_efficiency_pct: float
+    charger_euro_efficiency_pct: float
+    inverter_max_efficiency_pct: float
+    inverter_euro_efficiency_pct: float
+    has_load: bool = False
+    grid_limit_kw: float | None = None
+    discharge_start_hour: int | None = None
+    discharge_end_hour: int | None = None
+    charging_power_kw: float | None = None
+    discharging_power_kw: float | None = None
+    charging_pv_fraction: float | None = None
+    temperature_c: float = 20.0
+
+    def _check(self):
+        require(self.battery_file.lower().endswith(".btr"), "expected BTR battery file")
+        require(min(self.series_count, self.parallel_count, self.nominal_voltage_v,
+                    self.nominal_energy_kwh, self.usable_energy_kwh, self.max_charge_kw,
+                    self.max_discharge_kw) > 0, "invalid resolved storage rating")
+        require(self.grid_limit_kw is None or self.grid_limit_kw >= 0, "invalid storage grid limit")
+        require(self.charging_power_kw is None or self.charging_power_kw >= 0, "invalid storage charging power")
+        require(self.discharging_power_kw is None or self.discharging_power_kw > 0, "invalid storage discharge power")
+        require(self.charging_pv_fraction is None or 0 < self.charging_pv_fraction <= 1,
+                "invalid PV charging fraction")
+        require(-30 <= self.temperature_c <= 60, "invalid storage temperature")
+        _check_storage_soc(self)
+        _check_storage_efficiencies(self)
+        _check_storage_schedule(self)
+
+
+@dataclass(frozen=True, slots=True)
 class ResolvedEffects(Value):
     losses: PhysicalLossSpec = PhysicalLossSpec()
     cables: tuple[ResolvedCable, ...] = ()
@@ -779,6 +895,7 @@ class ResolvedPlant(Value):
     tables: tuple[TablePlacement, ...]
     bifacial: tuple[ResolvedBifacial, ...]
     effects: ResolvedEffects
+    storage: ResolvedStorage | None = None
 
     def _check(self):
         distinct((m.plane_id for m in self.mounts), "mounted planes")
@@ -850,7 +967,7 @@ class ProjectSpec(Value):
         self.holds.includes(self.ledger.holds)
         distinct((plane.plane_id for plane in self.planes), "planes")
         distinct(((item.kind, item.model) for item in self.equipment), "equipment")
-        require({item.kind for item in self.equipment} == {"module", "inverter"}, "missing equipment")
+        require({"module", "inverter"} <= {item.kind for item in self.equipment}, "missing equipment")
         for component in self.equipment:
             citation = self.ledger.cite(component.fact_id, "equipment")
             require(citation.scope == component.kind and citation.normalized == component.model,
@@ -867,6 +984,7 @@ class ProjectSpec(Value):
         strings = {s.string_id: s for s in self.wiring.topology.strings}
         require({key for a in plant.arrays for key in a.string_ids} == strings.keys(), "array string coverage")
         models = {(e.kind, e.model) for e in self.equipment}
+        self._check_plant_storage(plant, models)
         modules = Counter()
         for table in plant.tables:
             modules[table.array_id] += table.rows * table.columns
@@ -883,6 +1001,10 @@ class ProjectSpec(Value):
                 rating = (run.module_model, run.module_count)
                 require(ports.setdefault((run.inverter_id, run.mppt), rating) == rating,
                         "incompatible modules or string lengths on one MPPT")
+
+    def _check_plant_storage(self, plant, models):
+        if plant.storage is not None:
+            require(("battery", plant.storage.battery_model) in models, "unknown storage battery")
 
     def _check_intent(self):
         intent = self.intent

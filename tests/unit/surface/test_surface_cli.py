@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from pvsyst_auto.surface import OPERATIONS, StudyOperations
 from pvsyst_auto.surface.cli import main
@@ -65,6 +65,12 @@ class ProductCliTests(unittest.TestCase):
         self.assertEqual(self.command("export", "--run-id", "r", "--format", "pdf")[0], 0)
         self.service.export.assert_called_once_with(self.root, run_id="r", format="pdf")
         self.assertEqual(self.command("design", "--design", "{}", "--pdf", "--pdf")[0], 2)
+
+    def test_battery_and_padded_pdf_cli_flags(self):
+        self.service.catalog.return_value = self.service.component.return_value = self.service.design.return_value = {"status": "ok"}
+        for args in (("catalog", "--kind", "batteries"), ("component", "--action", "create", "--kind", "BTR", "--nameplate", '{"model":"LFP"}'), ("design", "--design", "{}", "--pdf", " true ")):
+            self.assertEqual(self.command(*args)[0], 0)
+        self.assertEqual(self.service.mock_calls, [call.catalog(self.root, kind="batteries", source="all", limit=50, offset=0), call.component(self.root, action="create", kind="BTR", nameplate={"model": "LFP"}), call.design(self.root, design={}, pdf=True, preview_only=False)])
 
     def test_no_overrides_or_ambiguous_json(self):
         for body in ("[]", "{}{}", '{"design":{"x":1,"x":2}}', '{"design":{"target_kwp":NaN}}'):

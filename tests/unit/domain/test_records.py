@@ -244,6 +244,24 @@ class DomainRecords(unittest.TestCase):
             with self.assertRaises(ValueError):
                 domain.PdfReportSpec(*bad)
 
+    def test_native_storage_and_power_sharing_contract(self):
+        storage = domain.StorageSpec(domain.ComponentRef("BTR", "battery.BTR"), energy_kwh=100, series_count=2, parallel_count=3, max_charge_kw=50, max_discharge_kw=60)
+        resolved = domain.ResolvedStorage("BTR", "battery.BTR", 2, 3, 800, 100, 90, "SelfConsumption", "auto", "auto", 50, 60, .1, .95, .5, .1, 97, 96, 97, 96)
+        for value in (storage, resolved):
+            self.assertEqual(domain.decode_value(type(value), json.loads(domain.canonical_bytes(value))), value)
+        subarray = domain.SubarraySpec("A", "deck", domain.ComponentRef("PAN", "M"), domain.ComponentRef("OND", "I"), domain.WiringSpec(), inverter_group="shared")
+        self.assertEqual(subarray.inverter_group, "shared")
+        fact = domain.CandidateFact("battery", "sheet:battery", "register", "rev-a", "equipment", "BTR", "BTR", "id", "battery", "declared", "BTR", "battery")
+        ledger = replace(self.ledger, facts=self.ledger.facts + (fact,), resolved_ids=self.ledger.resolved_ids + ("battery",))
+        spec = replace(self.spec, ledger=ledger, equipment=self.spec.equipment + (domain.Equipment("battery", "BTR", "e" * 64, "battery"),))
+        output = replace(self.execution.output, required_variables=self.execution.output.required_variables + ("EBatCh", "SOC_End"))
+        dependencies = self.execution.dependencies + (domain.Dependency("BTR", "BTR", "e" * 64, True),)
+        plan = replace(self.execution, model=replace(self.model, spec=spec), dependencies=dependencies, output=output)
+        self.assertIn("viSOC_End", plan.output.sfi_variables)
+        for factory in (lambda: domain.StorageSpec(domain.ComponentRef("PAN", "module.PAN")), lambda: replace(storage, soc_max=.05), lambda: replace(plan, dependencies=self.execution.dependencies)):
+            with self.assertRaises(ValueError):
+                factory()
+
     def test_inputs_are_immutable_typed_values_with_explicit_origin(self):
         origins = (domain.InputProvenance("module", "M", "document_fact", "module.PAN"),
                    domain.InputProvenance("geometry.tilt_deg", "15 deg", "user_assumption", "user_input"),
