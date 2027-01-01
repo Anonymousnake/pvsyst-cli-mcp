@@ -13,6 +13,7 @@ from .evidence import (
 )
 from .execution import (
     Attempt, Dependency, IntervalReadback, IntervalSeries, LossObservation, NativeExecutionPlan,
+    PDF_REPORT_PAGES, PdfReportSpec,
     NativeReceipt, OutputContract, Runtime, SFI_TO_VARIABLE, SavedModel, VARIABLE_TO_SFI, VARIABLE_UNITS,
     VerificationFinding,
 )
@@ -72,7 +73,8 @@ __all__ = (
     "IntakeState", "IntervalReadback", "IntervalSeries", "Inverter", "LoadSeries", "Loss", "LossObservation",
     "Mesh", "Metal", "MeterScope", "ModelPlan", "Months", "Mounting", "NativeComponentSnapshot",
     "NativeExecutionPlan", "NativeField", "NativeReceipt", "NeedsVerification", "Objective", "Obstacle",
-    "Outcome", "OutputContract", "ParentLineage", "PartitionSpec", "PhysicalIntent", "PhysicalLossSpec",
+    "Outcome", "OutputContract", "PDF_REPORT_PAGES", "ParentLineage", "PartitionSpec",
+    "PdfReportSpec", "PhysicalIntent", "PhysicalLossSpec",
     "Plane", "PlaneMount", "Point", "PricingSpec", "ProjectSpec", "ProposedWiring", "ProvenanceKind",
     "Purpose", "RECORD_TYPES", "ReceiptBinding", "Recommended", "ResolvedBifacial", "ResolvedCable",
     "ResolvedEffects", "ResolvedPlant", "ResolvedTransformer", "Runtime", "SFI_TO_VARIABLE", "SavedModel",

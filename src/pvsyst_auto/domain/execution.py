@@ -10,6 +10,23 @@ from .values import Digest, HoldSet, Value, Version, distinct, fingerprint, logi
 
 
 LossChannel = Literal["IL_Imax", "IL_Pmax"]
+PDF_REPORT_PAGES = (
+    "cover", "summary", "notes", "params", "horizon", "shadings", "usersneeds",
+    "results", "econeval", "circuit", "losses", "financialbalance", "p50p90",
+    "carbonbalance", "predefgraphs",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class PdfReportSpec(Value):
+    language: Literal["zh", "en"] = "zh"
+    pages: tuple[str, ...] = ()
+
+    def _check(self):
+        distinct(self.pages, "PDF report pages", required=False)
+        require(all(page in PDF_REPORT_PAGES for page in self.pages), "unsupported PDF report page")
+
+
 _CHANNELS = (
     ("E_Grid", "viE_Grid", "kWh"),
     ("EOutInv", "viEOutInv", "kWh"),

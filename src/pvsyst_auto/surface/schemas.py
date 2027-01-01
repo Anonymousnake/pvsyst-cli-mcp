@@ -132,18 +132,18 @@ class Component(Request):
 
 class DesignInput(Request):
     family: Literal["fixed_ground", "ci_roof"] | None = None
-    site: Text | Values | None = Field(None, description="Site file or latitude, longitude, elevation_m and utc_offset_minutes.")
-    weather: Text | Values | None = Field(None, description="Workspace weather file or object with path and site.")
+    site: Text | Values | None = Field(None, description="Site file or latitude, longitude, elevation_m and UTC offset.")
+    weather: Text | Values | None = Field(None, description="Weather file (.csv, .epw, .met) or online source (pvgis_tmy, nasa_power, open_meteo).")
     module: Text | Values | None = Field(None, description="PAN model, file or catalog entry.")
     inverter: Text | Values | None = Field(
-        None, description="OND model, file or catalog entry. Supply imax_mppt_a and isc_max_mppt_a with path for missing MPPT limits.",
+        None, description="OND model or file. Include MPPT limits when a path is used.",
     )
     geometry: Values | list[Values] | None = Field(
         None,
-        description="Plane(s) with tilt_deg, azimuth_deg (0=south, -east/+west), width_m, depth_m and pitch_m for tilted rows.",
+        description="Plane(s) with tilt, azimuth, width, depth and pitch in metres.",
     )
     obstacles: list[Values] | None = Field(None, description="3D objects in ENU metres.")
-    horizon: Values | None = Field(None, description="points_deg or dem.")
+    horizon: Values | None = Field(None, description="points_deg, dem or {provider: pvgis}.")
     bifacial: Values | None = Field(None, description="Rear-side settings.")
     subarrays: list[Values] | None = Field(None, description="Equipment and wiring.")
     wiring: Values | None = Field(None, description="String counts, modules_per_string and inverter_count.")
@@ -162,6 +162,8 @@ class Simulation(Request):
     pricing: Pricing | None = Field(None, description="Rates and costs, or a workspace JSON file.")
     preview_only: bool = False
     request_id: Identifier | None = None
+    pdf: bool | Values | None = Field(None, description="Official PVsyst PDF report (true=zh, or {language, pages}).")
+    bess: Values | None = Field(None, description="Optional BESS dispatch or sweep spec.")
 
 
 class Design(Simulation):
@@ -214,17 +216,19 @@ class Target(Request):
 
 
 class Results(Target):
-    view: Literal["summary", "monthly", "hourly", "diagnostics"] = "summary"
+    view: Literal["summary", "monthly", "hourly", "diagnostics", "bom"] = "summary"
+    routes: list[Values] | None = Field(None, description="Optional 3D cable routes for view=bom.")
     offset: Offset = 0
     limit: Positive = 50
 
 
 class Price(Target):
     pricing: Pricing = Field(description="Rates and costs, e.g. export_rate per kWh and cost_per_w, or a JSON path.")
+    bess: Values | None = Field(None, description="Optional BESS dispatch or sweep spec.")
 
 
 class Export(Target):
-    format: Literal["markdown", "csv", "native", "zip"] = "markdown"
+    format: Literal["markdown", "csv", "native", "zip", "pdf"] = "markdown"
     destination: File | None = None
 
 

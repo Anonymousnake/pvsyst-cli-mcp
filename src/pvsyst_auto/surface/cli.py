@@ -41,6 +41,17 @@ def _object_or_file(value: str) -> str | dict[str, JsonValue]:
     return _json_object(value) if value.lstrip().startswith("{") else value
 
 
+def _bool_or_object(value: str) -> bool | dict[str, JsonValue]:
+    lowered = value.casefold()
+    if lowered == "true":
+        return True
+    if lowered == "false":
+        return False
+    if value.startswith("{"):
+        return _json_object(value)
+    raise argparse.ArgumentTypeError("expected true, false or a JSON object")
+
+
 def _flags(parser: argparse.ArgumentParser, schema: JsonSchemaValue) -> None:
     for name, field in schema["properties"].items():
         flag = "--" + name.replace("_", "-")
@@ -48,9 +59,13 @@ def _flags(parser: argparse.ArgumentParser, schema: JsonSchemaValue) -> None:
         shape = options[0]
         kind = shape.get("type")
         help_text = field.get("description") or ("required" if name in schema.get("required", ()) else "optional")
+        kinds = {item.get("type") for item in options}
         if kind == "array":
             item = str if shape["items"].get("type") == "string" else _json_object
             parser.add_argument(flag, action="append", type=item, help=f"{help_text} Repeat for each item.")
+        elif len(options) > 1 and {"boolean", "object"} <= kinds:
+            parser.add_argument(flag, action=_SingleValue, nargs="?", const=True, type=_bool_or_object,
+                                metavar="BOOL_OR_JSON", help=help_text)
         elif len(options) > 1:
             parser.add_argument(flag, action=_SingleValue, type=_object_or_file, metavar="JSON_OR_PATH", help=help_text)
         elif kind == "object" or "$ref" in shape:

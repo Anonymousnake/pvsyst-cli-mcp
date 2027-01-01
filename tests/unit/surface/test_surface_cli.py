@@ -49,6 +49,23 @@ class ProductCliTests(unittest.TestCase):
             self.root, candidates=tuple(candidates), pricing={"export_rate": 0.45},
             objective="energy", preview_only=True)
 
+    def test_pdf_bess_bom_and_pdf_export_flags(self):
+        self.service.design.return_value = {"status": "ok"}
+        for flag in ((), ("false",), ('{"language":"en"}',)):
+            self.assertEqual(self.command("design", "--design", "{}", "--pdf", *flag)[0], 0)
+        self.assertEqual([item.kwargs for item in self.service.design.call_args_list], [
+            dict(design={}, pdf=value, preview_only=False) for value in (True, False, {"language": "en"})])
+        self.service.reset_mock()
+        self.assertEqual(self.command("design", "--design", "{}", "--bess", '{"energy_kwh":100}')[0], 0)
+        self.service.design.assert_called_once_with(self.root, design={}, bess={"energy_kwh": 100}, preview_only=False)
+        self.service.results.return_value = {"status": "ok"}
+        self.assertEqual(self.command("results", "--run-id", "r", "--view", "bom", "--routes", '{"kind":"ac"}')[0], 0)
+        self.service.results.assert_called_once_with(self.root, run_id="r", view="bom", routes=[{"kind": "ac"}], offset=0, limit=50)
+        self.service.export.return_value = {"status": "ok"}
+        self.assertEqual(self.command("export", "--run-id", "r", "--format", "pdf")[0], 0)
+        self.service.export.assert_called_once_with(self.root, run_id="r", format="pdf")
+        self.assertEqual(self.command("design", "--design", "{}", "--pdf", "--pdf")[0], 2)
+
     def test_no_overrides_or_ambiguous_json(self):
         for body in ("[]", "{}{}", '{"design":{"x":1,"x":2}}', '{"design":{"target_kwp":NaN}}'):
             self.assertEqual(self.command("design", "--json", "-", stdin=body)[0], 2)

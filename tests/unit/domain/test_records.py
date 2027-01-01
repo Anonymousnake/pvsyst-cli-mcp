@@ -234,6 +234,16 @@ class DomainRecords(unittest.TestCase):
         with self.assertRaises(ValueError):
             domain.with_derived_facts(base, (total,), ())
 
+    def test_pdf_report_spec_round_trip_and_checks(self):
+        default = domain.PdfReportSpec()
+        self.assertEqual((default.language, default.pages), ("zh", ()))
+        value = domain.PdfReportSpec("en", ("cover", "results"))
+        payload = json.loads(domain.canonical_bytes(value))
+        self.assertEqual(domain.decode_value(domain.PdfReportSpec, payload), value)
+        for bad in (("fr", ()), ("zh", ("unknown",)), ("zh", ("cover", "cover"))):
+            with self.assertRaises(ValueError):
+                domain.PdfReportSpec(*bad)
+
     def test_inputs_are_immutable_typed_values_with_explicit_origin(self):
         origins = (domain.InputProvenance("module", "M", "document_fact", "module.PAN"),
                    domain.InputProvenance("geometry.tilt_deg", "15 deg", "user_assumption", "user_input"),

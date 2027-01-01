@@ -48,7 +48,7 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(measured["tools"], list(REGISTRY))
         self.assertEqual(len(listing.tools), 11)
         self.assertEqual(len(wire), measured["bytes"])
-        self.assertLessEqual(len(wire), 13_500)
+        self.assertLessEqual(len(wire), 14_500)
         self.assertLessEqual(measured["schema_depth"], 8)
         self.assertFalse(measured["findings"])
         public = (wire.decode() + SERVER_INSTRUCTIONS).casefold()
@@ -71,13 +71,18 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
         origins = dict(facts=["weather.csv"], assumptions=["tilt 10°"], defaults=["mismatch 2%"])
         risks = ["Check roof bearing capacity"]
         scenarios = (
-            ("pv_design", self.service.design, {"design": roof}, {"preview_only": False}),
+            ("pv_design", self.service.design, {"design": roof, "pdf": True, "bess": {"energy_kwh": 100}},
+             {"preview_only": False}),
             ("pv_compare", self.service.compare, dict(base=roof, candidates=options),
              dict(objective="energy", preview_only=False)),
             ("pv_catalog", self.service.catalog, dict(kind="modules", query="580"),
              dict(source="all", limit=50, offset=0)),
             ("pv_component", self.service.component, dict(action="create", kind="PAN", nameplate=plate), {}),
-            ("pv_price", self.service.reprice, dict(run_id="south-10", pricing={"export_rate": 0.42}), {}),
+            ("pv_price", self.service.reprice, dict(run_id="south-10", pricing={"export_rate": 0.42},
+                                                    bess={"energy_kwh": 100}), {}),
+            ("pv_results", self.service.results, dict(run_id="south-10", view="bom", routes=[{"kind": "ac"}]),
+             dict(offset=0, limit=50)),
+            ("pv_export", self.service.export, dict(run_id="south-10", format="pdf"), {}),
         )
         async with Client(create_server(self.operations)) as client:
             for name, method, request, defaults in scenarios:
@@ -119,7 +124,9 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
 
     def test_invalid_targets_and_ambiguous_candidates_never_dispatch(self):
         for name, args in (
-            ("pv_results", {}), ("pv_export", dict(study_id="s", run_id="r")),
+            ("pv_results", {}), ("pv_results", dict(run_id="r", view="invalid")),
+            ("pv_export", dict(study_id="s", run_id="r")),
+            ("pv_export", dict(run_id="r", format="invalid")),
             ("pv_component", dict(action="edit", kind="PAN")), ("pv_inspect", {"paths": []}),
             ("pv_design", {"design": {"target_kwp": -1}}),
             ("pv_compare", {"candidates": [{"name": "one", "run_id": "r"}]}),
