@@ -448,25 +448,57 @@ def _stop(kernel, job, process, wait):
     raise ProcessNotStopped("cannot confirm empty process job")
 
 
+def _sanitize_detail(reason):
+    reason = re.sub(r"[0-9a-fA-F]{32,}", "[internal]", reason)
+    reason = re.sub(r'(?:[a-zA-Z]:[\\/]|[\\/]{2}|(?<!\w)/)[^"]*', "[path]", reason)
+    return " ".join(reason.split())[:240]
+
+
 def _simulation_detail(data, directory):
     """Read structured Admin records only for the workspace named by this command."""
     matched = False
-    reason = ""
+    preferred = ""
+    component_detail = ""
+    fallback_specific = ""
+    fallback_err = ""
+    fallback_warn = ""
+    clues = ("grid storage:", "not well defined", "cannot be executed")
     for row in data.decode("utf-8-sig", errors="replace").splitlines():
         fields = row.split("|", 4)
         if len(fields) != 5:
             continue
         _, level, component, operation, detail = (field.strip() for field in fields)
         if component == "PVsystCLI" and operation == "CMD INPUT":
-            matched = detail.replace('"', "").startswith(f"run-simulation -w:{directory} ")
-        elif matched and level == "Err" and component in ("TSimulation", "TSimulationHandl", "PVsystCLI"):
-            reason = reason or detail
-            if component == "TSimulation":
-                reason = detail
+            if matched:
                 break
-    reason = re.sub(r"[0-9a-fA-F]{32,}", "[internal]", reason)
-    reason = re.sub(r'(?:[a-zA-Z]:[\\/]|[\\/]{2}|(?<!\w)/)[^"]*', "[path]", reason)
-    return " ".join(reason.split())[:240]
+            matched = detail.replace('"', "").startswith(f"run-simulation -w:{directory} ")
+        elif matched:
+            lowered = detail.casefold()
+            if level == "Err":
+                if component == "TSimulation":
+                    preferred = detail
+                    break
+                if component in ("TSimulationHandl", "PVsystCLI"):
+                    component_detail = component_detail or detail
+                if any(clue in lowered for clue in clues):
+                    fallback_specific = fallback_specific or detail
+                fallback_err = fallback_err or detail
+            elif level == "Warn" and any(clue in lowered for clue in clues):
+                fallback_warn = fallback_warn or detail
+    return _sanitize_detail(preferred or component_detail or fallback_specific or fallback_err or fallback_warn)
+
+
+def _transcript_detail(transcript: bytes) -> str:
+    clues = ("grid storage:", "error:", "not well defined", "cannot be executed")
+    fallback = ""
+    for line in transcript.decode("utf-8-sig", errors="replace").splitlines():
+        detail = line.strip()
+        lowered = detail.casefold()
+        if detail and any(clue in lowered for clue in clues):
+            if any(clue in lowered for clue in clues[:1] + clues[2:]):
+                return _sanitize_detail(detail)
+            fallback = fallback or detail
+    return _sanitize_detail(fallback)
 
 
 def _admin_error(directory, started):
@@ -499,8 +531,10 @@ def _check_exit(command, code, transcript, directory, started):
         message = "PVsystCLI rejected simulation inputs or failed to write results"
     else:
         return
-    if command == "run-simulation" and (detail := _admin_error(directory, started)):
-        message = f"{message}. {detail}"
+    if command == "run-simulation":
+        detail = _admin_error(directory, started) or _transcript_detail(transcript)
+        if detail:
+            message = f"{message}. {detail}"
     raise ValueError(message)
 
 

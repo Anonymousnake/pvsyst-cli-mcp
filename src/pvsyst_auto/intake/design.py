@@ -1,7 +1,9 @@
 """Decode shallow design objects into the frozen physical input types."""
 
 from dataclasses import MISSING, fields, is_dataclass, replace
+from datetime import date, datetime
 import json
+import math
 
 from .. import domain
 from ..domain import require
@@ -209,8 +211,53 @@ def _storage_fields(value):
     return raw
 
 
+def _outage(value, index):
+    path = f"storage.unavailability_periods[{index}]"
+    raw = _object(value, path, {"start_hour", "date_beg", "start", "duration_hours"})
+    selectors = [key for key in ("start_hour", "date_beg", "start") if key in raw]
+    require(len(selectors) == 1, f"{path} requires exactly one start selector")
+    duration = raw.get("duration_hours")
+    valid_duration = ((type(duration) is int and 1 <= duration <= 8760)
+                      or (type(duration) is float and math.isfinite(duration)
+                          and duration.is_integer() and 1 <= duration <= 8760))
+    require(valid_duration,
+            f"{path}.duration_hours must be a positive whole number in 1..8760")
+    duration = int(duration)
+    selector = selectors[0]
+    if selector == "start_hour":
+        start_hour = raw[selector]
+        require(type(start_hour) is int and 0 <= start_hour < 8760,
+                f"{path}.start_hour must be an integer in 0..8759")
+    else:
+        text = raw[selector]
+        require(type(text) is str, f"{path}.{selector} must be a date-time string")
+        parsed = None
+        for pattern in ("%m-%d %H:%M", "%Y-%m-%d %H:%M", "%d/%m/%y %H:%M"):
+            try:
+                candidate = datetime.strptime(text, pattern)
+            except ValueError:
+                continue
+            if candidate.strftime(pattern) != text:
+                continue
+            try:
+                parsed = datetime.combine(date(2001, candidate.month, candidate.day), candidate.time())
+            except ValueError:
+                parsed = None
+            if parsed is not None:
+                break
+        require(parsed is not None and parsed.minute == 0 and parsed.second == 0,
+                f"{path}.{selector} must use MM-DD HH:00, YYYY-MM-DD HH:00, or DD/MM/YY HH:00")
+        start_hour = (parsed.date().timetuple().tm_yday - 1) * 24 + parsed.hour
+    require(start_hour + duration <= 8760, f"{path}: start_hour + duration_hours exceeds 8760")
+    return domain.GridOutage(start_hour, duration)
+
+
 def _storage(value, references) -> domain.StorageSpec:
     raw = _storage_fields(value)
+    if "unavailability_periods" in raw:
+        periods = raw["unavailability_periods"]
+        require(type(periods) is list, "storage.unavailability_periods must be a list")
+        raw["unavailability_periods"] = tuple(_outage(item, i) for i, item in enumerate(periods))
     if raw.get("battery") is not None:
         ref = component_reference(raw["battery"], "BTR", "storage.battery")
         if any(kind == "BTR" for kind, _ in references):
@@ -283,6 +330,12 @@ def _properties(record, path, raw):
             supplied = "mode" in raw.get(key, {}) if raw is not None else value is not None
             yield _origin(path + "." + key + ".mode", "partition" if value else "linear", supplied)
         name = path + "." + key
+        if key == "unavailability_periods":
+            supplied = key in raw if raw is not None else value != member.default
+            serializable = [{"start_hour": item.start_hour, "duration_hours": item.duration_hours}
+                            for item in value]
+            yield _origin(name, serializable, supplied)
+            continue
         if isinstance(value, domain.Topology):
             yield _origin(name, f"{value.name} ({len(value.strings)} strings)", True)
         elif is_dataclass(value):

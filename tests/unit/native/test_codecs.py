@@ -1,6 +1,7 @@
 """Source-only checks for the native byte boundaries and W1 result projections."""
 
 from dataclasses import FrozenInstanceError
+from datetime import datetime, timezone
 from hashlib import sha256
 from math import exp
 from pathlib import Path
@@ -11,10 +12,23 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+import pvsyst_auto.domain as domain
 from pvsyst_auto.domain import NativeComponentSnapshot, NativeField
 from pvsyst_auto.native import catalog, variant
 from pvsyst_auto.native.codecs import decode_component, decode_sfi_csv
 from pvsyst_auto.native.pvobject import PVField, PVObject, parse_pvobjects
+from pvsyst_auto.native.storage import render_grid_storage_block, render_load_block, system_storage_fields, verify_storage_readback
+from pvsyst_auto.native.windows import _check_exit, _simulation_detail
+
+def _weak_fixture():
+    start = int(datetime(2027, 1, 1, tzinfo=timezone.utc).timestamp())
+    weather = SimpleNamespace(cadence_seconds=3600, timestamps_utc=tuple(start + i * 3600 for i in range(8760)))
+    station = SimpleNamespace(offset=0)
+    load = domain.LoadSeries("b" * 64, weather.timestamps_utc, 3600, (1.,) * 8760)
+    storage = domain.ResolvedStorage("Bank", "B.BTR", 1, 1, 400, 10, 8, "WeakGrid", "PVAvailable",
+                                    "Immediate", 1, 1, .1, .95, .5, .1, 97, 96, 97, 96, has_load=True,
+                                    unavailability_periods=(domain.GridOutage(0, 2),))
+    return storage, station, weather, load
 
 
 class NativeProjectionTests(unittest.TestCase):
@@ -157,6 +171,37 @@ class NativeProjectionTests(unittest.TestCase):
             self.columnar.return_value = None if buffers is None else (["date", "E_Grid"], buffers, 1, 0, None, None)
             with self.subTest(buffers=buffers), self.assertRaises(ValueError):
                 decode_sfi_csv(data)
+
+    def test_weak_grid_unavailability_roundtrip_and_tamper(self):
+        storage, station, weather, load = _weak_fixture()
+        grid = render_grid_storage_block(storage, station=station, weather=weather)
+        self.assertTrue(any(line.strip() == "PVObject_GridUnavail=pvUnavail" for line in grid))
+        self.assertTrue(any(line.strip() == "Day_0101=+0+0+G8" + "+G8" * 21 for line in grid))
+        body = [line.strip() for line in [*render_load_block(load, station, weather), *grid]]
+        system = ["Flags=$10000040", *system_storage_fields(storage, "B.BTR")]
+        verify_storage_readback(storage, body, system, 0x00080000)
+        tampered = list(body)
+        day = next(i for i in range(body.index("PVObject_GridUnavail=pvUnavail"), len(body)
+                   ) if body[i].startswith("Day_0101="))
+        tampered[day] = tampered[day].replace("+0", "+G8", 1)
+        with self.assertRaises(ValueError):
+            verify_storage_readback(storage, tampered, system, 0x00080000)
+        start, end = body.index("PVObject_GridUnavail=pvUnavail"), body.index("End of PVObject pvUnavail")
+        with self.assertRaises(ValueError):
+            verify_storage_readback(storage, body[:start] + body[end + 1:], system, 0x00080000)
+
+    def test_native_diagnostic_fallbacks_are_scoped_and_sanitized(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = (f"|Norm|PVsystCLI|CMD INPUT|run-simulation -w:{root} -p:A.PRJ\n"
+                    f"|Err|TGridStorage||Grid storage: The grid Unavailability profile is not well defined. {root}/x\n"
+                    f"|Norm|PVsystCLI|CMD INPUT|run-simulation -w:{root}2 -p:A.PRJ\n"
+                    "|Err|TSimulation||later").encode()
+            self.assertIn("Grid storage: The grid", _simulation_detail(data, root))
+            transcript = f"Simulation done in 1s\nGrid storage: The grid Unavailability profile is not well defined. {root}/x".encode()
+            with self.assertRaisesRegex(ValueError, r"Grid storage:.*\[path\]") as error:
+                _check_exit("run-simulation", 0, transcript, root, 0)
+            self.assertNotIn(str(root), str(error.exception))
 
     def test_returned_channels_must_match_the_source_in_order(self):
         data = b"date;E_Grid;EArray\n;kWh;kWh\n1/1/24 0:0;1;2\n"
