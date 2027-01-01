@@ -79,7 +79,7 @@ class PVsystCLI:
 
         def revalidate():
             self.validate(simulation.plan.runtime)
-            inventory(simulation.workspace, simulation.plan, completed=False)
+            inventory(simulation.workspace, simulation.plan, completed=False, phase="pre_dispatch")
             verify_profile(self.profile)
 
         run_contained(argv, simulation.workspace, self.timeout, resumed, before_resume=revalidate)
@@ -189,7 +189,8 @@ class WorkspaceRun:
         with protect_profile(self.profile, self.simulation.workspace):
             require(self.profile == self.transport.profile, "profile changed before dispatch")
             self.transport.validate(plan.runtime)
-            require(self._inputs() == inventory(self.simulation.workspace, plan, completed=False),
+            require(self._inputs() == inventory(self.simulation.workspace, plan, completed=False,
+                                                phase="pre_dispatch"),
                     "inputs changed before dispatch")
             verify_profile(self.profile)
             self.transport.dispatch(self.simulation, self.launch.started)
@@ -204,7 +205,8 @@ class WorkspaceRun:
 
     def seal_receipt(self) -> NativeReceipt:
         require(self.phase == "verified", "mandatory_readback")
-        inventory(self.simulation.workspace, self.simulation.plan, completed=True, expect_pdf=self.expect_pdf)
+        inventory(self.simulation.workspace, self.simulation.plan, completed=True, expect_pdf=self.expect_pdf,
+                  phase="seal")
         data = read_regular(self.simulation.result, within=self.simulation.workspace)
         require(digest(data) == self.observations[2], "result changed before sealing")
         receipt = self.launch.seal(self.observations)

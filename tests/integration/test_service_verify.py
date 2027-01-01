@@ -314,7 +314,10 @@ class ServiceVerificationTests(unittest.TestCase):
             self.assertEqual(len(hourly["entries"]), 1)
             choice = service.compare(root, study_id="options", candidates=(
                 dict(name="original", run_id=key), dict(name="invalid", design={"geometry": {"width_m": -1}})))
-            self.assertEqual(choice["recommendation"], "original")
+            self.assertEqual((choice["status"], choice["comparison_complete"], choice["succeeded_count"],
+                              choice["failed_count"], choice["failed_candidates"]),
+                             ("partial", False, 1, 1, ["invalid"]))
+            self.assertFalse({"winner", "recommendation", "selected_id"} & choice.keys())
             self.assertEqual(choice["candidates"][1]["status"], "error")
             (root / "price.json").write_text('{"export_rate":0.5,"cost_per_w":2}')
             priced = service.reprice(root, pricing="price.json", study_id="options")

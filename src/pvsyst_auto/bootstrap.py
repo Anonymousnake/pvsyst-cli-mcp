@@ -1,6 +1,7 @@
 """Composition root for the product CLI and MCP server."""
 
 from functools import cached_property
+from hashlib import sha256
 from importlib.metadata import EntryPoint, PackageNotFoundError, distribution
 import os
 from pathlib import Path
@@ -34,6 +35,20 @@ def build_service(provider: NativeProvider, *, extensions=()) -> StudyService:
         return NativeWorkspaceSession(backend)
 
     return StudyService(provider, sessions, extensions=enabled)
+
+
+def _native_workspace(root: Path) -> Path:
+    override = os.environ.get("PVSYST_NATIVE_WORKSPACE")
+    if override:
+        path = Path(override)
+        if not path.is_absolute():
+            raise ValueError("absolute native workspace required")
+        return path
+    local_app = os.environ.get("LOCALAPPDATA")
+    if os.name == "nt" and local_app and Path(local_app).is_absolute():
+        digest = sha256(str(root).casefold().encode("utf-8")).hexdigest()[:16]
+        return Path(local_app) / "pvsyst-cli-mcp" / "native-runs" / digest
+    return root / ".pvsyst" / "native"
 
 
 class OfflineProvider:
@@ -81,7 +96,7 @@ def _provider(root):
         return OfflineProvider()
     executable = base if override is not None else base / "PVsyst8.1.7" / "PVsystCLI.exe"
     factory, = factories
-    return factory.load()(executable, root / ".pvsyst" / "native")
+    return factory.load()(executable, _native_workspace(root))
 
 
 def build_operations(*, root=None, provider=None):
