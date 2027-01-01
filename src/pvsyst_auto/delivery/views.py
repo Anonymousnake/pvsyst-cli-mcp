@@ -31,12 +31,12 @@ def display_text(value):
 def _storage_observations(totals):
     values = {key: totals[channel] for channel, key in _STORAGE.items() if channel in totals}
     supplied = None
-    if "E_User" in totals and "EFrGrid" in totals:
-        supplied = totals["E_User"] - totals["EFrGrid"]
-        if totals["E_User"] > 0:
-            values["autarky_ratio"] = supplied / totals["E_User"]
-    if supplied is None and "EDirUse" in totals and "EBatDis" in totals:
-        supplied = totals["EDirUse"] + totals["EBatDis"]
+    if "EDirUse" in totals or "EBatDis" in totals:
+        supplied = totals.get("EDirUse", 0.0) + totals.get("EBatDis", 0.0) - totals.get("CL_InvB", 0.0)
+    elif "E_User" in totals and "EFrGrid" in totals:
+        supplied = totals["E_User"] - totals["EFrGrid"] - totals.get("E_Miss", 0.0)
+    if supplied is not None and totals.get("E_User", 0) > 0:
+        values["autarky_ratio"] = supplied / totals["E_User"]
     if supplied is not None and totals.get("EOutInv", 0) > 0:
         values["self_consumption_ratio"] = supplied / totals["EOutInv"]
     return values
@@ -66,14 +66,14 @@ def _ac_balance(totals):
 
 
 def _useful_energy_kwh(totals):
-    """Count export and on-site supply once, preferring the load and import meters."""
+    """Count export and on-site solar supply once, excluding unmet load (E_Miss)."""
     grid = totals.get("E_Grid")
     if grid is None:
         return None
-    if "E_User" in totals and "EFrGrid" in totals:
-        return grid + (totals["E_User"] - totals["EFrGrid"])
     if "EDirUse" in totals or "EBatDis" in totals:
         return grid + totals.get("EDirUse", 0.0) + totals.get("EBatDis", 0.0) - totals.get("CL_InvB", 0.0)
+    if "E_User" in totals and "EFrGrid" in totals:
+        return grid + (totals["E_User"] - totals["EFrGrid"] - totals.get("E_Miss", 0.0))
     return grid
 
 

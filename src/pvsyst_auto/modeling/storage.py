@@ -78,6 +78,9 @@ def _modes(spec, load, limit):
                 "weak_grid native storage requires non-empty storage.unavailability_periods")
         outage_hours = {hour for period in spec.unavailability_periods
                         for hour in range(period.start_hour, period.start_hour + period.duration_hours)}
+        require(len(outage_hours) >= 18,
+                "weak_grid native storage requires at least 18 outage hours per year (~0.2%) for PVsyst 8.1.7; "
+                "use self_consumption for shorter or zero outages")
         require(len(outage_hours) < 8760, "weak_grid storage unavailability cannot cover all 8760 hours")
     else:
         require(not spec.unavailability_periods,

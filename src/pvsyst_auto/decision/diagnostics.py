@@ -402,14 +402,14 @@ def _receipt_stream(receipt, channels):
 
 
 def _useful_energy_kwh(totals):
-    """Count export and on-site supply once, preferring the load and import meters."""
+    """Count export and on-site solar supply once, excluding unmet load (E_Miss)."""
     grid = totals.get("E_Grid")
     if grid is None:
         return None
-    if "E_User" in totals and "EFrGrid" in totals:
-        return grid + (totals["E_User"] - totals["EFrGrid"])
     if "EDirUse" in totals or "EBatDis" in totals:
         return grid + totals.get("EDirUse", 0.0) + totals.get("EBatDis", 0.0) - totals.get("CL_InvB", 0.0)
+    if "E_User" in totals and "EFrGrid" in totals:
+        return grid + (totals["E_User"] - totals["EFrGrid"] - totals.get("E_Miss", 0.0))
     return grid
 
 

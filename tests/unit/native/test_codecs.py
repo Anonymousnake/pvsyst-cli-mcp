@@ -27,7 +27,7 @@ def _weak_fixture():
     load = domain.LoadSeries("b" * 64, weather.timestamps_utc, 3600, (1.,) * 8760)
     storage = domain.ResolvedStorage("Bank", "B.BTR", 1, 1, 400, 10, 8, "WeakGrid", "PVAvailable",
                                     "Immediate", 1, 1, .1, .95, .5, .1, 97, 96, 97, 96, has_load=True,
-                                    unavailability_periods=(domain.GridOutage(0, 2),))
+                                    unavailability_periods=(domain.GridOutage(0, 20),))
     return storage, station, weather, load
 
 
@@ -176,14 +176,14 @@ class NativeProjectionTests(unittest.TestCase):
         storage, station, weather, load = _weak_fixture()
         grid = render_grid_storage_block(storage, station=station, weather=weather)
         self.assertTrue(any(line.strip() == "PVObject_GridUnavail=pvUnavail" for line in grid))
-        self.assertTrue(any(line.strip() == "Day_0101=+G8+G8+0" + "+0" * 21 for line in grid))
+        self.assertTrue(any(line.strip() == "Day_0101=" + "+0" * 20 + "+G8" * 4 for line in grid))
         body = [line.strip() for line in [*render_load_block(load, station, weather), *grid]]
         system = ["Flags=$10000040", *system_storage_fields(storage, "B.BTR")]
         verify_storage_readback(storage, body, system, 0x00080000)
         tampered = list(body)
         day = next(i for i in range(body.index("PVObject_GridUnavail=pvUnavail"), len(body)
                    ) if body[i].startswith("Day_0101="))
-        tampered[day] = tampered[day].replace("+G8", "+0", 1)
+        tampered[day] = tampered[day].replace("+0", "+G8", 1)
         with self.assertRaises(ValueError):
             verify_storage_readback(storage, tampered, system, 0x00080000)
         start, end = body.index("PVObject_GridUnavail=pvUnavail"), body.index("End of PVObject pvUnavail")

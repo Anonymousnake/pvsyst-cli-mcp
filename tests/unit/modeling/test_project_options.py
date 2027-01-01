@@ -90,11 +90,15 @@ class ProjectOptionsTests(SurveyCase):
         with self.assertRaisesRegex(ValueError, "non-empty storage.unavailability_periods"):
             resolve_storage(domain.StorageSpec(strategy="weak_grid", energy_kwh=20), btr,
                             load=load, battery_file="Battery.BTR")
-        periods = [{"start_hour": 2, "duration_hours": 1}, {"date_beg": "02-01 03:00", "duration_hours": 4.0}]
+        periods = [{"start_hour": 2, "duration_hours": 14}, {"date_beg": "02-01 03:00", "duration_hours": 4.0}]
         spec = _storage({"strategy": "weak_grid", "energy_kwh": 20, "unavailability_periods": periods}, ())
-        self.assertEqual(spec.unavailability_periods, (domain.GridOutage(2, 1), domain.GridOutage(747, 4)))
+        self.assertEqual(spec.unavailability_periods, (domain.GridOutage(2, 14), domain.GridOutage(747, 4)))
         bank = resolve_storage(spec, btr, load=load, battery_file="Battery.BTR")
         self.assertEqual(bank.unavailability_periods, spec.unavailability_periods)
+        with self.assertRaisesRegex(ValueError, "at least 18 outage hours"):
+            resolve_storage(domain.StorageSpec(strategy="weak_grid", energy_kwh=20,
+                                               unavailability_periods=(domain.GridOutage(2, 4),)),
+                            btr, load=load, battery_file="Battery.BTR")
         with self.assertRaisesRegex(ValueError, "requires weak_grid"):
             resolve_storage(_storage({"strategy": "self_consumption", "energy_kwh": 20,
                                       "unavailability_periods": periods}, ()), btr,

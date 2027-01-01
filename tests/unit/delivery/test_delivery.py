@@ -46,7 +46,7 @@ class ReportTests(unittest.TestCase):
         self.assertNotIn("有效发电量", plain)
         self.assertNotIn("储能与光储平衡", plain)
         self.assertNotIn("(BOM)", plain)
-        values = dict(EOutInv=10, E_User=8, EFrGrid=2, EDirUse=4, EBatCh=0, EBatDis=1, CL_Chrg=0.3, CL_InvB=0.2)
+        values = dict(EOutInv=10, E_User=8, EFrGrid=2, EDirUse=4, EBatCh=0, EBatDis=2.2, CL_Chrg=0.3, CL_InvB=0.2)
         values.update(E_Grid=3, EACOhmL=1)
         series = tuple(domain.IntervalSeries(k, "kWh", (0,), (v,)) for k, v in values.items())
         model = SimpleNamespace(spec=SimpleNamespace(ledger=SimpleNamespace(facts=())))

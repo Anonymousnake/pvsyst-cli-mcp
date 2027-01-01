@@ -144,7 +144,8 @@ def _availability(storage):
     for period in storage.unavailability_periods:
         for hour in range(period.start_hour, period.start_hour + period.duration_hours):
             available[hour] = False
-    require(0 < available.count(False) < 8760, "weak_grid storage requires mixed grid availability")
+    outages = available.count(False)
+    require(18 <= outages < 8760, "weak_grid storage requires between 18 and 8759 outage hours per year")
     return available
 
 
@@ -158,7 +159,7 @@ def _unavailability_rows(storage, year):
         "        DateEnd=31/12/" + year + " 23:00", "        WRFactor=1000.0",
     ]
     for day, key in enumerate(_days()):
-        rows.append(f"          {key}=" + "".join(_token(0 if value else 1000)
+        rows.append(f"          {key}=" + "".join(_token(1000 if value else 0)
                                                    for value in available[24 * day:24 * (day + 1)]))
     rows.extend(["        End of Data", "      End of VarSimul=viGrdUnav", "    End of PVObject pvUnavail"])
     return rows
@@ -250,7 +251,7 @@ def _check_dispatch(storage, block, load_dates=None):
                 and _field(nested, "DateEnd") == load_dates[1],
                 "grid unavailability dates do not match pvLoad")
         available = _availability(storage)
-        expected_days = [f"{key}=" + "".join(_token(0 if value else 1000)
+        expected_days = [f"{key}=" + "".join(_token(1000 if value else 0)
                                                for value in available[24 * day:24 * (day + 1)])
                          for day, key in enumerate(_days())]
         expected_nested = ["Comment=MCP explicit grid availability snapshot", "Flags=$00", "DefMode=Periods",
