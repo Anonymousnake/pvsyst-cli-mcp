@@ -48,7 +48,9 @@ def _settings(spec, candidate):
     require(costs.get("currency", "USD") == "USD", "routing costs require USD")
     require(isinstance(merged.get("zone_orientation_map", {}), Mapping), "expected a zone_orientation_map object")
     for key in ("module_lead_usable_m", "module_lead_reach_m"):
-        if key in merged:
+        if merged.get(key) is None:
+            merged.pop(key, None)
+        else:
             require(finite_number(merged[key]) >= 0, f"expected non-negative {key}")
     return merged
 
@@ -122,8 +124,8 @@ def _sizing(spec, kind):
                 cable_prices_usd_m=_prices(spec, kind))
 
 
-def _jumpers(network, route, string, usable, reach):
-    """Only the excess over the factory leads adds conductor. The tray carries the full route."""
+def _jumpers(network, used_edges, string, usable, reach):
+    """Only extensions and physical detours occupy tray. Factory leads offset conductor length."""
     modules = zip(string["module_ids"], string["module_zones"], string["module_points"],
                   string["module_extents"], strict=True)
     for (source, zone_a, a, (w1, l1)), (target, zone_b, b, (w2, l2)) in pairwise(modules):
@@ -135,13 +137,17 @@ def _jumpers(network, route, string, usable, reach):
         # Allow for round-off when subtracting absolute coordinates at the lead limit.
         tolerance = 4 * max(map(ulp, a + b))
         over_reach = reach is not None and center > reach + tolerance
-        if cross_zone or gap > usable + tolerance or over_reach or network.segment_blocked(a, b):
-            path = route(a, b, source, target, "dc_jumper")
-            yield path, dict(from_module_id=source, to_module_id=target, from_zone=zone_a, to_zone=zone_b,
-                             cross_zone=cross_zone, center_distance_m=center, edge_gap_m=gap,
-                             routed_m=path.one_way_m, usable_lead_m=usable,
-                             extension_m=max(0.0, path.one_way_m - usable),
-                             uses_crossing_ids=list(path.uses_crossing_ids))
+        blocked = network.segment_blocked(a, b)
+        if not (cross_zone or gap > usable + tolerance or over_reach or blocked):
+            continue
+        path = network.route_path(a, b, source_id=source, target_id=target, kind="dc_jumper", used_edges=used_edges)
+        extension = path.one_way_m - usable if path.one_way_m > usable + tolerance else 0.0
+        if not blocked and extension == 0:
+            continue
+        yield path, dict(from_module_id=source, to_module_id=target, from_zone=zone_a, to_zone=zone_b,
+                         cross_zone=cross_zone, center_distance_m=center, edge_gap_m=gap,
+                         routed_m=path.one_way_m, usable_lead_m=usable, extension_m=extension,
+                         uses_crossing_ids=list(path.uses_crossing_ids))
 
 
 def _route_circuits(network, strings, siting, spec, vmp, imp, power, voltage, phases):
@@ -161,7 +167,8 @@ def _route_circuits(network, strings, siting, spec, vmp, imp, power, voltage, ph
         plus = route(string["first_module_m"], end, f"{sid}+", inv, "dc_pos")
         minus = route(string["last_module_m"], end, f"{sid}-", inv, "dc_neg")
         paths, jumpers = [plus, minus], []
-        for path, jumper in _jumpers(network, route, string, usable, spec.get("module_lead_reach_m")):
+        for path, jumper in _jumpers(network, used_edges, string, usable, spec.get("module_lead_reach_m")):
+            used_edges.update(path.edge_keys)
             paths.append(path)
             jumpers.append(jumper)
         extension = fsum(j["extension_m"] for j in jumpers)

@@ -11,6 +11,7 @@ from pvsyst_auto.extensions.routing_network import (
     CrossingPoint, KeepOutZone, RoutableNetwork3D, VerticalShaft,
     load_module_placements, shared_tray_summary,
 )
+from pvsyst_auto.extensions.routing_sizing import size_circuit_cable
 
 
 class RoutingTests(unittest.TestCase):
@@ -121,6 +122,8 @@ class RoutingTests(unittest.TestCase):
         self.assertAlmostEqual(row["resistance_mohm"], resistance)
         self.assertAlmostEqual(row["purchase_m"], loop * 1.08)
         self.assertEqual(plan["native_wiring"]["dc_by_subarray_mohm"]["1"][0], round(resistance, 3))
+        with self.assertRaisesRegex(ValueError, "pass either one_way_m or loop_m, not both"):
+            size_circuit_cable(kind="dc", one_way_m=0, loop_m=loop, design_current_a=10, system_voltage_v=120)
 
     def test_cross_zone_and_same_zone_jumpers_share_a_gutter_bridge(self):
         plan = self._plan([(0, 0, "A"), (2, 0, "B"), (2, 2, "A"), (0, 2, "A")],
@@ -142,7 +145,7 @@ class RoutingTests(unittest.TestCase):
 
     def test_adjacent_modules_need_no_extension_unless_reach_is_exceeded(self):
         points = [(0, 0, "A"), (2.2, 0, "A")]
-        row, = self._plan(points)["string_schedule"]
+        row, = self._plan(points, module_lead_usable_m=None, module_lead_reach_m=None)["string_schedule"]
         self.assertEqual((row["jumper_count"], row["jumper_extension_m"]), (0, 0.0))
         plan = self._plan(points, candidate=dict(module_lead_reach_m=1.8, module_lead_usable_m=1.5))
         self.assertAlmostEqual(plan["bom"]["dc_jumper_extension_m"], 0.7)
@@ -150,3 +153,5 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(origins["routing.module_lead_reach_m"], "user_assumption")
         self.assertNotIn("出厂引线", "".join(plan["unverified_items"]))
         self.assertEqual(self._plan(points, module_lead_usable_m=0)["bom"]["dc_jumper_extension_m"], 2.2)
+        bom = self._plan([(0, 0, "A"), (1.2, 0, "B"), (1.2, 2, "B"), (0, 2, "A")])["bom"]
+        self.assertEqual((bom["dc_jumper_count"], bom["shared_tray_m"]), (0, 5))

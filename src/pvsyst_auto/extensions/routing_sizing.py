@@ -506,6 +506,8 @@ def _electrical_options(amps, *, minimum, derating, current, voltage, max_drop, 
 def _circuit_lengths(dc, one_way_m, loop_m):
     """Return equivalent one-way metres and the conductor length used for resistance."""
     if loop_m is not None:
+        if one_way_m is not None:
+            raise ValueError("pass either one_way_m or loop_m, not both")
         if not dc:
             raise ValueError("loop_m is only valid for DC circuits")
         electrical_m = _number(loop_m, "loop_m")
