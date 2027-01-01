@@ -183,6 +183,13 @@ class RoutingSizingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "module_count"):
             routing.load_mppt_schedule([dict(rows[0], module_count=5)])
 
+        staggered = [dict(id=i, zone="W" if i < 7 else "W-ext", pmax_wp=420,
+                          center_m=(i % 3, 3 * (i // 3) + (0, 0.2, 0.1)[i % 3], 0)) for i in range(9)]
+        row = dict(rows[0], parallel_strings=3, module_count=9)
+        chains = routing.cluster_modules_to_strings(staggered, [row], zone_orientation_map={"W": 1, "W-ext": 1})
+        self.assertEqual([(s["zone"], s["module_ids"]) for s in chains],
+                         [("W", (0, 1, 2)), ("W", (5, 4, 3)), ("W+W-ext", (6, 7, 8))])
+
     def test_siting_reserves_the_only_near_slot_for_the_larger_saving(self):
         strings = [dict(inverter_id="A", home_run_start_m=(4, 0, 0)),
                    dict(inverter_id="B", first_module_m=(0, 0, 0), last_module_m=(1, 0, 0))]
@@ -238,3 +245,6 @@ class RoutingSizingTests(unittest.TestCase):
         self.assertEqual(long["dc_by_subarray_mohm"][1], ((225 + 675) / 4, round(225 / 35000, 6)))
         self.assertEqual([r["ac_by_inverter"][0]["length_m"] for r in (short, long)], [20, 60])
         self.assertEqual(long["ac_by_inverter"][0]["parallel_runs"], 2)
+        feeder = mapped(28.64)["ac_by_inverter"][0]
+        cable = domain.CableSpec(feeder["length_m"], feeder["material"], feeder["section_mm2"])
+        self.assertEqual(cable.length_m, 28.6)

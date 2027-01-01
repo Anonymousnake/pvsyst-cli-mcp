@@ -6,7 +6,7 @@ import csv
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from itertools import combinations, pairwise
+from itertools import combinations, pairwise, product
 from math import cos, fsum, gcd, inf, isfinite, radians, sin, sqrt
 from pathlib import Path
 from typing import Literal
@@ -150,14 +150,15 @@ def _module_groups(modules, totals, zone_map):
     return groups
 
 
-def _sweep(modules, angle, axis, reverse):
+def _sweep(modules, angle, axis, reverse, band_m=None):
     """Alternate direction on successive rows in the roof's local XY frame."""
     c, s = cos(angle), sin(angle)
     rows = defaultdict(list)
     for module in modules:
         x, y, z = module.point
         local = x * c - y * s, x * s + y * c
-        rows[round(local[axis], 3)].append((local[1 - axis], z, module))
+        key = round(local[axis], 3) if band_m is None else round(local[axis] / band_m)
+        rows[key].append((local[1 - axis], z, module))
     path = []
     for index, key in enumerate(sorted(rows)):
         row = sorted(rows[key], key=lambda item: item[:2], reverse=bool(index % 2) ^ reverse)
@@ -170,32 +171,33 @@ def _jumper(modules) -> float:
 
 
 def _shortest_sweep(modules, lengths):
-    """Score both row and column sweeps, omitting gaps at string boundaries."""
+    """Prefer exact rows on ties, allowing 1.5 m bands for staggered modules."""
     best, minimum = None, inf
-    for angle in dict.fromkeys((0.0, radians(modules[0].azimuth))):
-        for axis in (1, 0):
-            for reverse in (False, True):
-                path = _sweep(modules, angle, axis, reverse)
-                for ordered in (path, path[::-1]):
-                    start = 0
-                    strings = []
-                    for length in lengths:
-                        strings.append(ordered[start:start + length])
-                        start += length
-                    score = fsum(_jumper(string) for string in strings)
-                    if score < minimum:
-                        best, minimum = strings, score
+    angles = dict.fromkeys((0.0, radians(modules[0].azimuth)))
+    for band_m, angle, axis, reverse in product((None, 1.5), angles, (1, 0), (False, True)):
+        path = _sweep(modules, angle, axis, reverse, band_m)
+        for ordered in (path, path[::-1]):
+            start = 0
+            strings = []
+            for length in lengths:
+                strings.append(ordered[start:start + length])
+                start += length
+            score = fsum(_jumper(string) for string in strings)
+            if score < minimum:
+                best, minimum = strings, score
     return best
 
 
 def _zone_indices(zones, lengths):
-    """Assign longer strings first. A failed set of remaining capacities rules
-    out every permutation of the same partial packing.
+    """Assign whole strings to zones, returning None if a string must span zones.
+
+    Try longer strings first. A failed set of remaining capacities rules out
+    every permutation of the same partial packing.
     """
     free = list(map(len, zones))
     divisor = gcd(*set(lengths))
-    if any(size % divisor for size in free):
-        raise ValueError("zone sizes cannot accommodate whole strings")
+    if min(free) < min(lengths) or any(size % divisor for size in free):
+        return None
     order = sorted(range(len(lengths)), key=lengths.__getitem__, reverse=True)
     chosen, failed = [], set()
     start = 0
@@ -213,7 +215,7 @@ def _zone_indices(zones, lengths):
             break
         else:
             if not chosen:
-                raise ValueError("cannot allocate whole strings without crossing zones")
+                return None
             failed.add(tuple(sorted(free)))
             previous = chosen.pop()
             free[previous] += lengths[order[len(chosen)]]
@@ -225,11 +227,16 @@ def _zone_indices(zones, lengths):
 
 
 def _zone_strings(groups, lengths):
+    """Keep whole strings in a single zone when possible within this orientation."""
     zones = [groups[zone] for zone in sorted(groups)]
     if len(zones) == 1:
         return iter(_shortest_sweep(zones[0], lengths))
+    allocation = _zone_indices(zones, lengths)
+    if allocation is None:
+        modules = [module for zone in zones for module in zone]
+        return iter(_shortest_sweep(modules, lengths))
     result = [None] * len(lengths)
-    for modules, indices in zip(zones, _zone_indices(zones, lengths), strict=True):
+    for modules, indices in zip(zones, allocation, strict=True):
         indices.sort()
         strings = _shortest_sweep(modules, [lengths[i] for i in indices])
         for i, string in zip(indices, strings, strict=True):
@@ -239,11 +246,14 @@ def _zone_strings(groups, lengths):
 
 def _string_record(row, modules, serial):
     first, last = modules[0].point, modules[-1].point
+    zone = modules[0].zone
+    if any(m.zone != zone for m in modules):
+        zone = "+".join(dict.fromkeys(str(m.zone) for m in modules))
     centroid = tuple(fsum(m.point[i] for m in modules) / len(modules) for i in range(3))
     inverter, mppt = f"INV{row['inverter_idx']}", row["mppt"]
     return dict(
         string_id=f"{inverter}-M{mppt}-S{serial}", inverter_id=inverter, mppt=mppt,
-        subarray_id=row["subarray_id"], orientation_id=row["orientation_id"], zone=modules[0].zone,
+        subarray_id=row["subarray_id"], orientation_id=row["orientation_id"], zone=zone,
         module_ids=tuple(m.id for m in modules), module_count=len(modules),
         first_module_m=first, last_module_m=last, centroid_m=centroid,
         home_run_start_m=min((first, last), key=lambda p: _manhattan(p, centroid)),
@@ -560,8 +570,9 @@ def _native_ac(circuits):
         runs = _positive_int(circuit["parallel_runs"], "parallel_runs")
         if material not in ("copper", "aluminium") or section not in AC_SECTIONS_MM2 or runs > 4:
             raise ValueError("invalid AC cable specification")
+        raw_len = _number(circuit["one_way_m"], "one_way_m")
         by_inverter[inverter] = dict(
-            inverter_id=inverter, length_m=_number(circuit["one_way_m"], "one_way_m"),
+            inverter_id=inverter, length_m=max(0.1, round(raw_len, 1)),
             material=material, section_mm2=section, parallel_runs=runs,
         )
     return list(by_inverter.values())
@@ -575,6 +586,7 @@ def aggregate_native_wiring(
     Each string supplies resistance_mohm for both polarities and all runs.
     Equating sum(I_mp² R_string) to (N I_mp)² R_eq preserves the STC loss
     even for unequal routes. AC lengths exclude slack and parallel multipliers.
+    An explicit feeder uses positive tenths of a metre as required by CableSpec.
     """
     vmp = _positive(pan_vmp_v, "pan_vmp_v")
     imp = _positive(pan_imp_a, "pan_imp_a")
