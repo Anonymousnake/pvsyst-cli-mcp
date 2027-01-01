@@ -1,11 +1,18 @@
 """Quarantined AC/DC BESS extension over the retained native kernels."""
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta
+from fractions import Fraction
 import math
 from typing import Literal
 
-from ..decision.settlement import TariffSchedule, settle_columnar_year1
-from ..domain import HoldSet, LoadSeries, NativeReceipt, Settlement
+from ..decision.commercial import pricing_schedule, site_offset
+from ..decision.economics import (
+    _Estimate, _exact, _flows, _investment, _project_irr, _round_minor, calculate_economics,
+)
+from ..decision.settlement import TariffSchedule, _rate_table, settle_columnar_year1, year_one_minor
+from ..domain import HoldSet, InputProvenance, LoadSeries, NativeReceipt, PricingSpec, Settlement
 
 
 _WINDOW_BYTES = 13 * 48
@@ -297,7 +304,293 @@ def settle_bess_year1(receipt: NativeReceipt, *, schedule: TariffSchedule,
     return settle_columnar_year1(receipt, schedule=schedule, load=load)
 
 
+_DEFAULTS = dict(coupling="ac", rte=0.88, soc_min=0.10, soc_max=0.95, soc_init=0.50, reserve=0.10,
+                 allow_grid_charge=False, peak_limit_kw=None, max_daily_cycles=None, dc_dc_eff=0.98, inv_eff=0.98)
+_COST_KEYS = {"capex", "cost_per_kwh", "cost_per_kw", "annual_opex"}
+_SIZES = {"energy_kwh", "bess_kwh", "power_kw", "pcs_kw"}
+_CODES = {name: code for code, name in _STRATEGIES.items()}
+_ENERGY = ("exported_kwh", "imported_kwh", "self_consumed_kwh", "charged_kwh", "discharged_kwh",
+           "total_draw_kwh", "pv_charge_kwh")
+_CLIPPING = ("clipping_recovered_kwh", "baseline_clipped_kwh")
+
+
+def _origin(parameter, value, supplied, *, note=None):
+    kind = "user_assumption" if supplied else "system_default"
+    source = "user_input" if supplied else "BESS dispatch"
+    return asdict(InputProvenance("bess." + parameter, str(value), kind, source, note))
+
+
+def _options(spec, schedule, origins):
+    keys = _DEFAULTS.keys() | _COST_KEYS | {"strategy", "ac_limit_kw"}
+    keys.update({"candidates"} if "candidates" in spec else _SIZES)
+    if spec.keys() - keys:
+        raise ValueError("unknown BESS parameter or sizes supplied outside candidates")
+    tou = (schedule is not None and schedule.periods) or spec.get("peak_limit_kw") is not None
+    defaults = dict(_DEFAULTS, strategy="tou_peak_shaving" if tou else "self_consumption")
+    options = {key: spec.get(key, default) for key, default in defaults.items()}
+    if options["coupling"] not in ("ac", "dc") or options["strategy"] not in _STRATEGIES.values():
+        raise ValueError("unsupported BESS coupling or strategy")
+    for key in ("dc_dc_eff", "inv_eff"):
+        _finite(options[key], key, minimum=0.5, maximum=1.0)
+    if "ac_limit_kw" in spec and spec["ac_limit_kw"] is not None:
+        _finite(spec["ac_limit_kw"], "ac_limit_kw", minimum=0.0)
+    for key in sorted(_COST_KEYS.intersection(spec)):
+        options[key] = _finite(spec[key], key, minimum=0.0)
+    origins.extend(_origin(key, value, key in spec) for key, value in options.items())
+    return options
+
+
+def _size(case, name, alias, prefix, origins):
+    if (name in case) == (alias in case):
+        raise ValueError(f"supply exactly one of {name} or {alias}")
+    key = name if name in case else alias
+    value = _finite(case[key], key, minimum=0.0)
+    origins.append(_origin(prefix + name, value, True, note=alias if key == alias else None))
+    return value
+
+
+def _candidate(case, options, origins, prefix=""):
+    if prefix:
+        if not isinstance(case, Mapping) or case.keys() - _SIZES - {"strategy", "allow_grid_charge"}:
+            raise ValueError("expected BESS candidate sizes and optional strategy and allow_grid_charge")
+        origins.extend(_origin(prefix + key, case[key], True)
+                       for key in ("strategy", "allow_grid_charge") if key in case)
+    strategy = case.get("strategy", options["strategy"])
+    if strategy not in _STRATEGIES.values():
+        raise ValueError("unsupported BESS strategy")
+    capacity = _size(case, "energy_kwh", "bess_kwh", prefix, origins)
+    power = _size(case, "power_kw", "pcs_kw", prefix, origins)
+    return capacity, power, _CODES[strategy], case.get("allow_grid_charge", options["allow_grid_charge"])
+
+
+def _windows(schedule):
+    flags = bytearray(_WINDOW_BYTES)
+    if schedule is not None and schedule.periods:
+        table = _rate_table(schedule.import_rate, schedule.export_rate, schedule.periods)
+        rates = {buy for buy, _ in table if buy is not None}
+        if len(rates) > 1:
+            windows = {min(rates): 1, max(rates): 2}
+            # Settlement starts at January slot 0. The kernel reserves month 0.
+            for slot, (buy, _) in enumerate(table, 48):
+                flags[slot] = windows.get(buy, 0)
+    return bytes(flags)
+
+
+def _month_peaks(months, powers):
+    peaks = [0.0] * 13
+    for month, kw in zip(months, powers, strict=True):
+        peaks[month] = max(peaks[month], kw)
+    return tuple(peaks)
+
+
+def _inputs(series, cadence, offset, load, options, schedule):
+    pv = series.get("EOutInv") if options["coupling"] == "dc" else None
+    pv = pv or series.get("E_Grid")
+    if pv is None:
+        raise ValueError("required_channel_missing: E_Grid")
+    if load is not None and (load.cadence_seconds != cadence or load.timestamps_utc != pv.timestamps_utc):
+        raise ValueError("unaligned load")
+    epoch = datetime(1970, 1, 1) + timedelta(minutes=offset)
+    stamps = [epoch + timedelta(seconds=stamp) for stamp in pv.timestamps_utc]
+    months = tuple(s.month for s in stamps)
+    demand = load.load_kw if load is not None else (0.0,) * len(stamps)
+    dt = cadence / 3600.0
+    return BessInputs(
+        dt=dt, day_keys=tuple(s.year * 10000 + s.month * 100 + s.day for s in stamps),
+        weekends=tuple(int(s.weekday() >= 5) for s in stamps), months=months, hours=tuple(s.hour for s in stamps),
+        pv_kw=tuple(max(0.0, sample) / dt for sample in pv.samples), load_kw=demand, has_load=load is not None,
+        soc_min_f=options["soc_min"], soc_max_f=options["soc_max"], soc_init_f=options["soc_init"],
+        reserve_f=options["reserve"], rte=options["rte"], allow_grid_ch=options["allow_grid_charge"],
+        peak_limit_cfg=options["peak_limit_kw"], max_daily_cycles=options["max_daily_cycles"],
+        has_dc=schedule is not None and schedule.demand_rate_per_kw is not None,
+        win_flags=_windows(schedule), base_month_peaks=_month_peaks(months, demand), max_load=max(demand),
+    )
+
+
+def _single(inputs, series, options, spec, origins):
+    capacity, power, strategy, _ = _candidate(spec, options, origins)
+    if options["coupling"] == "ac":
+        return dispatch_tou_peak_shaving(inputs, bess_kwh=capacity, pcs_kw=power, strategy_code=strategy)
+    if "IL_Pmax" not in series:
+        raise ValueError("required_channel_missing: IL_Pmax for DC clipping recovery")
+    clipped = tuple(sample / inputs.dt for sample in series["IL_Pmax"].samples)
+    limit = spec.get("ac_limit_kw") or max(inputs.pv_kw, default=0.0)
+    origins.append(_origin("ac_limit_kw", limit, bool(spec.get("ac_limit_kw"))))
+    return dispatch_dc_coupled(inputs, clipped, bess_kwh=capacity, pcs_kw=power, strategy_code=strategy,
+                               dc_dc_eff=options["dc_dc_eff"], inv_eff=options["inv_eff"], ac_limit_kw=limit)
+
+
+def _summary(result):
+    names = _ENERGY + (_CLIPPING if result.coupling == "dc" else ()) + ("grid_charge_kwh", "max_day_draw_kwh")
+    energy = {key: _finite(value, key) for key, value in zip(names, result.energy, strict=True)}
+    if len(result.monthly_peaks) != 13:
+        raise ValueError("expected thirteen BESS monthly peak slots")
+    peaks = [_finite(value, "monthly_peak_kw", minimum=0.0) for value in result.monthly_peaks[1:]]
+    if result.bess_kwh > 0:
+        energy["equivalent_full_cycles"] = energy["discharged_kwh"] / result.bess_kwh
+    return dict(coupling=result.coupling, strategy=result.strategy, energy_kwh=result.bess_kwh,
+                power_kw=result.pcs_kw, energy_accounting=energy, monthly_peaks_kw=peaks)
+
+
+@dataclass(frozen=True, slots=True)
+class _PVReference:
+    revenue_minor: Fraction
+    generation: float
+    exported: float
+    imported: float
+    peak_sum: float
+    sell: float
+    buy: float
+    grid_charge_rate: float
+
+    def change(self, row, demand_rate):
+        energy = row["energy_accounting"]
+        extra_export = energy["exported_kwh"] - self.exported
+        avoided_import = self.imported - energy["imported_kwh"]
+        # Grid charging is already included in the kernel's imported energy.
+        charge = energy["grid_charge_kwh"]
+        reduction = self.peak_sum - math.fsum(row["monthly_peaks_kw"])
+        benefit = (_exact(extra_export) * _exact(self.sell)
+                   + _exact(avoided_import) * _exact(self.buy)
+                   + _exact(charge) * (_exact(self.buy) - _exact(self.grid_charge_rate))
+                   + _exact(reduction) * _exact(demand_rate or 0))
+        return benefit, self.generation + extra_export + avoided_import
+
+
+def _weighted_rate(rates, powers):
+    total = math.fsum(powers)
+    if not total:
+        return math.fsum(rates) / len(rates)
+    return math.fsum(rate * kw for rate, kw in zip(rates, powers, strict=True)) / total
+
+
+def _pv_reference(receipt, schedule, load, inputs):
+    """Anchor the estimate to signed PV settlement. Dispatch sees only nonnegative PV."""
+    grid = next(series for series in receipt.readback.series if series.variable == "E_Grid")
+    table = _rate_table(schedule.import_rate, schedule.export_rate, schedule.periods)
+    slots = [(month - 1) * 48 + weekend * 24 + hour for month, weekend, hour
+             in zip(inputs.months, inputs.weekends, inputs.hours, strict=True)]
+    sell = [table[slot][1] for slot in slots]
+    buy = [table[slot][0] if table[slot][0] is not None else table[slot][1] for slot in slots]
+    net = [kw - max(0.0, sample) / inputs.dt for kw, sample in zip(inputs.load_kw, grid.samples, strict=True)]
+    exports = [max(0.0, -kw) for kw in net]
+    imports = [max(0.0, kw) for kw in net]
+    return _PVReference(
+        Fraction(year_one_minor(receipt, schedule, load)), math.fsum(grid.samples),
+        math.fsum(exports) * inputs.dt, math.fsum(imports) * inputs.dt,
+        math.fsum(_month_peaks(inputs.months, imports)), _weighted_rate(sell, exports),
+        _weighted_rate(buy, imports), min(buy),
+    )
+
+
+def _storage_cost(row, options, scale):
+    if "capex" in options:
+        capital = _exact(options["capex"])
+    else:
+        capital = (_exact(options.get("cost_per_kwh", 0)) * _exact(row["energy_kwh"])
+                   + _exact(options.get("cost_per_kw", 0)) * _exact(row["power_kw"]))
+    annual = _exact(options["annual_opex"]) if "annual_opex" in options else capital * _exact(0.015)
+    return capital * scale, annual * scale
+
+
+def _combined(metrics, pricing, scale, capital, annual, revenue, delivered):
+    """Use the PV cash-flow convention and net energy delivered after storage losses."""
+    flows = list(_flows(capital, annual, revenue, pricing))
+    metrics.update(capex=_round_minor(capital) / scale, annual_opex=_round_minor(annual) / scale,
+                   year1_net_cashflow=_round_minor(revenue - annual) / scale,
+                   npv=_round_minor(sum(flow[4] for flow in flows)) / scale)
+    try:
+        metrics["irr_pct"] = _project_irr([flow[3] for flow in flows], metrics["warnings"])
+    except ArithmeticError:
+        metrics["warnings"].append("IRR 超出可计算范围")
+    if delivered > 0:
+        discount = 1 + _exact(pricing.discount_rate)
+        decline = 1 - _exact(pricing.degradation)
+        kwh = sum(_exact(delivered) * decline ** (year - 1) / discount ** year for year, *_ in flows[1:])
+        costs = capital + sum(cost / discount ** year for year, _, cost, *_ in flows[1:])
+        metrics["lcoe"] = float(costs / scale / kwh)
+
+
+def _value_cases(rows, receipt, pricing, dc_kwp, load, schedule, inputs, options, origins):
+    pv = calculate_economics(receipt, pricing, dc_kwp=dc_kwp or 0.0, load=load)
+    scale = 10 ** schedule.minor_digits
+    baseline = {key: pv[key] for key in ("year1_revenue", "npv", "irr_pct", "lcoe")}
+    warnings = list(pv["warnings"])
+    has_cost = bool({"capex", "cost_per_kwh", "cost_per_kw"}.intersection(options))
+    if has_cost and "annual_opex" not in options:
+        origins.append(_origin("annual_opex", "1.5% of BESS capex", False))
+    if schedule.periods:
+        warnings.append("储能调度仅返回总量。购售电价按光伏基准购售电量加权，电网充电按低谷价估算。")
+    template = dict(currency=pricing.currency, baseline=baseline, year1_revenue=None,
+                    incremental_year1_revenue=None, npv=None, irr_pct=None, lcoe=None, incremental_npv=None)
+    if pv["year1_revenue"] is None or (load is not None and not pv["assumptions"].get("self_consumption")):
+        warnings.append("储能收益缺少适用的购售电价或负荷曲线。")
+        for row in rows:
+            row["economics"] = dict(template, warnings=warnings.copy())
+        return
+    reference = _pv_reference(receipt, schedule, load, inputs)
+    if pv["capex"] is not None:
+        # Retain sub-minor precision for both the original investment and the incremental flows.
+        pv_capital, pv_annual = _investment(_Estimate(pricing.currency, {}), pricing, dc_kwp, scale)
+    for row in rows:
+        change, delivered = reference.change(row, pricing.demand_rate_per_kw)
+        delta = change * scale
+        revenue = reference.revenue_minor + delta
+        metrics = dict(template, year1_revenue=_round_minor(revenue) / scale,
+                       incremental_year1_revenue=_round_minor(delta) / scale, warnings=warnings.copy())
+        row["economics"] = metrics
+        if not has_cost:
+            continue
+        capital, annual = _storage_cost(row, options, scale)
+        present = sum(flow[4] for flow in _flows(capital, annual, delta, pricing))
+        metrics.update(bess_capex=_round_minor(capital) / scale, bess_annual_opex=_round_minor(annual) / scale,
+                       incremental_npv=_round_minor(present) / scale)
+        if pv["capex"] is not None:
+            _combined(metrics, pricing, scale, pv_capital + capital, pv_annual + annual, revenue, delivered)
+
+
+def evaluate_bess(receipt: NativeReceipt, spec: Mapping[str, object], *, pricing: PricingSpec | None = None,
+                  dc_kwp: float | None = None, load: LoadSeries | None = None) -> dict[str, object]:
+    """Dispatch against measured PV intervals or screen an ordered batch of AC sizes.
+
+    The kernel returns annual energy and monthly peaks. The economic estimate
+    weights TOU rates by PV-only imports and exports, with grid charging at the
+    lowest rate. Incremental NPV needs storage costs. Combined metrics also
+    require PV investment terms.
+    """
+    if not isinstance(spec, Mapping):
+        raise ValueError("expected a BESS specification")
+    offset = site_offset(receipt.execution.model.spec.ledger)
+    schedule = pricing_schedule(pricing, offset) if pricing is not None else None
+    origins = []
+    options = _options(spec, schedule, origins)
+    series = {item.variable: item for item in receipt.readback.series}
+    inputs = _inputs(series, receipt.execution.output.cadence_seconds, offset, load, options, schedule)
+    risks = ["Verify battery degradation and augmentation requirements.",
+             "Check the PCS efficiency curve against the assumed constant round-trip efficiency.",
+             "Confirm tariff eligibility for grid charging."]
+    if "candidates" in spec:
+        candidates = spec["candidates"]
+        if options["coupling"] != "ac":
+            raise ValueError("BESS batch screening supports AC coupling only")
+        if not isinstance(candidates, list) or not candidates:
+            raise ValueError("expected a nonempty list of BESS candidates")
+        cases = tuple(_candidate(item, options, origins, f"candidates[{i}].") for i, item in enumerate(candidates))
+        sweep = sweep_bess_batch(inputs, cases)
+        rows = [dict(_summary(result), allow_grid_charge=case[3])
+                for result, case in zip(sweep.results, sweep.candidates, strict=True)]
+        summary = dict(mode="sweep", screening=sweep.screening, verified=sweep.verified,
+                       selected_id=sweep.selected_id, candidates=rows)
+        risks.append("Screening only. Native PVsyst storage verification remains outstanding.")
+    else:
+        summary = dict(mode="single", **_summary(_single(inputs, series, options, spec, origins)))
+        rows = [summary]
+    if pricing is not None:
+        _value_cases(rows, receipt, pricing, dc_kwp, load, schedule, inputs, options, origins)
+    return dict(summary, provenance=origins, unverified_items=risks)
+
+
 __all__ = (
     "BessInputs", "BessDispatchResult", "BessSweepResult", "dispatch_tou_peak_shaving",
-    "dispatch_dc_coupled", "sweep_bess_batch", "settle_bess_year1",
+    "dispatch_dc_coupled", "sweep_bess_batch", "settle_bess_year1", "evaluate_bess",
 )
