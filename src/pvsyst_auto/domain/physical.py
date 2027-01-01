@@ -549,6 +549,27 @@ class ACLossTarget(Value):
 
 
 @dataclass(frozen=True, slots=True)
+class SubarrayResistanceSpec(Value):
+    subarray_id: str
+    resistance_mohm: float
+    stc_loss_fraction: float
+
+    def _check(self):
+        require(self.resistance_mohm >= 0 and 0 <= self.stc_loss_fraction <= 1,
+                "invalid subarray DC resistance specification")
+
+
+@dataclass(frozen=True, slots=True)
+class InverterCableSpec(Value):
+    inverter_id: str
+    cable: CableSpec
+    parallel_runs: int = 1
+
+    def _check(self):
+        require(1 <= self.parallel_runs <= 16, "invalid parallel cable runs")
+
+
+@dataclass(frozen=True, slots=True)
 class TransformerSpec(Value):
     count: int
     output_voltage_kv: float
@@ -593,8 +614,9 @@ class PhysicalLossSpec(Value):
     soiling: SeriesValue | None = None
     lid_loss: float = 0
     module_quality_loss: float = 0
-    ac_wiring: CableSpec | ACLossTarget | None = None
+    ac_wiring: CableSpec | ACLossTarget | tuple[InverterCableSpec, ...] | None = None
     transformers: Transformers | None = None
+    dc_wiring_mohm: tuple[SubarrayResistanceSpec, ...] = ()
 
     def _check(self):
         for value in (self.albedo, self.soiling):
@@ -606,6 +628,9 @@ class PhysicalLossSpec(Value):
         require(15 <= self.u_const <= 100 and (self.u_wind is None or 0 <= self.u_wind <= 50),
                 "invalid thermal coefficients")
         require(0 <= self.lid_loss <= 1 and -0.05 <= self.module_quality_loss <= 0.20, "invalid module loss")
+        if isinstance(self.ac_wiring, tuple):
+            distinct((item.inverter_id for item in self.ac_wiring), "inverter AC cables")
+        distinct((item.subarray_id for item in self.dc_wiring_mohm), "subarray DC resistance", required=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -768,6 +793,7 @@ class ResolvedCable(Value):
     inverter_id: str
     array_ids: tuple[str, ...]
     cable: CableSpec
+    parallel_runs: int = 1
     reference_power_kw: float | None = None
     resistivity_ohm_mm2_m: float | None = None
     reference_temperature_c: float | None = None
@@ -775,6 +801,7 @@ class ResolvedCable(Value):
 
     def _check(self):
         distinct(self.array_ids, "AC cable arrays")
+        require(1 <= self.parallel_runs <= 16, "invalid parallel cable runs")
         for value in (self.reference_power_kw, self.resistivity_ohm_mm2_m):
             require(value is None or value > 0, "invalid cable reference power or resistivity")
         require(self.reference_temperature_c is None or self.reference_temperature_c >= -273.15,
@@ -875,6 +902,12 @@ class ResolvedEffects(Value):
         wiring = self.losses.ac_wiring
         if isinstance(wiring, CableSpec):
             require(self.cables and all(c.cable == wiring for c in self.cables), "AC cable mismatch")
+        elif isinstance(wiring, tuple):
+            by_inv = {item.inverter_id: item for item in wiring}
+            require(self.cables and {c.inverter_id for c in self.cables} == by_inv.keys(), "AC cable mismatch")
+            for cable in self.cables:
+                spec = by_inv[cable.inverter_id]
+                require(cable.cable == spec.cable and cable.parallel_runs == spec.parallel_runs, "AC cable mismatch")
         elif isinstance(wiring, ACLossTarget) and wiring.loss_fraction > 0:
             require(self.cables, "missing equivalent cable")
             for cable in self.cables:
