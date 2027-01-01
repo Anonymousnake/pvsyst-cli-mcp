@@ -183,7 +183,7 @@ class ImportedProjectTests(unittest.TestCase):
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
         station = Station("Harbor Mill", 51.7, -2.2, 19, 0)
         weather = SimpleNamespace(timestamps_utc=range(1735689600, 1767225600, 3600), cadence_seconds=3600, wind_m_s=None)
         met, sit = OfflineEngine(self.root).convert(station, weather)

@@ -90,7 +90,7 @@ def _workspace_file(root, name, *, folder=None, source=None, field=None):
             message += f" in {folder}"
         raise ValueError(message)
     path = choices.pop()
-    require(path.resolve().is_relative_to(root), "native path outside workspace")
+    require(path.resolve().is_relative_to(root.resolve()), "native path outside workspace")
     return path, read_regular(path, within=root)
 
 
