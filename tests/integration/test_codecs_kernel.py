@@ -7,12 +7,26 @@ import unittest
 from pvsyst_auto import domain
 from pvsyst_auto.domain import NativeField
 from pvsyst_auto.modeling.electrical import validate_electrical
+from pvsyst_auto.native.catalog import build_btr_text, build_pan_text
 from pvsyst_auto.native.codecs import decode_component, decode_sfi_csv
 from pvsyst_auto.native.pvobject import parse_pvobjects
 from tests.support.plant import INVERTER, PANEL, inverter_sample, panel_sample
 
 
 class ComponentKernelTests(unittest.TestCase):
+    def test_calibrated_pan_and_battery_profiles(self):
+        plate = ("Panel", "Lab", 580, 51.5, 14.1, 43.3, 13.4, 2.278, 1.134)
+        matrix = ((1000, 25, 580.22), (200, 25, 113.1), (1000, 50, 536.5))
+        low = build_pan_text(*plate, rel_eff_200_pct=-2.5)
+        iec = build_pan_text(*plate, iec61853_matrix=matrix)
+        for text, source, gamma in ((low, "low-light 200 W/m2", 0.9695), (iec, "IEC 61853", 0.8872)):
+            fields = {f.key: f.raw for f in decode_component(text.encode(), kind="PAN").fields}
+            self.assertIn(source + " calibrated", fields["DataSource"])
+            self.assertAlmostEqual(float(fields["Gamma"]), gamma, delta=0.001)
+        battery = decode_component(build_btr_text("Rack", "Lab", capacity_ah=100).encode(), kind="BTR")
+        self.assertEqual(battery.model, "Rack")
+        self.assertIn(NativeField(("pvBattery", "NbCycleMax"), "Point_4", "80,6000"), battery.fields)
+
     def test_source_samples_match_compiled_component_ratings_and_identity(self):
         samples = (panel_sample("Sable"), panel_sample("Cedar-41", "1.005", "1.790"),
                    panel_sample("Cedar-41", "1.005", "1.790", omit_length=True), panel_sample("Dune-42", "1.500", "1.400"),
