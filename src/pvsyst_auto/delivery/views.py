@@ -8,6 +8,7 @@ import re
 from .. import domain
 
 
+ROUTING_SITE_CHECK = "请现场核实候选位置可用性及施工通道。"
 _DIGEST = re.compile("[0-9a-fA-F]{64}")
 _KINDS = ("document_fact", "user_assumption", "system_default")
 _METRICS = ("dc_kwp", "ac_kw", "grid_kwh", "useful_yield_kwh", "specific_yield", "pr", "monthly_kwh", "clipping_kwh",
@@ -159,7 +160,7 @@ def _metrics(source, key, single):
 
 def _optional_fields(run, observed):
     values = {key: observed[key] for key in _STORAGE_METRICS if key in observed}
-    values.update({key: run[key] for key in ("bess", "bom") if isinstance(run.get(key), dict)})
+    values.update({key: run[key] for key in ("bess", "bom", "routing") if isinstance(run.get(key), dict)})
     return values
 
 
@@ -202,12 +203,27 @@ def _disclosures(rows, provenance, warnings):
     return inputs, list(dict.fromkeys(messages))
 
 
+def _routing_disclosures(rows, comparison, provenance, unverified_items):
+    checks = list(unverified_items)
+    if comparison:
+        origins = (domain.InputProvenance(**item) for item in comparison.get("provenance", ()))
+        provenance = tuple(dict.fromkeys((*provenance, *origins)))
+        checks.extend(comparison.get("unverified_items", ()))
+    routed = [row for row in rows if "routing" in row]
+    if routed and not comparison.get("unverified_items"):
+        checks.append(ROUTING_SITE_CHECK)
+    for row in routed:
+        checks.extend(f"{row['name']} · {item}" for item in row["routing"].get("unverified_items", ()))
+    return provenance, list(dict.fromkeys(checks))
+
+
 def build_views(
     study: domain.StudyArtifact | None = None,
     *,
     study_id: str = "study",
     runs: tuple[dict[str, object], ...] = (),
     comparison: dict[str, object] | None = None,
+    routing_comparison: dict[str, object] | None = None,
     economics: dict[str, object] | None = None,
     diagnostics: dict[str, object] | None = None,
     provenance: tuple[domain.InputProvenance, ...] = (),
@@ -231,6 +247,10 @@ def build_views(
         runs = (dict(candidate_id=study_id),)
     rows = [_row(run, i, len(runs) == 1, economics, diagnostics) for i, run in enumerate(runs, 1)]
     notices = (comparison or {}).get("warnings") or ()
+    provenance, checks = _routing_disclosures(rows, routing_comparison or {}, provenance, unverified_items)
     inputs, messages = _disclosures(rows, provenance, (*warnings, *notices))
-    return dict(study_id=study_id, runs=rows, provenance=inputs, comparison=comparison or {},
-                unverified_items=list(dict.fromkeys(unverified_items)), warnings=messages)
+    views = dict(study_id=study_id, runs=rows, provenance=inputs, comparison=comparison or {},
+                 unverified_items=checks, warnings=messages)
+    if routing_comparison:
+        views["routing_comparison"] = routing_comparison
+    return views
