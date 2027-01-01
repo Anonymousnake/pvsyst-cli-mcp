@@ -414,8 +414,9 @@ def _single(inputs, series, options, spec, origins):
     if "IL_Pmax" not in series:
         raise ValueError("required_channel_missing: IL_Pmax for DC clipping recovery")
     clipped = tuple(sample / inputs.dt for sample in series["IL_Pmax"].samples)
-    limit = spec.get("ac_limit_kw") or max(inputs.pv_kw, default=0.0)
-    origins.append(_origin("ac_limit_kw", limit, bool(spec.get("ac_limit_kw"))))
+    supplied_limit = "ac_limit_kw" in spec and spec["ac_limit_kw"] is not None
+    limit = spec["ac_limit_kw"] if supplied_limit else max(inputs.pv_kw, default=0.0)
+    origins.append(_origin("ac_limit_kw", limit, supplied_limit))
     return dispatch_dc_coupled(inputs, clipped, bess_kwh=capacity, pcs_kw=power, strategy_code=strategy,
                                dc_dc_eff=options["dc_dc_eff"], inv_eff=options["inv_eff"], ac_limit_kw=limit)
 
@@ -465,14 +466,14 @@ def _weighted_rate(rates, powers):
 
 
 def _pv_reference(receipt, schedule, load, inputs):
-    """Anchor the estimate to signed PV settlement. Dispatch sees only nonnegative PV."""
+    """Settle signed grid energy and measure storage changes at the dispatch input meter."""
     grid = next(series for series in receipt.readback.series if series.variable == "E_Grid")
     table = _rate_table(schedule.import_rate, schedule.export_rate, schedule.periods)
     slots = [(month - 1) * 48 + weekend * 24 + hour for month, weekend, hour
              in zip(inputs.months, inputs.weekends, inputs.hours, strict=True)]
     sell = [table[slot][1] for slot in slots]
     buy = [table[slot][0] if table[slot][0] is not None else table[slot][1] for slot in slots]
-    net = [kw - max(0.0, sample) / inputs.dt for kw, sample in zip(inputs.load_kw, grid.samples, strict=True)]
+    net = [kw - pv for kw, pv in zip(inputs.load_kw, inputs.pv_kw, strict=True)]
     exports = [max(0.0, -kw) for kw in net]
     imports = [max(0.0, kw) for kw in net]
     return _PVReference(
@@ -566,9 +567,9 @@ def evaluate_bess(receipt: NativeReceipt, spec: Mapping[str, object], *, pricing
     options = _options(spec, schedule, origins)
     series = {item.variable: item for item in receipt.readback.series}
     inputs = _inputs(series, receipt.execution.output.cadence_seconds, offset, load, options, schedule)
-    risks = ["Verify battery degradation and augmentation requirements.",
-             "Check the PCS efficiency curve against the assumed constant round-trip efficiency.",
-             "Confirm tariff eligibility for grid charging."]
+    risks = ["储能调度未计入电池多年衰减与补容成本，请结合厂家质保条款核实。",
+             "储能按恒定往返效率估算，未采用 PCS 分段效率曲线。",
+             "使用电网谷电充电前，请核实当地并网要求和电价政策。"]
     if "candidates" in spec:
         candidates = spec["candidates"]
         if options["coupling"] != "ac":
@@ -581,7 +582,7 @@ def evaluate_bess(receipt: NativeReceipt, spec: Mapping[str, object], *, pricing
                 for result, case in zip(sweep.results, sweep.candidates, strict=True)]
         summary = dict(mode="sweep", screening=sweep.screening, verified=sweep.verified,
                        selected_id=sweep.selected_id, candidates=rows)
-        risks.append("Screening only. Native PVsyst storage verification remains outstanding.")
+        risks.append("储能方案仅供初筛，尚未通过 PVsyst 原生储能校验。")
     else:
         summary = dict(mode="single", **_summary(_single(inputs, series, options, spec, origins)))
         rows = [summary]

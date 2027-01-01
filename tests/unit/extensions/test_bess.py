@@ -103,6 +103,19 @@ class BessUnitTests(unittest.TestCase):
         self.assertEqual((money["year1_revenue"], money["npv"], money["incremental_npv"]), (9.1, -11.05, -2.45))
         self.assertEqual((money["irr_pct"], money["lcoe"]), (-55.25, 8.06))
 
+    def test_dc_delta_excludes_ac_losses_and_preserves_zero_limit(self):
+        receipt = self._receipt()
+        spec = dict(coupling="dc", energy_kwh=0, power_kw=0)
+        raw = ([3.5] + [0] * 10, [0] * 13)
+        with patch.object(bess, "_dc_kernel", return_value=raw) as kernel:
+            row = bess.evaluate_bess(receipt, spec, pricing=domain.PricingSpec(export_rate=1))
+            kernel.return_value = ([0] * 11, [0] * 13)
+            zero = bess.evaluate_bess(receipt, dict(spec, ac_limit_kw=0.0))
+        money = row["economics"]
+        self.assertEqual((money["year1_revenue"], money["incremental_year1_revenue"]), (3, 0))
+        limit = next(p for p in zero["provenance"] if p["parameter"] == "bess.ac_limit_kw")
+        self.assertEqual((kernel.call_args.args[18], limit["kind"]), (0.0, "user_assumption"))
+
     def test_dc_accounting_and_ordered_screening(self):
         receipt = self._receipt()
         case = dict(energy_kwh=5, power_kw=3)

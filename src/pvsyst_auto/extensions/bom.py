@@ -267,12 +267,13 @@ def summarize_bom(model: ModelPlan, *, routes: Sequence[Mapping[str, object]] | 
     if not isinstance(routes, Sequence) or isinstance(routes, (str, bytes, bytearray)):
         raise ValueError("expected a sequence of cable routes")
     bom = ElectricalBom(model, tuple(_segment(item) for item in routes))
-    risks = ["One-way Manhattan routes exclude cable slack and conductor multipliers."]
-    if bom.dc_cable_m is None:
-        risks.append(f"DC routing is missing for {len(bom.missing_string_ids)} strings and "
-                     f"{len(bom.missing_home_run_ids)} combiner home runs.")
-    if bom.ac_cable_m is None:
-        risks.append(f"AC routing is missing for {len(bom.missing_ac_inverter_ids)} inverters.")
+    risks = ["线缆按单程曼哈顿路径计量，未计预留长度和导体倍数。"]
+    if bom.missing_string_ids:
+        risks.append(f"还有 {len(bom.missing_string_ids)} 个组串缺少直流侧布线路径。")
+    if bom.missing_home_run_ids:
+        risks.append(f"还有 {len(bom.missing_home_run_ids)} 条汇流箱出线缺少直流侧布线路径。")
+    if bom.missing_ac_inverter_ids:
+        risks.append(f"还有 {len(bom.missing_ac_inverter_ids)} 台逆变器缺少交流侧布线路径。")
     return dict(
         model_id=bom.model_id,
         modules_by_model=[dict(model=m, count=c) for m, c in bom.modules_by_model],

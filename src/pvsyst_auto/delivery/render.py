@@ -3,12 +3,11 @@
 import csv
 from html import escape
 from io import StringIO
-import re
 
 from ..domain import require
+from .views import display_text
 
 
-_DIGEST = re.compile("[0-9a-fA-F]{64}")
 _SUMMARY = {
     "study_id": "研究", "candidate_id": "方案编号", "name": "方案名", "status": "工程状态",
     "dc_kwp": "直流装机 (kWp)", "ac_kw": "交流装机 (kW)", "grid_kwh": "年发电量 (kWh)",
@@ -43,10 +42,6 @@ _DISPATCH = {
     "incremental_npv": "增量 NPV",
 }
 _CASH = ("revenue", "opex", "net_cashflow", "discounted_cashflow")
-
-
-def display_text(value):
-    return _DIGEST.sub("…", str(value))
 
 
 def _markdown(value):
@@ -144,6 +139,18 @@ def _dispatch_row(name, bess):
                 energy_kwh=bess.get("energy_kwh"), power_kw=bess.get("power_kw"))
 
 
+def _screening(lines, name, candidates):
+    lines.extend((f"### {_markdown(name)} · 储能初筛 {len(candidates)} 个方案", "",
+                  "储能初筛参考（非 PVsyst 原生校验推荐）", ""))
+    if not candidates:
+        return
+    rows = [_dispatch_row(name, case) for case in candidates]
+    keys = ["energy_kwh", "power_kw", "strategy", "charged_kwh", "discharged_kwh"]
+    if any(row.get("incremental_npv") is not None for row in rows):
+        keys.append("incremental_npv")
+    _table(lines, [_DISPATCH[key] for key in keys], ([row.get(key) for key in keys] for row in rows))
+
+
 def _storage(lines, rows):
     native = [row for row in rows if row.get("battery_charge_kwh") is not None
               or row.get("battery_discharge_kwh") is not None]
@@ -160,8 +167,7 @@ def _storage(lines, rows):
         _storage_table(lines, _DISPATCH, singles)
     for name, bess in dispatch:
         if bess.get("mode") == "sweep":
-            count = len(bess.get("candidates", ()))
-            lines.extend((f"- {_markdown(name)} · 储能初筛 {count} 个方案，尚未通过 PVsyst 原生储能验证。", ""))
+            _screening(lines, name, bess.get("candidates") or ())
 
 
 def _equipment(bom, kind, count):

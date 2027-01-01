@@ -3,10 +3,12 @@
 from dataclasses import asdict
 from datetime import datetime, timezone
 from math import fsum
+import re
 
 from .. import domain
 
 
+_DIGEST = re.compile("[0-9a-fA-F]{64}")
 _KINDS = ("document_fact", "user_assumption", "system_default")
 _METRICS = ("dc_kwp", "ac_kw", "grid_kwh", "specific_yield", "pr", "monthly_kwh", "clipping_kwh",
             "current_limit_kwh", "curtailment_kwh", "inverter_loss_kwh", "shading_irradiance_kwh_m2",
@@ -22,6 +24,10 @@ _STORAGE = {"E_User": "load_kwh", "EFrGrid": "grid_import_kwh", "EDirUse": "dire
 _STORAGE_METRICS = (*_STORAGE.values(), "self_consumption_ratio", "autarky_ratio")
 
 
+def display_text(value):
+    return _DIGEST.sub("…", str(value))
+
+
 def _storage_observations(totals):
     values = {key: totals[channel] for channel, key in _STORAGE.items() if channel in totals}
     supplied = None
@@ -29,7 +35,7 @@ def _storage_observations(totals):
         supplied = totals["E_User"] - totals["EFrGrid"]
         if totals["E_User"] > 0:
             values["autarky_ratio"] = supplied / totals["E_User"]
-    if "EDirUse" in totals and "EBatDis" in totals:
+    if supplied is None and "EDirUse" in totals and "EBatDis" in totals:
         supplied = totals["EDirUse"] + totals["EBatDis"]
     if supplied is not None and totals.get("EOutInv", 0) > 0:
         values["self_consumption_ratio"] = supplied / totals["EOutInv"]
@@ -49,6 +55,9 @@ def _monthly(receipt, grid):
 
 
 def _ac_balance(totals):
+    # Local loads and charging draw inverter output before it reaches the export meter.
+    if "EBatCh" in totals or "E_User" in totals:
+        return None
     channels = (*_AC_CHANNELS, "EGrdLim")
     if "EOutInv" in totals and any(key in totals for key in channels):
         network_loss = sum(totals.get(key, 0) for key in channels)
