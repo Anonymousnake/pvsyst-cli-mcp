@@ -246,8 +246,8 @@ class ImportedProjectTests(unittest.TestCase):
         ratings = NativeFiles.inspect_project_electrical(self.root, "Field", "VC0")
         self.assertEqual(ratings.pop("subarrays")[0], dict(subarray_id=1, orientation_id=1, modules_per_string=12,
                                                          parallel_strings=2, module_count=24))
-        self.assertEqual(ratings, dict(pan_vmp_v=38., pan_imp_a=9.5, pan_pmax_w=361., ac_power_kw=15.,
-                                       ac_voltage_v=400., inverter_count=5))
+        self.assertEqual(ratings, dict(pan_model="Base", pan_vmp_v=38., pan_imp_a=9.5, pan_pmax_w=361.,
+                                       ac_power_kw=15., ac_voltage_v=400., inverter_count=5))
         overrides = dict(dc_by_subarray_mohm={1: (12.5, .001), 2: (25, .002), 3: (37.5, .003), 4: (50, .004)},
                          ac_by_inverter=[(80, "copper", 50, 2), (42, "copper", 35, 1), (30, "aluminium", 70, 1),
                                          (60, "copper", 95, 1), (90, "copper", 120, 3)])

@@ -55,6 +55,8 @@ _SEGMENTS = {
     "conductor_count": "正负极根数/交流芯数", "parallel_runs": "并联根数", "shared_tray_m": "共用桥架净长 m",
     "purchase_allowance_pct": "采购余量 %", "purchase_m": "采购米数 m", "cost_usd": "估算造价 USD",
 }
+_FAILED_COLUMNS = {"name": "候选方案", "status": "状态", "stage": "阶段", "message": "失败原因"}
+_PROVISIONAL_COLUMNS = {"rank": "暂排", "name": "方案", "value": "指标值"}
 _CASH = ("revenue", "opex", "net_cashflow", "discounted_cashflow")
 
 
@@ -98,20 +100,25 @@ def _series(rows, field, columns):
 
 
 def _summary(views, *, brief):
-    rows = views["runs"]
+    rows = list(views["runs"])
+    failed = views.get("comparison", {}).get("failed_details") or ()
     columns = _SUMMARY.copy()
     if any(row.get("useful_yield_kwh") is not None and row["useful_yield_kwh"] != row["grid_kwh"] for row in rows):
         columns["grid_kwh"] = "净上网电量 (kWh)"
     else:
         del columns["useful_yield_kwh"]
+    all_rows = list(rows)
+    for item in failed:
+        label = f"失败（{item.get('message') or item.get('status')}）" if not brief else "失败"
+        all_rows.append(dict(candidate_id=item.get("name"), name=item.get("name"), status=label))
     if brief:
         required = ("study_id", "name", "dc_kwp", "ac_kw", "grid_kwh", "specific_yield", "pr")
         columns = {key: label for key, label in columns.items() if key in required
-                   or key != "candidate_id" and any(row.get(key) is not None for row in rows)}
+                   or key != "candidate_id" and any(row.get(key) is not None for row in all_rows)}
     values = []
-    for row in rows:
+    for row in all_rows:
         data = {**row, "study_id": views["study_id"]}
-        if brief and row["pr"] is not None:
+        if brief and row.get("pr") is not None:
             data["pr"] = f"{row['pr']:.2%}"
         values.append([data.get(key) for key in columns])
     return columns, values
@@ -219,19 +226,25 @@ def _routing_table(lines, title, columns, rows):
 
 def _routing_ranking(lines, comparison):
     years = comparison.get("study_years", 25)
+    incomplete = comparison.get("comparison_complete") is False
     columns = {
         "name": "方案", "siting_mode": "布置方式", "useful_yield_kwh": "PVsyst 净有效发电量 kWh",
         "equipment_usd": "设备 CAPEX USD", "cable_usd": "线缆 CAPEX USD", "tray_usd": "桥架 CAPEX USD",
         "labor_usd": "施工 CAPEX USD", "capex_usd": "CAPEX 合计 USD", "pv_opex_usd": f"{years}年运维折现 USD",
         "total_lifecycle_cost_usd": "全生命周期总成本 USD", "pv_energy_value_usd": "发电价值折现 USD",
-        "lifecycle_net_value_usd": "净现值 USD", "rank": "排名",
+        "lifecycle_net_value_usd": "净现值 USD", "rank": "暂排" if incomplete else "排名",
     }
     rows = []
     for rank, candidate in enumerate(comparison["candidates"], 1):
         mode = candidate.get("siting_mode")
         rows.append(dict(candidate, siting_mode=_SITING.get(mode, mode), rank=candidate.get("rank", rank)))
-    _routing_table(lines, "## 三维布点与全生命周期（USD）对比排序", columns, rows)
-    lines.extend(("注：交直流线损已由 PVsyst 原生仿真直接计入净有效发电量，经济评估不重复扣减线损电量。", ""))
+    title = ("## 三维布点与全生命周期（USD）暂排（比选未完成，仅供参考）" if incomplete
+             else "## 三维布点与全生命周期（USD）对比排序")
+    _routing_table(lines, title, columns, rows)
+    note = ("注：存在未完成或失败候选，本表仅为已完成候选的暂排结果，不构成最终推荐；"
+            "交直流线损已由 PVsyst 原生仿真直接计入净有效发电量。" if incomplete else
+            "注：交直流线损已由 PVsyst 原生仿真直接计入净有效发电量，经济评估不重复扣减线损电量。")
+    lines.extend((note, ""))
 
 
 def _routing_point(point):
@@ -263,6 +276,24 @@ def _tray_summary(lines, routing):
         lines.extend(("，".join(parts), ""))
 
 
+def _lead_line(lead):
+    parts = [f"实际可用 {lead['usable_m']:g} m"]
+    if lead.get("nominal_total_m") is not None:
+        if lead.get("nominal_pos_m") is not None:
+            nominal = f"+{lead['nominal_pos_m']:g} m / -{lead['nominal_neg_m']:g} m（合计 {lead['nominal_total_m']:g} m）"
+        else:
+            nominal = f"{lead['nominal_total_m']:g} m"
+        if lead.get("customizable"):
+            nominal += "，可定制"
+        parts.insert(0, f"标称 {nominal}")
+    else:
+        parts.append("标称未知")
+    meta = [f"来源：{lead['source']}", lead["basis"]]
+    if lead.get("model"):
+        meta.append(f"型号 {lead['model']}")
+    return f"{'，'.join(parts)}（{'；'.join(meta)}）"
+
+
 def _routing(lines, views):
     comparison = views.get("routing_comparison") or {}
     if comparison.get("candidates"):
@@ -284,6 +315,8 @@ def _routing(lines, views):
         if isinstance(scope, dict):
             scope = scope.get("summary") or "，".join(f"{key} {value}" for key, value in scope.items())
         lines.append(f"- 搜索范围　{_markdown(scope)}")
+        if isinstance(routing.get("module_lead"), dict):
+            lines.append(f"- 组件引线口径　{_markdown(_lead_line(routing['module_lead']))}")
         checks = dict.fromkeys((ROUTING_SITE_CHECK, *routing.get("unverified_items", ())))
         if index:
             del checks[ROUTING_SITE_CHECK]
@@ -291,28 +324,73 @@ def _routing(lines, views):
         lines.append("")
 
 
+def _incomplete_comparison(lines, comparison):
+    succeeded = comparison.get("succeeded_count", 0)
+    total = comparison.get("total_candidates", succeeded)
+    failed_count = comparison.get("failed_count", 0)
+    lines.extend((
+        f"- 比选状态　比选未完成（成功 {succeeded} / 总计 {total}，失败 {failed_count}）",
+        f"- 比较指标　{_markdown(comparison.get('objective'))}",
+        "- 最终结论　不输出最终推荐（须全部候选完成后方可给出推荐）",
+    ))
+    if names := comparison.get("failed_candidates"):
+        lines.append(f"- 失败候选　{_markdown('、'.join(map(str, names)))}")
+    if basis := comparison.get("recommendation_basis"):
+        lines.append(f"- 说明依据　{_markdown(basis)}")
+    lines.append("")
+    if details := comparison.get("failed_details"):
+        lines.extend(("### 失败候选与原因", ""))
+        _table(lines, _FAILED_COLUMNS.values(),
+               ([item.get(key) for key in _FAILED_COLUMNS] for item in details))
+    if provisional := comparison.get("provisional_ranking"):
+        lines.extend(("### 已完成候选暂排（仅供参考，非最终推荐）", ""))
+        _table(lines, _PROVISIONAL_COLUMNS.values(),
+               ([item.get("rank", i), item.get("name"), item.get("value")]
+                for i, item in enumerate(provisional, 1)))
+
+
+def _highlight_lines(lines, highlights):
+    if economic := highlights.get("best_economic"):
+        unit = economic.get("unit") or ""
+        text = f"{economic['name']}（{_markdown(economic['value'])} {unit}）".strip()
+        lines.append(f"- 经济性最佳　{text}")
+    if energy := highlights.get("best_energy"):
+        lines.append(f"- 发电量最高　{energy['name']}（{_markdown(energy['value'])} kWh）")
+
+
 def _comparison(lines, views, columns):
     comparison = dict(views["comparison"])
     rows = views["runs"]
-    if len(rows) < 2:
+    incomplete = comparison.get("comparison_complete") is False
+    if len(rows) < 2 and not incomplete:
         return
     lines.extend(("## 多方案横向对比", ""))
+    if incomplete:
+        _incomplete_comparison(lines, comparison)
+        return
     if comparison.get("tied"):
         comparison["candidate_ids"] = comparison["tied"]
         comparison.pop("selected_id", None)
     labels = {"objective": "比较指标", "reference": "参考方案", "selected_id": "推荐方案", "margin": "领先幅度",
-              "candidate_ids": "容差内并列", "missing": "待验证方案", "required_evidence": "缺少依据"}
+              "candidate_ids": "容差内并列", "tie_break_rule": "并列规则", "recommendation_basis": "推荐依据",
+              "missing": "待验证方案", "required_evidence": "缺少依据"}
     for key, label in labels.items():
         value = comparison.get(key)
         if value is not None:
             if isinstance(value, (list, tuple)):
                 value = "、".join(value)
             lines.append(f"- {label}　{_markdown(value)}")
+    if isinstance(comparison.get("highlights"), dict):
+        _highlight_lines(lines, comparison["highlights"])
     lines.append("")
     fields = ("grid_kwh", "useful_yield_kwh", "specific_yield", "year1_revenue", "npv", "simple_payback_years",
               "amount_minor", "incremental_npv_minor")
     metrics = [[columns[key], *(row.get(key) for row in rows)] for key in fields
                if key in columns and any(row.get(key) is not None for row in rows)]
+    if (rc := views.get("routing_comparison")) and rc.get("candidates"):
+        by_name = {c["name"]: c["lifecycle_net_value_usd"] for c in rc["candidates"]}
+        metrics.append([f"{rc.get('study_years', 25)}年全生命周期净现值 (USD)",
+                        *(by_name.get(row["name"]) for row in rows)])
     if comparison.get("objective") == "incremental_npv" and comparison.get("ranking"):
         values = {item["run_id"]: item["value"] for item in comparison["ranking"]}
         metrics.append(["增量 NPV", *(values.get(row["candidate_id"]) for row in rows)])
@@ -320,7 +398,16 @@ def _comparison(lines, views, columns):
 
 
 def render_report(views: dict[str, object]) -> str:
-    lines = [f"# 光伏工程报告 · {_markdown(views['study_id'])}", "", "## 工程 KPI 汇总", ""]
+    lines = [f"# 光伏工程报告 · {_markdown(views['study_id'])}", ""]
+    comp = views.get("comparison") or {}
+    if comp.get("comparison_complete") is False:
+        failed = "、".join(map(str, comp.get("failed_candidates") or ()))
+        lines.extend((
+            f"> **比选未完成**：当前研究成功 {comp.get('succeeded_count', 0)}/{comp.get('total_candidates', 0)}，"
+            f"失败候选：{_markdown(failed)}，本报告不输出最终推荐方案。",
+            "",
+        ))
+    lines.extend(("## 工程 KPI 汇总", ""))
     columns, summary = _summary(views, brief=True)
     _table(lines, columns.values(), summary)
     lines.extend(("## 输入依据分层台账", "", "资料事实取自列明的文件，工程假设由使用者提供，系统默认由计算程序补入。", ""))

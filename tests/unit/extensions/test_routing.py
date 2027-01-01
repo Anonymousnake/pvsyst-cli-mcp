@@ -155,3 +155,37 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(self._plan(points, module_lead_usable_m=0)["bom"]["dc_jumper_extension_m"], 2.2)
         bom = self._plan([(0, 0, "A"), (1.2, 0, "B"), (1.2, 2, "B"), (0, 2, "A")])["bom"]
         self.assertEqual((bom["dc_jumper_count"], bom["shared_tray_m"]), (0, 5))
+
+    def test_module_lead_source_priority_and_traceability(self):
+        points = [(0, 0, "A"), (2.0, 0, "B")]
+        default = self._plan(points)
+        self.assertEqual((default["module_lead"]["usable_m"], default["module_lead"]["source_tier"],
+                          default["module_lead"]["nominal_total_m"]), (1.2, "system_default", None))
+        self.assertIn("出厂引线", "".join(default["unverified_items"]))
+        sheet = dict(model="JKM580N-72HL4-BDV", nominal_pos_mm=400, nominal_neg_mm=200,
+                     customizable=True, source="Jinko.pdf")
+        from_sheet = self._plan(points, module_lead=sheet)
+        lead = from_sheet["module_lead"]
+        self.assertEqual((lead["nominal_pos_m"], lead["nominal_neg_m"], lead["nominal_total_m"],
+                          lead["usable_m"], lead["source_tier"]), (0.4, 0.2, 0.6, 0.6, "model_datasheet"))
+        self.assertGreater(from_sheet["bom"]["dc_jumper_extension_m"], default["bom"]["dc_jumper_extension_m"])
+        origins = {p["parameter"]: (p["kind"], p["source"]) for p in from_sheet["provenance"]}
+        self.assertEqual(origins["routing.module_lead.nominal_m"], ("document_fact", "Jinko.pdf"))
+        self.assertEqual(origins["routing.module_lead_usable_m"], ("document_fact", "Jinko.pdf"))
+        self.assertIn("定制", "".join(from_sheet["unverified_items"]))
+        deducted = self._plan(points, module_lead=dict(sheet, usable_deduction_m=0.1))
+        self.assertEqual((deducted["module_lead"]["nominal_total_m"], deducted["module_lead"]["usable_m"]), (0.6, 0.5))
+        explicit = self._plan(points, module_lead=sheet, module_lead_usable_m=1.0)
+        self.assertEqual((explicit["module_lead"]["nominal_total_m"], explicit["module_lead"]["usable_m"],
+                          explicit["module_lead"]["source_tier"]), (0.6, 1.0, "user_explicit"))
+        exp_origins = {p["parameter"]: (p["kind"], p["source"]) for p in explicit["provenance"]}
+        self.assertEqual((exp_origins["routing.module_lead.nominal_m"], exp_origins["routing.module_lead_usable_m"]),
+                         (("document_fact", "Jinko.pdf"), ("user_assumption", "用户输入")))
+        with self.assertRaisesRegex(ValueError, "PAN model"):
+            plan_siting_candidate(
+                dict(modules=[dict(id="M0", zone="A", center_m=[0, 0, 0], width_m=1, length_m=2, pmax_wp=580)],
+                     mppt_schedule=[dict(inverter_idx=1, mppt=1, subarray_id=1, orientation_id=1,
+                                         parallel_strings=1, modules_per_string=1, module_count=1)],
+                     candidate_sites=[dict(id="S1", point_m=[2, 0, 0])], module_lead=sheet),
+                pan_model="OtherModel", pan_vmp_v=40, pan_imp_a=10, ac_power_kw=10,
+            )

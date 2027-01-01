@@ -143,6 +143,142 @@ class ServiceVerificationTests(unittest.TestCase):
             archive = service.export(root, study_id="sites", format="zip")["path"]
             self.assertEqual(service.verify(root, artifact=archive, mode="integrity")["status"], "ok")
 
+    def _routed_project(self, root):
+        for doc in plant.documents()[1:]:
+            (root / doc.name).write_bytes(doc.data)
+        engine = OfflineEngine(root)
+        service = build_service(engine, extensions=("bess", "bom", "routing"))
+        design = dict(family="ci_roof", site="Station.json", weather="Weather.csv", module="Panel.PAN",
+                      inverter="Grid.OND", geometry=dict(width_m=40, depth_m=30, tilt_deg=10),
+                      wiring=dict(modules_per_string=18, string_count=3))
+        modules = [dict(id=str(i), zone="A", center_m=[i % 18, i // 18 * 2, 0], width_m=1, length_m=2,
+                        pmax_wp=361) for i in range(54)]
+        base_run = service.design(root, design=design)
+        project = service.export(root, run_id=base_run["run_id"], format="native")["path"] + "/Projects/Field.PRJ"
+        roof = dict(name="Roof", siting_mode="roof_room", equipment_cost_usd=6000,
+                    candidate_sites=[dict(id="R", point_m=[19, 2, 0])])
+        ground = dict(name="Ground", siting_mode="downstairs_room", equipment_cost_usd=0,
+                      candidate_sites=[dict(id="G", point_m=[65, 2, 0])])
+        blocked = dict(name="NoCapacity", mode="centralized", siting_mode="roof_room",
+                       candidate_sites=[dict(id="X", point_m=[19, 2, 0], max_inverters=0)])
+        routing = dict(modules=modules, pcc_point_m=[20, 2, 0], cost_model={"study_years": 25})
+        dispatch = engine.dispatch
+
+        def loss_aware(simulation, resumed):
+            dc = next((item.fraction for item in simulation.plan.model.losses if item.kind == "dc_wiring"), 0.0)
+            engine.grid = round(8.0 * (1.0 - dc), 4)
+            try:
+                dispatch(simulation, resumed)
+            finally:
+                engine.grid = 8
+
+        engine.dispatch = loss_aware
+        return engine, service, project, routing, roof, ground, blocked
+
+    def test_routed_objective_consistency_across_restart(self):
+        with TemporaryDirectory() as temporary, patch.dict(os.environ, {}, clear=True):
+            root = Path(temporary)
+            engine, service, project, base_routing, roof, ground, _ = self._routed_project(root)
+            run_def = service.run_native(root, project=project, variant="VC0", study_id="def-route",
+                                         routing=dict(base_routing, candidates=[roof, ground]))
+            self.assertEqual((run_def["status"], run_def["objective"], run_def["objective_source"],
+                              run_def["winner"], run_def["recommendation"], run_def["selected_id"]),
+                             ("ok", "routing_lifecycle_npv", "routing_default", "Ground", "Ground", "Ground"))
+            self.assertEqual((run_def["highlights"]["best_economic"]["name"],
+                              run_def["highlights"]["best_energy"]["name"]), ("Ground", "Roof"))
+            fresh = build_service(engine, extensions=("bess", "bom", "routing"))
+            res_def = fresh.results(root, study_id="def-route", view="summary")
+            self.assertEqual((res_def["objective"], res_def["recommendation"], res_def["selected_id"],
+                              res_def["winner"]), ("routing_lifecycle_npv", "Ground", "Ground", "Ground"))
+            exp_def = fresh.export(root, study_id="def-route", format="zip")
+            self.assertEqual((exp_def["status"], exp_def["export_status"], exp_def["study_status"],
+                              exp_def["recommendation"]), ("ok", "ok", "ok", "Ground"))
+            with ZipFile(root / exp_def["path"]) as zf:
+                comp_def = json.loads(zf.read("comparison.json"))
+                md_def = zf.read("report.md").decode("utf-8")
+            self.assertEqual((comp_def["objective"], comp_def["recommendation"], comp_def["selected_id"],
+                              comp_def["winner"]), ("routing_lifecycle_npv", "Ground", "Ground", "Ground"))
+            self.assertIn("- 推荐方案　Ground", md_def)
+            self.assertIn("- 经济性最佳　Ground", md_def)
+            self.assertIn("- 发电量最高　Roof", md_def)
+            self.assertEqual(fresh.verify(root, artifact=exp_def["path"], mode="recompute")["status"], "ok")
+            run_en = fresh.run_native(root, project=project, variant="VC0", study_id="en-route", objective="energy",
+                                      routing=dict(base_routing, candidates=[roof, ground]))
+            self.assertEqual((run_en["objective"], run_en["objective_source"], run_en["winner"],
+                              run_en["recommendation"]), ("energy", "explicit", "Roof", "Roof"))
+            self.assertNotIn("winner", run_en["routing_comparison"])
+            self.assertEqual(run_en["routing_comparison"]["economic_leader"], "Ground")
+            res_en = build_service(engine, extensions=("bess", "bom", "routing")).results(
+                root, study_id="en-route", view="summary")
+            exp_en = fresh.export(root, study_id="en-route", format="zip")
+            with ZipFile(root / exp_en["path"]) as zf:
+                comp_en = json.loads(zf.read("comparison.json"))
+            self.assertEqual((res_en["objective"], res_en["recommendation"], comp_en["objective"],
+                              comp_en["recommendation"]), ("energy", "Roof", "energy", "Roof"))
+            self.assertEqual(fresh.verify(root, artifact=exp_en["path"], mode="integrity")["status"], "ok")
+            bad_obj = fresh.run_native(root, project=project, variant="VC0", study_id="bad-obj", objective="energy",
+                                       preview_only=True, routing=dict(base_routing, objective="npv", candidates=[roof, ground]))
+            self.assertEqual(bad_obj["status"], "error")
+
+    def test_partial_and_all_failed_study_persistence(self):
+        with TemporaryDirectory() as temporary, patch.dict(os.environ, {}, clear=True):
+            root = Path(temporary)
+            engine, fresh, project, base_routing, roof, _, blocked = self._routed_project(root)
+            pre_part = fresh.run_native(root, project=project, variant="VC0", study_id="part-pre",
+                                        preview_only=True, routing=dict(base_routing, candidates=[roof, blocked]))
+            self.assertEqual((pre_part["status"], pre_part["comparison_complete"], pre_part["failed_candidates"]),
+                             ("partial", False, ["NoCapacity"]))
+            self.assertFalse((root / ".pvsyst/studies/part-pre").exists())
+            run_part = fresh.run_native(root, project=project, variant="VC0", study_id="part-run",
+                                        routing=dict(base_routing, candidates=[roof, blocked]))
+            self.assertEqual((run_part["status"], run_part["comparison_complete"], run_part["succeeded_count"],
+                              run_part["failed_count"], run_part["failed_candidates"]),
+                             ("partial", False, 1, 1, ["NoCapacity"]))
+            for layer in (run_part, run_part["partial_routing_comparison"], run_part["partial_ranking"]):
+                self.assertFalse({"winner", "recommendation", "selected_id"} & layer.keys())
+            self.assertEqual(run_part["partial_routing_comparison"]["provisional_leader"], "Roof")
+            fresh2 = build_service(engine, extensions=("bess", "bom", "routing"))
+            res_part = fresh2.results(root, study_id="part-run", view="summary")
+            self.assertEqual((res_part["status"], res_part["study_status"], res_part["comparison_complete"],
+                              res_part["failed_candidates"], res_part["runs"][0]["run_status"]),
+                             ("partial", "partial", False, ["NoCapacity"], "ok"))
+            self.assertTrue(res_part["warnings"])
+            for layer in (res_part, res_part["partial_routing_comparison"], res_part["partial_ranking"]):
+                self.assertFalse({"winner", "recommendation", "selected_id"} & layer.keys())
+            one_run = fresh2.results(root, run_id=res_part["runs"][0]["run_id"], view="summary")
+            self.assertEqual((one_run["status"], one_run["run_status"], one_run["study_status"]),
+                             ("ok", "ok", "partial"))
+            exp_part = fresh2.export(root, study_id="part-run", format="zip")
+            self.assertEqual((exp_part["status"], exp_part["export_status"], exp_part["study_status"],
+                              exp_part["comparison_complete"]), ("ok", "ok", "partial", False))
+            with ZipFile(root / exp_part["path"]) as zf:
+                comp_part = json.loads(zf.read("comparison.json"))
+                md_part = zf.read("report.md").decode("utf-8")
+            self.assertEqual((comp_part["status"], comp_part["comparison_complete"], comp_part["failed_candidates"]),
+                             ("partial", False, ["NoCapacity"]))
+            self.assertFalse({"winner", "recommendation", "selected_id"} & comp_part.keys())
+            self.assertIn("比选未完成", md_part)
+            self.assertIn("NoCapacity", md_part)
+            self.assertNotIn("- 推荐方案", md_part)
+            chk_part = fresh2.verify(root, artifact=exp_part["path"], mode="recompute")
+            self.assertEqual((chk_part["status"], chk_part["study_status"], chk_part["comparison_complete"]),
+                             ("ok", "partial", False))
+            run_bad = fresh2.run_native(root, project=project, variant="VC0", study_id="all-bad",
+                                        routing=dict(base_routing, candidates=[blocked]))
+            self.assertEqual((run_bad["status"], run_bad["succeeded_count"], run_bad["failed_count"]), ("error", 0, 1))
+            res_bad = build_service(engine, extensions=("bess", "bom", "routing")).results(
+                root, study_id="all-bad", view="summary")
+            self.assertEqual((res_bad["status"], res_bad["comparison_complete"], res_bad["failed_candidates"],
+                              res_bad["runs"]), ("error", False, ["NoCapacity"], []))
+            exp_bad = fresh2.export(root, study_id="all-bad", format="zip")
+            self.assertEqual((exp_bad["status"], exp_bad["export_status"], exp_bad["study_status"]),
+                             ("ok", "ok", "error"))
+            with ZipFile(root / exp_bad["path"]) as zf:
+                comp_bad = json.loads(zf.read("comparison.json"))
+                self.assertIn("NoCapacity", zf.read("report.md").decode("utf-8"))
+            self.assertEqual((comp_bad["run_ids"], comp_bad["comparison_complete"]), ([], False))
+            self.assertEqual(fresh2.verify(root, artifact=exp_bad["path"], mode="integrity")["status"], "ok")
+
     def test_subarray_met_revision_and_recompute(self):
         with TemporaryDirectory() as temporary, patch.dict(os.environ, {}, clear=True):
             root = Path(temporary)

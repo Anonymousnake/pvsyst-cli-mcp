@@ -186,10 +186,13 @@ class Candidate(Request):
         return _check_selector(value, "design", info)
 
 
+Objective = Literal["energy", "year1_revenue", "npv", "incremental_npv", "routing_lifecycle_npv"]
+
+
 class Compare(Simulation):
     candidates: list[Candidate] = Field(min_length=2)
     base: DesignInput | None = Field(None, description="Shared design inputs.")
-    objective: Literal["energy", "year1_revenue", "npv", "incremental_npv"] = "energy"
+    objective: Objective = "energy"
     reference: Text | None = Field(None, description="Incremental NPV reference.")
 
 
@@ -199,6 +202,8 @@ class Run(Simulation):
     year: int | None = None
     run_id: Identifier | None = None
     artifact: File | None = None
+    objective: Objective | None = None
+    reference: Text | None = None
 
 
 class Target(Request):

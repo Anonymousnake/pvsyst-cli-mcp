@@ -24,7 +24,12 @@ _CANDIDATE_FIELDS = (
     "name", "mode", "siting_mode", "candidate_sites", "equipment_cost_usd", "cost_model", "ac_material",
     "pcc_point_m", "pcs_point_m", "ac_weight", "dc_slack_factor", "ac_slack_factor", "ambient_c",
     "bundling_factor", "min_dc_section_mm2", "min_ac_section_mm2", "dc_max_vdrop_pct", "ac_max_vdrop_pct",
-    "energy_price_usd_kwh", "annual_equiv_hours", "cable_prices_usd_m", "module_lead_usable_m", "module_lead_reach_m",
+    "energy_price_usd_kwh", "annual_equiv_hours", "cable_prices_usd_m", "module_lead_usable_m",
+    "module_lead_reach_m", "module_lead",
+)
+_LEAD_FIELDS = (
+    "usable_m", "nominal_pos_m", "nominal_neg_m", "nominal_pos_mm", "nominal_neg_mm",
+    "nominal_m", "nominal_mm", "usable_deduction_m", "customizable", "source", "model", "reach_m",
 )
 _NETWORK_OPTIONS = ("clearance_m", "bend_allowance_m", "shared_tray_discount", "max_roof_step_m", "tray_anchors")
 _SIZING_DEFAULTS = dict(ambient_c=40.0, bundling_factor=0.8, annual_equiv_hours=1300.0, dc_slack_factor=1.08,
@@ -32,12 +37,112 @@ _SIZING_DEFAULTS = dict(ambient_c=40.0, bundling_factor=0.8, annual_equiv_hours=
                         module_lead_usable_m=1.2)
 
 
+def _length_m(data, m_key, mm_key):
+    raw_m, raw_mm = data.get(m_key), data.get(mm_key)
+    val_m = finite_number(raw_m) if raw_m is not None else None
+    val_mm = finite_number(raw_mm) / 1000.0 if raw_mm is not None else None
+    if val_m is not None:
+        require(val_m >= 0, f"expected non-negative {m_key}")
+    if val_mm is not None:
+        require(val_mm >= 0, f"expected non-negative {mm_key}")
+    if val_m is not None and val_mm is not None:
+        require(abs(val_m - val_mm) <= 1e-6, f"conflicting {m_key} and {mm_key}")
+    return val_m if val_m is not None else val_mm
+
+
+def _nominal_lead(lead):
+    pos = _length_m(lead, "nominal_pos_m", "nominal_pos_mm")
+    neg = _length_m(lead, "nominal_neg_m", "nominal_neg_mm")
+    require((pos is None) == (neg is None), "supply both nominal_pos and nominal_neg lead lengths")
+    total = _length_m(lead, "nominal_m", "nominal_mm")
+    if pos is not None:
+        pair = round(pos + neg, 6)
+        require(total is None or abs(total - pair) <= 1e-6, "nominal_m conflicts with nominal_pos + nominal_neg")
+        total = pair
+    return pos, neg, total
+
+
+def _explicit_pair(spec, lead, top_key, nested_key):
+    top_val, nested_val = spec.get(top_key), lead.get(nested_key)
+    if nested_val is not None:
+        require(finite_number(nested_val) >= 0, f"expected non-negative module_lead.{nested_key}")
+    if top_val is not None and nested_val is not None:
+        require(abs(float(top_val) - float(nested_val)) <= 1e-9,
+                f"conflicting {top_key} and module_lead.{nested_key}")
+    value = top_val if top_val is not None else nested_val
+    return None if value is None else float(value)
+
+
+def _lead_source(raw):
+    if raw is None:
+        return None
+    require(isinstance(raw, str) and raw.strip(), "expected text module_lead.source")
+    cleaned = raw.strip().replace("\\", "/")
+    if cleaned.startswith(("/", "~")) or ":" in cleaned or ".." in cleaned.split("/"):
+        return Path(cleaned).name
+    return cleaned
+
+
+def _resolve_module_lead(spec, *, pan_model=None):
+    raw = spec.get("module_lead")
+    lead = {} if raw is None else dict(raw)
+    if raw is not None:
+        require(isinstance(raw, Mapping) and raw.keys() <= set(_LEAD_FIELDS), "expected known module_lead fields")
+    declared_model = lead.get("model")
+    if declared_model is not None:
+        require(isinstance(declared_model, str) and declared_model.strip(), "expected text module_lead.model")
+        if pan_model is not None:
+            require(declared_model.strip().casefold() == pan_model.strip().casefold(),
+                    "module_lead.model differs from project PAN model")
+    model = pan_model or (declared_model.strip() if declared_model else None)
+    pos, neg, nominal = _nominal_lead(lead)
+    customizable = lead.get("customizable")
+    require(customizable is None or type(customizable) is bool, "expected boolean module_lead.customizable")
+    source_doc = _lead_source(lead.get("source"))
+    explicit_usable = _explicit_pair(spec, lead, "module_lead_usable_m", "usable_m")
+    reach = _explicit_pair(spec, lead, "module_lead_reach_m", "reach_m")
+    deduction = lead.get("usable_deduction_m")
+    if deduction is not None:
+        require(finite_number(deduction) >= 0, "expected non-negative module_lead.usable_deduction_m")
+        deduction = float(deduction)
+    return _build_lead_record(model, pos, neg, nominal, explicit_usable, deduction, reach, customizable, source_doc)
+
+
+def _build_lead_record(model, pos, neg, nominal, explicit_usable, deduction, reach, customizable, source_doc):
+    if explicit_usable is not None:
+        tier = "user_explicit"
+        usable = explicit_usable
+        source = "用户输入" if nominal is not None else (source_doc or "用户输入")
+        basis = "用户明确实际可用长度"
+    elif nominal is not None:
+        tier = "model_datasheet"
+        deduction = 0.0 if deduction is None else deduction
+        usable = max(0.0, round(nominal - deduction, 6))
+        source = source_doc or (f"组件型号资料（{model}）" if model else "组件型号资料")
+        basis = "由型号资料标称引线扣除余量推导" if deduction > 0 else "由型号资料标称引线推导（未另扣弯折余量）"
+    else:
+        tier = "system_default"
+        usable = _SIZING_DEFAULTS["module_lead_usable_m"]
+        source = "三维布点与走线估算"
+        basis = "未知型号引线，保留系统默认可用长度"
+    return dict(
+        model=model, nominal_pos_m=pos, nominal_neg_m=neg, nominal_total_m=nominal,
+        usable_deduction_m=deduction, usable_m=usable, reach_m=reach, customizable=customizable,
+        source_tier=tier, source=source, source_document=source_doc, basis=basis,
+    )
+
+
 def _settings(spec, candidate):
     merged = {k: v for k, v in spec.items() if k != "candidates"}
     if candidate is not None:
         require(isinstance(candidate, Mapping) and candidate.keys() <= set(_CANDIDATE_FIELDS),
                 "expected routing candidate overrides")
-        merged.update(candidate)
+        if isinstance(merged.get("module_lead"), Mapping) and isinstance(candidate.get("module_lead"), Mapping):
+            lead_merged = {**merged["module_lead"], **candidate["module_lead"]}
+            merged.update(candidate)
+            merged["module_lead"] = lead_merged
+        else:
+            merged.update(candidate)
     sites = merged.get("candidate_sites")
     require(isinstance(sites, (list, tuple)) and sites and all(isinstance(s, Mapping) for s in sites),
             "supply routing.candidate_sites with IDs and XYZ points")
@@ -150,7 +255,7 @@ def _jumpers(network, used_edges, string, usable, reach):
                          uses_crossing_ids=list(path.uses_crossing_ids))
 
 
-def _route_circuits(network, strings, siting, spec, vmp, imp, power, voltage, phases):
+def _route_circuits(network, strings, siting, spec, vmp, imp, power, voltage, phases, lead):
     used_edges = set()
 
     def route(start, end, source, target, kind):
@@ -160,14 +265,14 @@ def _route_circuits(network, strings, siting, spec, vmp, imp, power, voltage, ph
 
     dc, ac = [], []
     options = _sizing(spec, "dc")
-    usable = spec.get("module_lead_usable_m", _SIZING_DEFAULTS["module_lead_usable_m"])
+    usable = lead["usable_m"]
     for string in strings:
         sid, inv = string["string_id"], string["inverter_id"]
         end = siting[inv]["point_m"]
         plus = route(string["first_module_m"], end, f"{sid}+", inv, "dc_pos")
         minus = route(string["last_module_m"], end, f"{sid}-", inv, "dc_neg")
         paths, jumpers = [plus, minus], []
-        for path, jumper in _jumpers(network, used_edges, string, usable, spec.get("module_lead_reach_m")):
+        for path, jumper in _jumpers(network, used_edges, string, usable, lead["reach_m"]):
             used_edges.update(path.edge_keys)
             paths.append(path)
             jumpers.append(jumper)
@@ -274,7 +379,47 @@ def _scope(spec, siting, mode, siting_mode):
                 selected_site_ids=selected, keep_out_count=obstacles, crossing_count=crossings, shaft_count=shafts)
 
 
-def _disclosures(spec, scope, circuits, bom, supplied_schedule):
+def _lead_disclosures(lead, origins, checks, bom):
+    nominal = lead["nominal_total_m"]
+    if nominal is not None:
+        if lead["nominal_pos_m"] is not None:
+            text = f"{nominal:g} m (+{lead['nominal_pos_m']:g} m, -{lead['nominal_neg_m']:g} m)"
+        else:
+            text = f"{nominal:g} m"
+        kind = "document_fact" if lead["source_document"] else "user_assumption"
+        note_parts = [p for p in (lead["model"], "支持定制" if lead["customizable"] else None) if p]
+        origins.append(asdict(InputProvenance("routing.module_lead.nominal_m", text, kind,
+                                              lead["source_document"] or "用户输入",
+                                              "；".join(note_parts) if note_parts else None)))
+    tier = lead["source_tier"]
+    if tier == "user_explicit":
+        origins.append(asdict(InputProvenance("routing.module_lead_usable_m", str(lead["usable_m"]),
+                                              "user_assumption", lead["source"], lead["basis"])))
+    elif tier == "model_datasheet":
+        deduction = lead["usable_deduction_m"] or 0.0
+        kind = "document_fact" if (lead["source_document"] and deduction == 0.0) else "user_assumption"
+        origins.append(asdict(InputProvenance("routing.module_lead_usable_m", str(lead["usable_m"]),
+                                              kind, lead["source"], lead["basis"])))
+        if deduction > 0:
+            origins.append(asdict(InputProvenance("routing.module_lead.usable_deduction_m", str(deduction),
+                                                  "user_assumption", "用户输入", "标称至可用引线扣减余量")))
+        if lead["customizable"]:
+            checks.append("组件资料标称出厂引线支持定制，当前按标准标称长度推算实际可用长度，"
+                          "请核实本项目订货引线规格及接线盒与弯折余量。")
+        else:
+            checks.append("当前按组件资料标称引线长度推算实际可用长度，请结合接线盒位置与弯折余量现场核实。")
+    else:
+        origins.append(asdict(InputProvenance("routing.module_lead_usable_m", str(lead["usable_m"]),
+                                              "system_default", lead["source"], lead["basis"])))
+        if bom["dc_jumper_count"] or bom["module_count"] > bom["string_count"]:
+            checks.append("组串跳线按默认出厂引线可用长度（1.2 m，未知型号引线）估算，"
+                          "请现场核实组件出厂引线长度及跨区跳线路径。")
+    if lead["reach_m"] is not None:
+        origins.append(asdict(InputProvenance("routing.module_lead_reach_m", str(lead["reach_m"]),
+                                              "user_assumption", "用户输入")))
+
+
+def _disclosures(spec, scope, circuits, bom, supplied_schedule, lead):
     origins, checks = [], []
 
     def record(key, value, supplied):
@@ -288,14 +433,13 @@ def _disclosures(spec, scope, circuits, bom, supplied_schedule):
     record("mode", scope["mode"], "mode" in spec)
     record("siting_mode", scope["siting_mode"], "siting_mode" in spec)
     for key, default in _SIZING_DEFAULTS.items():
-        record(key, spec.get(key, default), key in spec)
+        if key != "module_lead_usable_m":
+            record(key, spec.get(key, default), key in spec)
+    _lead_disclosures(lead, origins, checks, bom)
     for key in ("pcc_point_m", "pcs_point_m", "equipment_cost_usd", "energy_price_usd_kwh", "min_dc_section_mm2",
-                "min_ac_section_mm2", "ac_weight", "clearance_m", "bend_allowance_m", "shared_tray_discount",
-                "module_lead_reach_m"):
+                "min_ac_section_mm2", "ac_weight", "clearance_m", "bend_allowance_m", "shared_tray_discount"):
         if spec.get(key) is not None:
             record(key, spec[key], True)
-    if bom["dc_jumper_count"] and "module_lead_usable_m" not in spec:
-        checks.append("组串跳线按默认出厂引线可用长度估算，请现场核实组件出厂引线长度及跨区跳线路径。")
     for site in spec["candidate_sites"]:
         if not site.get("verified", False):
             checks.append(f"候选位置 {site['id']} 未经现场核实，请确认可达性、通风和检修净距。")
@@ -317,10 +461,11 @@ def _disclosures(spec, scope, circuits, bom, supplied_schedule):
 
 def plan_siting_candidate(
     routing_spec, *, candidate=None, modules_source=None, mppt_source=None, pan_vmp_v, pan_imp_a,
-    ac_power_kw, ac_voltage_v=380.0, phases=3, default_mppt_rows=None,
+    ac_power_kw, ac_voltage_v=380.0, phases=3, default_mppt_rows=None, pan_model=None,
 ) -> dict[str, object]:
     """Plan one candidate on a fresh network. Search estimates never reserve tray edges."""
     spec = _settings(routing_spec, candidate)
+    lead = _resolve_module_lead(spec, pan_model=pan_model)
     modules, strings = _strings(spec, modules_source, mppt_source, default_mppt_rows)
     network = _network(spec, modules)
     mode = spec.get("mode", "centralized")
@@ -328,7 +473,8 @@ def plan_siting_candidate(
     default = "roof_distributed" if mode == "distributed" else "roof_room"
     siting_mode = spec.get("siting_mode") or next(iter(siting.values()))["site_type"] or default
     require(siting_mode in DEFAULT_USD_COST_MODEL["site_equip_install_usd_per_inverter"], "invalid siting_mode")
-    dc, ac = _route_circuits(network, strings, siting, spec, pan_vmp_v, pan_imp_a, ac_power_kw, ac_voltage_v, phases)
+    dc, ac = _route_circuits(network, strings, siting, spec, pan_vmp_v, pan_imp_a, ac_power_kw, ac_voltage_v,
+                             phases, lead)
     native = _native_wiring(dc, ac, pan_vmp_v, pan_imp_a)
     paths = [path for c in dc + ac for path in c["paths"]]
     tray = shared_tray_summary(paths)
@@ -340,8 +486,8 @@ def plan_siting_candidate(
                 polylines=[_polyline(path) for path in paths], string_schedule=[_schedule_row(c) for c in dc],
                 cable_segments=segments, shared_tray=tray, shared_tray_m=tray["shared_tray_m"], bom=bom,
                 native_wiring=native, lifecycle_inputs=_lifecycle_inputs(spec, bom, ac, siting_mode),
-                search_scope=scope, cost_model=dict(spec.get("cost_model", {})),
-                **_disclosures(spec, scope, dc + ac, bom, supplied))
+                search_scope=scope, module_lead=lead, cost_model=dict(spec.get("cost_model", {})),
+                **_disclosures(spec, scope, dc + ac, bom, supplied, lead))
 
 
 def project_wiring_overrides(plan) -> dict[str, object]:
@@ -406,8 +552,8 @@ def evaluate_candidates_lifecycle(
 
 
 def routing_bom_view(routing_plan: Mapping[str, object]) -> dict[str, object]:
-    keys = ("string_schedule", "shared_tray", "polylines", "search_scope")
-    return {**routing_plan["bom"], **{key: routing_plan[key] for key in keys}}
+    keys = ("string_schedule", "shared_tray", "polylines", "search_scope", "module_lead")
+    return {**routing_plan["bom"], **{key: routing_plan[key] for key in keys if key in routing_plan}}
 
 
 def _mppt_rows(model, bindings):
@@ -448,17 +594,17 @@ def design_inputs(model, components):
     for component in components:
         if component.kind == "PAN":
             fields = {f.key.casefold(): f.raw for f in component.fields if len(f.path) <= 1}
-            panel.add((float(fields["vmp"]), float(fields["imp"])))
+            panel.add((component.model, float(fields["vmp"]), float(fields["imp"])))
         elif component.kind == "OND":
             fields = {f.key.casefold(): f.raw for f in component.fields
                       if f.path and f.path[-1].casefold() in ("converter", "tconverter")}
             inverter.add((float(fields["pnomconv"]), float(fields.get("voutconv", 380))))
     require(len(panel) == len(inverter) == 1, "routing requires common PAN and OND electrical ratings")
-    (vmp, imp), = panel
+    (pan_model, vmp, imp), = panel
     (power, voltage), = inverter
     arrays, bindings = _design_bindings(model)
     rows, inverters = _mppt_rows(model, bindings)
-    electrical = dict(pan_vmp_v=vmp, pan_imp_a=imp, ac_power_kw=power, ac_voltage_v=voltage,
+    electrical = dict(pan_model=pan_model, pan_vmp_v=vmp, pan_imp_a=imp, ac_power_kw=power, ac_voltage_v=voltage,
                       default_mppt_rows=rows)
     return electrical, arrays, inverters
 

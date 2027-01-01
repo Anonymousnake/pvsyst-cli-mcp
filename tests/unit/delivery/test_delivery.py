@@ -217,6 +217,33 @@ class ReportTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             render_csv(views, table="unknown")
 
+    def test_partial_and_lead_traceability_rendering(self):
+        lead = dict(model="JKM580N-72HL4-BDV", nominal_pos_m=0.4, nominal_neg_m=0.2, nominal_total_m=0.6,
+                    usable_m=0.6, customizable=True, source="Jinko.pdf", basis="由型号资料标称引线推导")
+        routing = dict(string_schedule=[], cable_segments=[], shared_tray={}, search_scope="屋面",
+                       module_lead=lead, unverified_items=[])
+        partial = dict(
+            status="partial", study_status="partial", comparison_complete=False, objective="routing_lifecycle_npv",
+            total_candidates=2, succeeded_count=1, failed_count=1, failed_candidates=["NoCapacity"],
+            failed_details=[dict(name="NoCapacity", status="error", stage="routing", message="no capacity")],
+            provisional_ranking=[dict(rank=1, name="东区", value=100.0)],
+            recommendation_basis="比选未完成（成功 1/2，失败候选：NoCapacity）",
+            warnings=["部分候选方案执行失败（NoCapacity）"],
+        )
+        routing_partial = dict(comparison_complete=False, study_years=25, candidates=[
+            dict(name="东区", siting_mode="roof_room", useful_yield_kwh=1000, equipment_usd=450, cable_usd=40,
+                 tray_usd=20, labor_usd=10, capex_usd=520, pv_opex_usd=100, total_lifecycle_cost_usd=620,
+                 pv_energy_value_usd=720, lifecycle_net_value_usd=100, rank=1),
+        ])
+        views = build_views(study_id="Mix", runs=(dict(self.runs[0], routing=routing),),
+                            comparison=partial, routing_comparison=routing_partial)
+        report = render_report(views)
+        for token in ("比选未完成", "NoCapacity", "no capacity", "已完成候选暂排", "暂排（比选未完成",
+                      "组件引线口径", "+0.4 m / -0.2 m", "Jinko.pdf"):
+            self.assertIn(token, report)
+        self.assertNotIn("- 推荐方案", report)
+        self.assertIn("NoCapacity", render_csv(views).decode())
+
     def test_member_names_and_archive_limits(self):
         for name in ("../escape", "evidence/./item", "evidence//item", "/absolute", "C:/drive", "x:stream",
                      "evidence/a.", "evidence/nul.bin", "evidence/Lpt¹", "evidence/a\rb", "evidence/a\u202eb",

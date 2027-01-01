@@ -213,19 +213,116 @@ def _read_run(data):
     return Run(meta, receipt, inputs, result, documents, direct, pdf=pdf)
 
 
-def rank(rows, objective, reference):
-    require(objective in ("energy", "year1_revenue", "npv", "incremental_npv"), "unsupported objective")
-    field = "npv" if objective == "incremental_npv" else objective
+OBJECTIVES = ("energy", "year1_revenue", "npv", "incremental_npv", "routing_lifecycle_npv")
+_TIE_RULES = {
+    "energy": "按净有效发电量（useful_yield_kwh，无负荷/储能时取 E_Grid）降序；数值完全相同时并列",
+    "year1_revenue": "按首年收益（year1_revenue）降序；数值完全相同时并列",
+    "npv": "按净现值（npv）降序；数值完全相同时并列",
+    "incremental_npv": "按相对参考方案的增量净现值（incremental_npv）降序；数值完全相同时并列",
+    "routing_lifecycle_npv": "按全生命周期净现值（USD）降序；净现值相同时按全生命周期总成本（USD）升序，再按方案名称字典序",
+}
+_SOURCE_LABELS = {
+    "explicit": "显式指定目标",
+    "routing_default": "路由运行默认目标",
+    "fallback_default": "默认回退目标",
+}
+_WINNER_KEYS = ("winner", "recommendation", "selected_id")
+
+
+def resolve_objective(explicit=None, *, has_routing=False, fallback="energy"):
+    if explicit is not None:
+        require(explicit in OBJECTIVES, "unsupported objective")
+        return explicit, "explicit"
+    if has_routing:
+        return "routing_lifecycle_npv", "routing_default"
+    require(fallback in OBJECTIVES, "unsupported objective")
+    return fallback, "fallback_default"
+
+
+def tie_break_rule(objective):
+    require(objective in _TIE_RULES, "unsupported objective")
+    return _TIE_RULES[objective]
+
+
+def failed_record(row):
+    errors = row.get("errors") or ()
+    first = errors[0] if errors and isinstance(errors[0], dict) else {}
+    missing = list(row.get("missing_inputs") or ())
+    status = row.get("status") or "error"
+    reason = first.get("message") or (", ".join(missing) if missing else status)
+    return dict(
+        name=row.get("name"),
+        status=status,
+        stage=first.get("stage"),
+        code=first.get("code") or ("needs_input" if status == "needs_input" else "error"),
+        field=first.get("field"),
+        message=reason,
+        missing_inputs=missing,
+    )
+
+
+def sanitize_routing_comparison(routing_comparison, *, complete, objective):
+    if not routing_comparison:
+        return None
+    result = dict(routing_comparison)
+    candidates = result.get("candidates") or ()
+    leader = result.get("winner") or (candidates[0]["name"] if candidates else None)
+    if not complete:
+        for key in _WINNER_KEYS:
+            result.pop(key, None)
+        result["comparison_complete"] = False
+        if leader is not None:
+            result["provisional_leader"] = leader
+        return result
+    result["comparison_complete"] = True
+    if leader is not None:
+        result["economic_leader"] = leader
+    if objective != "routing_lifecycle_npv":
+        for key in _WINNER_KEYS:
+            result.pop(key, None)
+    return result
+
+
+def _energy_value(row):
+    diagnostics = row.get("diagnostics") or {}
+    value = diagnostics.get("useful_yield_kwh")
+    return diagnostics.get("grid_kwh") if value is None else value
+
+
+def _routing_rank(routing_comparison, reference):
+    require(routing_comparison is not None and routing_comparison.get("candidates"),
+            "routing lifecycle ranking requires routed candidates")
+    currency = routing_comparison["currency"]
+    candidates = routing_comparison["candidates"]
+    scores = [
+        dict(rank=c["rank"], name=c["name"], run_id=c.get("run_id"), value=c["lifecycle_net_value_usd"],
+             unit=currency, total_lifecycle_cost_usd=c["total_lifecycle_cost_usd"],
+             useful_yield_kwh=c["useful_yield_kwh"])
+        for c in candidates
+    ]
+    top = (candidates[0]["lifecycle_net_value_usd"], candidates[0]["total_lifecycle_cost_usd"])
+    tied = [c["name"] for c in candidates if (c["lifecycle_net_value_usd"], c["total_lifecycle_cost_usd"]) == top]
+    margin = routing_comparison.get("delta_vs_runner_up_usd")
+    return dict(objective="routing_lifecycle_npv", reference=reference, ranking=scores,
+                recommendation=scores[0]["name"], selected_id=scores[0]["name"],
+                tied=tied if len(tied) > 1 else [], margin=margin, delta_vs_runner_up_usd=margin)
+
+
+def _score_rows(rows, field):
     scores = []
     for row in rows:
-        if field == "energy":
-            value = row["diagnostics"].get("useful_yield_kwh")
-            if value is None:
-                value = row["diagnostics"]["grid_kwh"]
-        else:
-            value = (row.get("economics") or {}).get(field)
+        value = _energy_value(row) if field == "energy" else (row.get("economics") or {}).get(field)
         if value is not None:
             scores.append(dict(name=row["name"], run_id=row["run_id"], value=value))
+    return scores
+
+
+def rank(rows, objective, reference, *, routing_comparison=None):
+    require(objective in OBJECTIVES, "unsupported objective")
+    if objective == "routing_lifecycle_npv":
+        return _routing_rank(routing_comparison, reference)
+    field = "npv" if objective == "incremental_npv" else objective
+    scores = _score_rows(rows, field)
     if field != "energy":
         currencies = {r["economics"]["currency"] for r in rows if r.get("economics")}
         require(len(currencies) <= 1, "comparison requires a common currency")
@@ -246,38 +343,209 @@ def rank(rows, objective, reference):
                 selected_id=best[0], tied=best if len(best) > 1 else [])
 
 
-def read_runs(data):
+def _energy_highlight(rows):
+    scored = [(val, row) for row in rows if (val := _energy_value(row)) is not None]
+    if not scored:
+        return None
+    scored.sort(key=lambda item: (-item[0], item[1]["name"]))
+    top_val, top_row = scored[0]
+    delta = top_val - scored[1][0] if len(scored) > 1 else None
+    return dict(name=top_row["name"], run_id=top_row.get("run_id"), metric="useful_yield_kwh",
+                value=top_val, unit="kWh", delta_vs_runner_up=delta)
+
+
+def _economic_highlight(rows, routing_comparison):
+    if routing_comparison and routing_comparison.get("candidates"):
+        top = routing_comparison["candidates"][0]
+        return dict(name=top["name"], run_id=top.get("run_id"), metric="lifecycle_net_value_usd",
+                    value=top["lifecycle_net_value_usd"], unit=routing_comparison["currency"],
+                    delta_vs_runner_up=routing_comparison.get("delta_vs_runner_up_usd"))
+    currencies = {r["economics"]["currency"] for r in rows if r.get("economics")}
+    if len(currencies) != 1:
+        return None
+    scored = [(r["economics"]["npv"], r) for r in rows if (r.get("economics") or {}).get("npv") is not None]
+    if not scored:
+        return None
+    scored.sort(key=lambda item: (-item[0], item[1]["name"]))
+    top_val, top_row = scored[0]
+    delta = top_val - scored[1][0] if len(scored) > 1 else None
+    return dict(name=top_row["name"], run_id=top_row.get("run_id"), metric="npv",
+                value=top_val, unit=next(iter(currencies)), delta_vs_runner_up=delta)
+
+
+def _objective_unit(objective, rows, routing_comparison):
+    if objective == "energy":
+        return "kWh"
+    if objective == "routing_lifecycle_npv":
+        return routing_comparison["currency"] if routing_comparison else "USD"
+    currencies = [r["economics"]["currency"] for r in rows if r.get("economics")]
+    return currencies[0] if currencies else ""
+
+
+def _basis_text(objective, source, complete, scores, tied, margin, unit, failed_names, total, succeeded):
+    if not complete:
+        names = "、".join(map(str, failed_names))
+        if not succeeded:
+            return f"全部候选执行失败（0/{total}，失败候选：{names}），无法形成最终推荐。"
+        return f"比选未完成（成功 {succeeded}/{total}，失败候选：{names}），不输出最终推荐，仅列出已完成候选暂排。"
+    source_label = _SOURCE_LABELS.get(source, source)
+    if not scores:
+        return f"按生效目标 {objective}（{source_label}）缺少可比指标，未输出推荐方案。"
+    if tied:
+        return f"按生效目标 {objective}（{source_label}）排序，{'、'.join(tied)} 并列第 1。"
+    leader = scores[0]["name"]
+    if len(scores) > 1 and margin is not None:
+        suffix = f" {unit}" if unit else ""
+        return (f"按生效目标 {objective}（{source_label}）排序，{leader} 位列第 1，"
+                f"领先第 2 名 {scores[1]['name']} {margin:,.2f}{suffix}。")
+    return f"按生效目标 {objective}（{source_label}）排序，{leader} 位列第 1。"
+
+
+def _complete_comparison(result, rows, objective, objective_source, ranked, routing_comparison, unit, margin):
+    scores = ranked["ranking"]
+    tied = ranked.get("tied", [])
+    selected = ranked.get("selected_id")
+    result.update(ranking=scores, recommendation=ranked.get("recommendation"), selected_id=selected, tied=tied)
+    if selected is not None:
+        result["winner"] = selected
+    if margin is not None:
+        result["margin"] = margin
+    if objective == "routing_lifecycle_npv" and ranked.get("delta_vs_runner_up_usd") is not None:
+        result["delta_vs_runner_up_usd"] = ranked["delta_vs_runner_up_usd"]
+    highlights = dict(primary_objective=objective, primary_recommendation=selected)
+    if economic := _economic_highlight(rows, routing_comparison):
+        highlights["best_economic"] = economic
+    if energy := _energy_highlight(rows):
+        highlights["best_energy"] = energy
+    result["highlights"] = highlights
+    result["recommendation_basis"] = _basis_text(
+        objective, objective_source, True, scores, tied, margin, unit, (), result["total_candidates"], len(rows))
+    return result
+
+
+def build_comparison(rows, *, objective, objective_source, reference=None, failed_details=(),
+                     total_candidates=None, routing_comparison=None, preview=False):
+    failed = [dict(item) for item in failed_details]
+    failed_names = [item.get("name") for item in failed]
+    succeeded = len(rows)
+    total = total_candidates if total_candidates is not None else succeeded + len(failed)
+    complete = bool(rows) and not failed and succeeded == total
+    if not rows:
+        status = "needs_input" if failed and all(item.get("status") == "needs_input" for item in failed) else "error"
+    else:
+        status = "partial" if failed else ("preview" if preview else "ok")
+    result = dict(
+        status=status, study_status=status, comparison_complete=complete,
+        objective=objective, objective_source=objective_source, reference=reference,
+        tie_break_rule=tie_break_rule(objective), total_candidates=total,
+        succeeded_count=succeeded, failed_count=len(failed),
+        failed_candidates=failed_names, failed_details=failed, warnings=[],
+    )
+    if failed:
+        names = "、".join(map(str, failed_names))
+        result["warnings"].append(
+            f"部分候选方案执行失败（{names}），在全部候选完成前不输出最终推荐方案。"
+            if rows else f"全部候选方案执行失败（{names}），无法输出推荐方案。"
+        )
+    if preview or not rows:
+        result["provisional_ranking"] = []
+        result["recommendation_basis"] = _basis_text(
+            objective, objective_source, complete, [], [], None, "", failed_names, total, succeeded)
+        return result
+    ranked = rank(rows, objective, reference, routing_comparison=routing_comparison)
+    scores = ranked["ranking"]
+    unit = _objective_unit(objective, rows, routing_comparison)
+    margin = ranked.get("margin") if ranked.get("margin") is not None else (
+        scores[0]["value"] - scores[1]["value"] if len(scores) > 1 else None)
+    result["warnings"].extend(ranked.get("warnings") or ())
+    if not complete:
+        provisional = [dict(item, rank=i) for i, item in enumerate(scores, 1)]
+        result["provisional_ranking"] = provisional
+        if provisional:
+            result["provisional_leader"] = provisional[0]["name"]
+        result["recommendation_basis"] = _basis_text(
+            objective, objective_source, False, scores, [], None, unit, failed_names, total, succeeded)
+        return result
+    return _complete_comparison(result, rows, objective, objective_source, ranked, routing_comparison, unit, margin)
+
+
+def _verify_unified_comparison(comparison, runs, routing_ext):
+    rows = [r.metadata for r in runs]
+    ids = [r.metadata["run_id"] for r in runs]
+    require(comparison.get("run_ids") == ids, "comparison run identity mismatch")
+    objective = comparison.get("objective")
+    source = comparison.get("objective_source")
+    require(objective in OBJECTIVES and source in _SOURCE_LABELS, "invalid comparison objective")
+    failed = comparison.get("failed_details")
+    failed_names = comparison.get("failed_candidates")
+    require(isinstance(failed, list) and isinstance(failed_names, list), "invalid failed candidate records")
+    require([item.get("name") for item in failed] == failed_names, "failed candidate list mismatch")
+    require(comparison.get("succeeded_count") == len(runs)
+            and comparison.get("failed_count") == len(failed)
+            and comparison.get("total_candidates") == len(runs) + len(failed), "comparison count mismatch")
+    routing_comp = None
+    if runs and all(row.get("routing") for row in rows):
+        if objective == "routing_lifecycle_npv":
+            require(routing_ext is not None, "routing extension required to verify routing lifecycle comparison")
+        if routing_ext is not None:
+            routing_comp = routing_ext.evaluate_candidates_lifecycle(rows, cost_model=comparison.get("cost_model") or None)
+    expected = build_comparison(rows, objective=objective, objective_source=source,
+                                reference=comparison.get("reference"), failed_details=failed,
+                                total_candidates=comparison["total_candidates"], routing_comparison=routing_comp)
+    if not expected["comparison_complete"]:
+        require(not (set(_WINNER_KEYS) & comparison.keys()), "incomplete comparison must not contain a final recommendation")
+    checked = ("status", "study_status", "comparison_complete", "objective", "objective_source", "reference",
+               "tie_break_rule", "ranking", "recommendation", "selected_id", "winner", "tied", "margin",
+               "delta_vs_runner_up_usd", "highlights", "provisional_ranking", "provisional_leader")
+    for key in checked:
+        require(comparison.get(key) == expected.get(key), "comparison differs from verified metrics")
+
+
+def _read_comparison_archive(archive, data, routing_ext):
+    require(data[-22:-18] == b"PK\x05\x06" and not archive.comment, "invalid comparison ZIP ending")
+    members = archive.infolist()
+    require(len(members) <= 10000 and sum(m.file_size for m in members) <= 512 * 1024**2,
+            "oversized comparison")
+    manifest = json_object(archive.read("manifest.json"))["files"]
+    require(type(manifest) is dict, "invalid comparison manifest")
+    names = set(manifest) | {"manifest.json"}
+    require(len(names) == len(members) and set(archive.namelist()) == names, "comparison inventory mismatch")
+    for name, digest in manifest.items():
+        require(sha256(archive.read(name)).hexdigest() == digest, "comparison member changed")
+    comparison = json_object(archive.read("comparison.json"))
+    ids = comparison["run_ids"]
+    require(type(ids) is list and all(type(i) is str and "/" not in i and "\\" not in i for i in ids)
+            and len(ids) == len(set(ids)), "invalid run selection")
+    require(bool(ids) or comparison.get("comparison_complete") is False, "invalid run selection")
+    require(set(manifest) == {"comparison.json", "report.md", "summary.csv", *[f"runs/{i}.zip" for i in ids]},
+            "missing or unbound comparison member")
+    runs = [_read_run(archive.read(f"runs/{key}.zip")) for key in ids]
+    require([r.metadata["run_id"] for r in runs] == ids, "comparison run identity mismatch")
+    if "comparison_complete" in comparison:
+        _verify_unified_comparison(comparison, runs, routing_ext)
+    else:
+        rows = [r.metadata for r in runs]
+        ranking = rank(rows, rows[0].get("objective") or "energy", rows[0].get("reference"))
+        require(comparison == dict(run_ids=ids, **ranking), "comparison differs from verified metrics")
+    return runs, comparison
+
+
+def read_runs(data, *, routing_ext=None):
     """A comparison groups independently sealed runs, each with its own ledger and request."""
     with ZipFile(BytesIO(data)) as archive:
         if "comparison.json" not in archive.namelist():
             return [_read_run(data)]
-        require(data[-22:-18] == b"PK\x05\x06" and not archive.comment, "invalid comparison ZIP ending")
-        members = archive.infolist()
-        require(len(members) <= 10000 and sum(m.file_size for m in members) <= 512 * 1024**2,
-                "oversized comparison")
-        manifest = json_object(archive.read("manifest.json"))["files"]
-        require(type(manifest) is dict, "invalid comparison manifest")
-        names = set(manifest) | {"manifest.json"}
-        require(len(names) == len(members) and set(archive.namelist()) == names, "comparison inventory mismatch")
-        for name, digest in manifest.items():
-            require(sha256(archive.read(name)).hexdigest() == digest, "comparison member changed")
-        comparison = json_object(archive.read("comparison.json"))
-        ids = comparison["run_ids"]
-        require(type(ids) is list and ids and all(type(i) is str and "/" not in i and "\\" not in i for i in ids)
-                and len(ids) == len(set(ids)), "invalid run selection")
-        require(set(manifest) == {"comparison.json", "report.md", "summary.csv", *[f"runs/{i}.zip" for i in ids]},
-                "missing or unbound comparison member")
-        runs = [_read_run(archive.read(f"runs/{key}.zip")) for key in ids]
-        require([r.metadata["run_id"] for r in runs] == ids, "comparison run identity mismatch")
-        rows = [r.metadata for r in runs]
-        ranking = rank(rows, rows[0].get("objective") or "energy", rows[0].get("reference"))
-        require(comparison == dict(run_ids=ids, **ranking), "comparison differs from verified metrics")
+        runs, _ = _read_comparison_archive(archive, data, routing_ext)
         return runs
 
 
-def verify_study(files, data, mode):
+def verify_study(files, data, mode, *, routing_ext=None):
     require(mode in ("integrity", "recompute"), "unsupported verification mode")
-    runs = read_runs(data)
+    with ZipFile(BytesIO(data)) as archive:
+        if "comparison.json" in archive.namelist():
+            runs, comparison = _read_comparison_archive(archive, data, routing_ext)
+        else:
+            runs, comparison = [_read_run(data)], None
     results = []
     for run in runs:
         row = {"run_id": run.metadata["run_id"], "provenance": run.metadata["provenance"],
@@ -285,5 +553,11 @@ def verify_study(files, data, mode):
         if mode == "recompute":
             row.update(_recompute(files, run))
         results.append(row)
-    return dict(status="ok", mode=mode, archive_integrity="passed", runs=results,
-                engineering_recomputation="passed" if mode == "recompute" else "not_requested")
+    summary = dict(status="ok", mode=mode, archive_integrity="passed", runs=results,
+                   engineering_recomputation="passed" if mode == "recompute" else "not_requested")
+    if comparison and "comparison_complete" in comparison:
+        for key in ("study_status", "comparison_complete", "objective", "total_candidates",
+                    "succeeded_count", "failed_count", "failed_candidates"):
+            if key in comparison:
+                summary[key] = comparison[key]
+    return summary

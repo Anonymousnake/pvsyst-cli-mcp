@@ -509,8 +509,9 @@ class NativeFiles:
             require(series > 0 and strings > 0, "invalid DC string counts")
             subarrays[key] = dict(subarray_id=key, orientation_id=count(array, "NoOrientation"),
                                   modules_per_string=series, parallel_strings=strings, module_count=series * strings)
-        return dict(pan_vmp_v=float(number(pan, "Vmp")), pan_imp_a=float(number(pan, "Imp")),
-                    pan_pmax_w=float(number(pan, "PNom")), ac_power_kw=float(number(ond, "PNomConv")),
+        return dict(pan_model=value(pan, "Model"), pan_vmp_v=float(number(pan, "Vmp")),
+                    pan_imp_a=float(number(pan, "Imp")), pan_pmax_w=float(number(pan, "PNom")),
+                    ac_power_kw=float(number(ond, "PNomConv")),
                     ac_voltage_v=float(_optional_number(ond, "VOutConv", 380)),
                     inverter_count=sum(node.size for node in _inverter_nodes(main)),
                     subarrays=[subarrays[key] for key in sorted(subarrays)])
