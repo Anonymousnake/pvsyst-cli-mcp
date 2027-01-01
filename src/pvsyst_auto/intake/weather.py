@@ -1,4 +1,4 @@
-"""Decode explicit interval-start CSVs without selecting or filling observations.
+"""Decode interval-start CSVs and hourly interval-ending EPW and TMY3 data.
 
 Use ISO local timestamps (or explicitly named UTC timestamps), or PVsyst's
 calendar columns, within a single local year. Units must be in the headings
@@ -6,17 +6,18 @@ or in a separate units row. Interval energy is converted to mean power over
 the declared cadence; PVsyst's P Load is already power.
 """
 
+from calendar import isleap
 from collections.abc import Mapping
 import csv
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Context, Decimal, DecimalException, localcontext
 from hashlib import sha256
-from io import StringIO
+from io import BytesIO, StringIO
 import math
 import re
 
-from pvsyst_auto.domain import LoadSeries, WeatherSeries
+from pvsyst_auto.domain import LoadSeries, SiteSpec, WeatherSeries, require
 
 
 _EPOCH = datetime(1970, 1, 1)
@@ -514,3 +515,146 @@ def extract_load(data: bytes, *, utc_offset_minutes: int, cadence_seconds: int) 
     stamps, columns = _observations(data, utc_offset_minutes, cadence_seconds, weather=False)
     demand, = columns.values()
     return LoadSeries(sha256(data).hexdigest(), stamps, cadence_seconds, demand)
+
+
+_TMY3_COLUMNS = ("Date (MM/DD/YYYY)", "Time (HH:MM)", "GHI (W/m^2)", "DHI (W/m^2)", "Dry-bulb (C)", "Wspd (m/s)")
+
+
+def _header_row(stream):
+    try:
+        row, = csv.reader([stream.readline().decode("utf-8-sig")], strict=True)
+        return [cell.strip() for cell in row]
+    except (ValueError, csv.Error):
+        raise ValueError("invalid weather file header") from None
+
+
+def is_epw(data: bytes) -> bool:
+    stream = BytesIO(data)
+    return stream.readline().removeprefix(b"\xef\xbb\xbf").startswith(b"LOCATION,") and all(
+        stream.readline() for _ in range(7))
+
+
+def _typical_site(name, latitude, longitude, elevation, zone):
+    hours = _number(zone)
+    require(-12 <= hours <= 14, "invalid UTC offset")
+    minutes = round(hours * 60)
+    require(abs(minutes - hours * 60) <= 1e-9, "UTC offset must be integer minutes")
+    values = dict(name=name, latitude=_number(latitude), longitude=_number(longitude),
+                  elevation_m=_number(elevation), utc_offset_minutes=minutes)
+    SiteSpec(**values)
+    return values
+
+
+def extract_epw_site(data: bytes) -> dict[str, object]:
+    row = _header_row(BytesIO(data))
+    require(len(row) >= 10 and row[0] == "LOCATION", "missing EPW LOCATION fields")
+    return _typical_site(row[1], row[6], row[7], row[9], row[8])
+
+
+def is_tmy3(data: bytes) -> bool:
+    stream = BytesIO(data)
+    try:
+        row = _header_row(stream)
+        if len(row) != 7:
+            return False
+        for cell in row[3:]:
+            _number(cell)
+        return set(_TMY3_COLUMNS[:3]) <= set(_header_row(stream))
+    except ValueError:
+        return False
+
+
+def extract_tmy3_site(data: bytes) -> dict[str, object]:
+    row = _header_row(BytesIO(data))
+    require(len(row) == 7, "expected seven TMY3 station fields")
+    return _typical_site(row[1], row[4], row[5], row[6], row[3])
+
+
+def _ending_hour(year, month, day, hour):
+    fields = [v.strip() for v in (year, month, day, hour)]
+    require(len(fields[0]) == 4 and all(v.isdecimal() and len(v) <= 4 for v in fields),
+            "expected integer calendar fields and a four-digit observation year")
+    year, month, day, hour = map(int, fields)
+    require(year > 0 and 1 <= hour <= 24, "expected a valid year and hour ending 1..24")
+    return year, month, day, hour
+
+
+def _epw_rows(stream):
+    for _ in range(8):
+        require(stream.readline(), "incomplete EPW header")
+    for row in csv.reader(stream, strict=True):
+        require(len(row) >= 22, "incomplete EPW row")
+        yield *_ending_hour(*row[:4]), row[13], row[15], row[6], row[21]
+
+
+def _tmy3_rows(stream):
+    reader = csv.reader(stream, strict=True)
+    next(reader, None)
+    header = [cell.strip() for cell in next(reader, ())]
+    require(all(header.count(key) == 1 for key in _TMY3_COLUMNS), "missing or duplicate TMY3 column")
+    indices = [header.index(key) for key in _TMY3_COLUMNS]
+    for row in reader:
+        require(len(row) == len(header), "incomplete TMY3 row")
+        date, time, ghi, dhi, temp, wind = (row[i].strip() for i in indices)
+        month, day, year = date.split("/")
+        require(len(time) == 5 and time[:2].isdigit() and time[2:] == ":00", "expected TMY3 hour ending HH:00")
+        yield *_ending_hour(year, month, day, time[:2]), ghi, dhi, temp, wind
+
+
+def hourly_year(year):
+    require(type(year) is int and 1 <= year <= 9999 and not isleap(year), "expected a non-leap year")
+    return datetime(year, 1, 1)
+
+
+def clamp_dhi(ghi, dhi):
+    """Allow only rounding and low-light discrepancies in imported hourly data."""
+    require(dhi - ghi <= (15 if ghi < 30 else 2), "DHI exceeds GHI beyond twilight or rounding tolerance")
+    return min(ghi, dhi)
+
+
+def _typical_sample(ghi, dhi, temp, wind):
+    ghi, dhi, temp, wind = (_number(cell.strip()) for cell in (ghi, dhi, temp, wind))
+    require(0 <= ghi < 9999, "missing or invalid GHI")
+    require(-273.15 < temp < 99.9, "missing or invalid dry-bulb temperature")
+    require(0 <= wind <= 999, "invalid wind speed")
+    require(dhi >= 0, "invalid DHI")
+    return ghi, temp, None if dhi == 9999 else clamp_dhi(ghi, dhi), None if wind == 999 else wind
+
+
+def _typical_weather(data, site, offset, label_year, rows):
+    require(type(offset) is int and -720 <= offset <= 840, "invalid UTC offset")
+    require(abs(site["utc_offset_minutes"] - offset) <= 1, "station UTC offset mismatch")
+    require(len(data) <= 32 * 1024 * 1024 and b"\0" not in data, "invalid weather file or larger than 32 MiB")
+    start = hourly_year(label_year)
+    years = set()
+    samples = []
+    try:
+        stream = StringIO(data.decode("utf-8-sig"), newline="")
+        for index, (year, month, day, hour, *cells) in enumerate(rows(stream)):
+            years.add(year)
+            local = datetime(label_year, month, day, hour - 1)
+            require(local - start == timedelta(hours=index), "expected consecutive hourly intervals from January 1")
+            samples.append(_typical_sample(*cells))
+    except (ValueError, csv.Error) as error:
+        raise ValueError(f"weather hour {len(samples) + 1}: {error}") from None
+    require(len(samples) == 8760, "expected 8760 hourly weather rows")
+    if len(years) == 1:
+        observed = years.pop()
+        if not isleap(observed):
+            start = start.replace(year=observed)
+    first = (start - _EPOCH) // _SECOND - offset * 60
+    stamps = tuple(range(first, first + 8760 * 3600, 3600))
+    ghi, temp, dhi, wind = zip(*samples)
+    require(None not in dhi or all(v is None for v in dhi), "incomplete DHI observations")
+    return WeatherSeries(sha256(data).hexdigest(), stamps, 3600, ghi, temp,
+                         None if dhi[0] is None else dhi, None if None in wind else wind)
+
+
+def extract_epw_weather(data: bytes, *, utc_offset_minutes: int, label_year: int = 2021) -> WeatherSeries:
+    """Convert EPW ending hours 1..24 to local starts without shifting the date."""
+    return _typical_weather(data, extract_epw_site(data), utc_offset_minutes, label_year, _epw_rows)
+
+
+def extract_tmy3_weather(data: bytes, *, utc_offset_minutes: int, label_year: int = 2021) -> WeatherSeries:
+    """Normalize representative months onto a continuous local non-leap calendar."""
+    return _typical_weather(data, extract_tmy3_site(data), utc_offset_minutes, label_year, _tmy3_rows)

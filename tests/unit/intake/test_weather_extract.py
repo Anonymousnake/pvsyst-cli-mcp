@@ -1,11 +1,14 @@
 """Source-only weather and meter CSV checks on in-memory byte snapshots."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Inexact, localcontext
 from hashlib import sha256
+from io import BytesIO
+import json
 import os
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 
 # Direct isolated unittest discovery otherwise finds a system wheel before this checkout.
@@ -13,11 +16,71 @@ if not __package__ and sys.flags.isolated and os.environ.get('PVSYST_TEST_INSTAL
     sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'src'))
 
 from pvsyst_auto.domain import LoadSeries, WeatherSeries
+from pvsyst_auto.intake import acquire_online_weather, extract_epw_weather, online_weather
 from pvsyst_auto.intake.bundle import Document, extract_documents
 from pvsyst_auto.intake.weather import extract_load, extract_weather, extract_weather_legend
 
 
 class WeatherExtractionTests(unittest.TestCase):
+    def test_interval_ending_documents_use_the_station_clock_and_representative_years(self):
+        epw = ["LOCATION,Hill,SS,US,N,1,33,-90,-3.5,20", *(["header"] * 6), "DATA PERIODS,1,1"]
+        tmy = ["1,Hill,SS,-3.5,33,-90,20",
+               "Time (HH:MM),Date (MM/DD/YYYY),Wspd (m/s),GHI (W/m^2),Dry-bulb (C),DHI (W/m^2)"]
+        for i in range(8760):
+            d = datetime(2021, 1, 1) + timedelta(hours=i)
+            epw.append(f"{2000+d.month},{d.month},{d.day},{d.hour+1},60,?,15,,,,,,,20,,28,,,,,,0")
+            tmy.append(f"{d.hour+1:02}:00,{d:%m/%d}/2024,999,20,15,9999")
+        for name, lines in (("a.epw", epw), ("b.csv", tmy)):
+            data = "\n".join(lines).encode()
+            item, = extract_documents("Hill", (Document(name, "weather", "1", data),))
+            self.assertFalse(item.gaps)
+            series = item.series
+            self.assertEqual(series.source_sha256, sha256(data).hexdigest())
+            self.assertEqual(series.timestamps_utc[23], datetime(2021, 1, 2, 2, 30, tzinfo=timezone.utc).timestamp())
+            if lines is epw:
+                self.assertEqual((series.wind_m_s[0], series.dhi_w_m2[0]), (0, 20))
+                with self.assertRaisesRegex(ValueError, "GHI"):
+                    extract_epw_weather(data.replace(b",20,,28", b",9999,,28", 1), utc_offset_minutes=-210)
+            else:
+                self.assertIsNone(series.wind_m_s)
+                self.assertIsNone(series.dhi_w_m2)
+
+    def test_pvgis_external_horizon_and_half_hour_cache(self):
+        site = dict(name="Hill", latitude=-33, longitude=90, elevation_m=20, utc_offset_minutes=330)
+        spec = dict(provider="pvgis_tmy", horizon="pvgis")
+        hours = (datetime(2021, 1, 1) + timedelta(hours=i) for i in range(8760))
+        rows = [{"time(UTC)": d.strftime("%Y%m%d:%H00"), "G(h)": 2, "Gd(h)": 3,
+                 "T2m": d.hour, "WS10m": 0} for d in hours]
+        horizon = [{"A_hor": a, "H_hor": 30 if a == 60 else -1} for a in range(-180, 180, 5)]
+        calls = []
+
+        def opener(req, timeout):
+            calls.append(req.full_url)
+            outputs = dict(tmy_hourly=rows) if len(calls) == 1 else dict(horizon_profile=horizon)
+            return BytesIO(json.dumps(dict(outputs=outputs)).encode())
+
+        with TemporaryDirectory() as cache:
+            args = dict(site=site, external_horizon_active=False, cache_dir=cache)
+            result = acquire_online_weather(spec, opener=opener, **args)
+            cached = acquire_online_weather(spec, opener=opener, **args)
+        self.assertEqual((len(calls), result.cache_hit, cached.cache_hit), (2, False, True))
+        self.assertIn("usehorizon=0", calls[0])
+        self.assertTrue(result.warnings)
+        self.assertEqual(result.horizon_profile, cached.horizon_profile)
+        self.assertIn((120, 30), cached.horizon_profile.points_deg)
+        self.assertLessEqual(len(cached.horizon_profile.points_deg), 36)
+        series = extract_weather(cached.csv_bytes, utc_offset_minutes=330, cadence_seconds=3600)
+        self.assertEqual((series.temperature_c[0], series.dhi_w_m2[0]), (18.5, 2))
+
+    def test_archive_clock_and_missing_observation(self):
+        args = dict(latitude=1, longitude=2, utc_offset_minutes=0)
+        with self.assertRaisesRegex(ValueError, "GMT"):
+            online_weather.fetch_open_meteo(**args, opener=lambda req, timeout: BytesIO(b'{"utc_offset_seconds":3600}'))
+        fields = ("ALLSKY_SFC_SW_DWN", "ALLSKY_SFC_SW_DIFF", "T2M", "WS10M")
+        payload = json.dumps({"properties": {"parameter": {k: {"2023010100": -999} for k in fields}}})
+        with self.assertRaisesRegex(ValueError, "-999"):
+            online_weather.fetch_nasa_power(**args, opener=lambda req, timeout: BytesIO(payload.encode()))
+
     def test_sentence_legends_and_ambiguous_mapping_rows_are_rejected(self):
         text = (b"station_id,utc_offset_minutes,column,role,unit\n"
                 b"Balsa-8,-240,clock,timestamp,\nBalsa-8,-240,post,station,\n"

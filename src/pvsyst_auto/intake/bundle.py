@@ -19,6 +19,7 @@ from .tokens import Evidence, Token
 _MEDIA = {
     "csv": "text/csv", "tsv": "text/tab-separated-values", "dxf": "application/dxf",
     "pdf": "application/pdf", "txt": "text/plain", "md": "text/markdown", "eml": "message/rfc822",
+    "epw": "text/plain", "btr": "text/plain",
     "json": "application/json", "pan": "text/plain", "ond": "text/plain",
     "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 }
@@ -283,14 +284,13 @@ def _component(doc, book):
     snapshot = codecs.decode_component(doc.data, kind=doc.extension.upper())
     require(snapshot.kind == doc.extension.upper() and snapshot.sha256 == book.source.sha256,
             f"component identity mismatch for {doc.name}")
-    module = snapshot.kind == "PAN"
-    scope = "module" if module else "inverter"
+    scope = {"PAN": "module", "OND": "inverter", "BTR": "battery"}[snapshot.kind]
     subject = snapshot.model or doc.logical_id
     values = {"equipment": snapshot.model}
-    if module:
+    if snapshot.kind == "PAN":
         values.update(operating_current=snapshot.operating_current_a,
                       short_circuit_current=snapshot.short_circuit_current_a)
-    else:
+    elif snapshot.kind == "OND":
         values.update(mppt_count=snapshot.mppt_count, terminal_count=snapshot.terminals_per_mppt)
     for field, value in values.items():
         if value is not None:
@@ -361,7 +361,7 @@ def _register(doc, book):
 
 def _interval_format(doc, text):
     header = weather.interval_header(text)
-    if weather.weather_header(header):
+    if weather.weather_header(header) or (doc.extension == "csv" and weather.is_tmy3(doc.data)):
         return "weather"
     if doc.kind == "load":
         return "load"
@@ -374,21 +374,40 @@ def _interval_format(doc, text):
     return "load"
 
 
-def _intervals(doc, kind, site, book):
+def _typical_intervals(doc, site):
+    if doc.extension == "epw":
+        location, reader = weather.extract_epw_site(doc.data), weather.extract_epw_weather
+    else:
+        location, reader = weather.extract_tmy3_site(doc.data), weather.extract_tmy3_weather
+    if site:
+        require(site.cadence_seconds == 3600, "expected hourly station cadence")
+        for key, limit in (("latitude", 0.05), ("longitude", 0.05), ("elevation_m", 100)):
+            require(abs(location[key] - getattr(site, key)) <= limit + 1e-12, f"station coordinate mismatch ({key})")
+    return reader(doc.data, utc_offset_minutes=site.offset if site else location["utc_offset_minutes"])
+
+
+def _read_intervals(doc, kind, site):
+    if doc.extension == "epw" or (kind == "weather" and doc.extension == "csv" and weather.is_tmy3(doc.data)):
+        return _typical_intervals(doc, site)
     offset, cadence = (site.offset, site.cadence_seconds) if site else (0, 3600)
     reader = weather.extract_weather if kind == "weather" else weather.extract_load
+    series = reader(doc.data, utc_offset_minutes=offset, cadence_seconds=cadence)
+    if site:
+        tags = weather.station_metadata(doc.data, offset, cadence)
+        for tag, expected, limit in (("#Latitude", site.latitude, 0.01), ("#Longitude", site.longitude, 0.01),
+                                     ("#Altitude", site.elevation_m, 25)):
+            if tag in tags:
+                value, line = tags[tag]
+                # Allow roundoff at the inclusive weather tolerance boundary.
+                tolerance = limit + 1e-12 if kind == "weather" else 0
+                require(abs(float(value) - expected) <= tolerance,
+                        f"CSV line {line}: station coordinate mismatch ({tag} {value}, expected {expected})")
+    return series
+
+
+def _intervals(doc, kind, site, book):
     try:
-        series = reader(doc.data, utc_offset_minutes=offset, cadence_seconds=cadence)
-        if site:
-            tags = weather.station_metadata(doc.data, offset, cadence)
-            for tag, expected, limit in (("#Latitude", site.latitude, 0.01), ("#Longitude", site.longitude, 0.01),
-                                         ("#Altitude", site.elevation_m, 25)):
-                if tag in tags:
-                    value, line = tags[tag]
-                    # Allow roundoff at the inclusive weather tolerance boundary.
-                    tolerance = limit + 1e-12 if kind == "weather" else 0
-                    require(abs(float(value) - expected) <= tolerance,
-                            f"CSV line {line}: station coordinate mismatch ({tag} {value}, expected {expected})")
+        series = _read_intervals(doc, kind, site)
     except ValueError as error:
         gap = _decode_failure(doc, error)
         return _machine(doc, kind, interval_site=site, gaps=(gap,))
@@ -445,7 +464,9 @@ def _decode(doc, scope, site):
             return _tariff(doc)
         if _json_format(doc, "spec"):
             return _spec(doc, book)
-        if ext in ("pan", "ond"):
+        if ext == "epw":
+            return _intervals(doc, "weather", site, book)
+        if ext in ("pan", "ond", "btr"):
             return _component(doc, book)
         if ext in ("csv", "tsv"):
             return _table(doc, book, site)

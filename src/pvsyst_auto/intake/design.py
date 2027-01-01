@@ -5,6 +5,7 @@ import json
 
 from .. import domain
 from ..domain import require
+from ..domain.values import finite_number
 
 
 MOUNT_KEYS = {"orientation", "spacing_x_m", "spacing_y_m", "mounting", "parapet_height_m",
@@ -78,6 +79,8 @@ def _obstacle(value, index):
 
 
 def _horizon(value):
+    if isinstance(value, dict) and value.get("provider") == "pvgis":
+        raise ValueError("resolve online horizon provider before parse_features")
     raw = _object(value, "horizon", {"enabled", "points_deg", "dem", "name"})
     if "enabled" in raw:
         require(len(raw) == 1 and raw["enabled"] is False, "horizon.enabled must be false and used alone")
@@ -192,6 +195,27 @@ def _subarray(item, i, data, references):
     return _record(domain.SubarraySpec, raw, path)
 
 
+def _storage_fields(value):
+    raw = _object(value, "storage")
+    if "power_kw" in raw:
+        power = finite_number(raw.pop("power_kw"))
+        require(power > 0, "storage.power_kw must be positive")
+        raw.setdefault("max_charge_kw", power)
+        raw.setdefault("max_discharge_kw", power)
+    return raw
+
+
+def _storage(value, references) -> domain.StorageSpec:
+    raw = _storage_fields(value)
+    if raw.get("battery") is not None:
+        ref = component_reference(raw["battery"], "BTR", "storage.battery")
+        if any(kind == "BTR" for kind, _ in references):
+            ref = references.get(("BTR", ref.source_id))
+            require(ref is not None, "storage.battery: unknown BTR source")
+        raw["battery"] = ref
+    return _record(domain.StorageSpec, raw, "storage")
+
+
 def _planes(data, geometry):
     raw = data.get("geometry", [{} for _ in geometry])
     return [raw] if isinstance(raw, dict) else _array(raw, "geometry")
@@ -204,7 +228,7 @@ def parse_features(data: dict[str, object], *, geometry: tuple[domain.GeometrySp
     for index, plane in enumerate(planes):
         _object(plane, f"geometry[{index}]", valid)
     losses = _object(data.get("losses", {}), "losses")
-    if not (data.keys() & {"obstacles", "horizon", "bifacial", "subarrays"} or losses.keys() - DC_KEYS
+    if not (data.keys() & {"obstacles", "horizon", "bifacial", "subarrays", "storage"} or losses.keys() - DC_KEYS
             or any(MOUNT_KEYS.intersection(plane) for plane in planes)):
         return None
     refs = {}
@@ -217,7 +241,8 @@ def parse_features(data: dict[str, object], *, geometry: tuple[domain.GeometrySp
     horizon = _horizon(data["horizon"]) if "horizon" in data else None
     bifacial = _bifacial(data["bifacial"], "bifacial") if "bifacial" in data else None
     arrays = tuple(_subarray(v, i, data, refs) for i, v in enumerate(_array(data.get("subarrays", []), "subarrays")))
-    features = domain.DesignFeatures(mounts, obstacles, horizon, bifacial, arrays, _losses(losses))
+    storage = _storage(data["storage"], refs) if "storage" in data else None
+    features = domain.DesignFeatures(mounts, obstacles, horizon, bifacial, arrays, _losses(losses), storage=storage)
     _check_bifacial_inputs(features)
     return features
 
@@ -298,4 +323,9 @@ def feature_origins(features, data=None):
         if raw is not None and "target_kwp" in raw:
             raw = dict(raw, wiring=dict(raw.get("wiring", {}), target_kwp=raw["target_kwp"]))
         yield from _properties(array, "subarrays." + array.id, raw)
+    if features.storage:
+        raw = _storage_fields(data["storage"]) if "storage" in data else None
+        battery = features.storage.battery
+        yield _origin("storage.battery", battery.source_id if battery else "auto-LFP", battery is not None)
+        yield from _properties(features.storage, "storage", raw)
     yield from _properties(features.losses, "losses", data.get("losses"))
