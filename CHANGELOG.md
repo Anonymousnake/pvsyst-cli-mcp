@@ -2,6 +2,16 @@
 
 All notable changes to `pvsyst-cli-mcp` are documented here.
 
+## [0.251.0]
+
+- **Surplus-export energy accounting & storage ratio fix**: Fixed `useful_yield_kwh` double-counting `E_Grid` in surplus-export self-consumption simulations (`EAvailB = EDirUse + EBatDis - CL_InvB` already includes both on-site solar supply `E_Solar` and grid export `E_Grid`). Aligned `PR`, `specific_yield`, `autarky_ratio` (`E_Solar / E_User`), `self_consumption_ratio` (`E_Solar / EAvailB`), `verify.rank(objective="energy")`, and `LCOE` across diagnostics, reports, and USD lifecycle comparisons without assuming unmet-load or grid-charging identities.
+- **Weak-grid unmet load (`E_Miss`) end-to-end readback**: Added `E_Miss` (`viE_Miss`) to the SFI output contract, native compilation/import channels for load-bearing storage models, hourly interval readback, `summarize_diagnostics` (including `UNMET_LOAD_HIGH` and SOC findings), and Markdown/summary views (`unmet_load_kwh`, `unmet_load_ratio`).
+- **Asymmetric two-pole DC return & obstacle-aware intra-string jumper routing**: `extensions.routing` now routes both positive (`first_module_m -> inverter`) and negative (`last_module_m -> inverter`) DC poles separately on `RoutableNetwork3D`, scores inverter siting by two-pole mean distance, and detects cross-zone, over-reach, or obstacle-blocked consecutive module pairs to route gutter/obstacle-avoiding intra-string jumper extensions (`extension_m = max(0, routed_m - module_lead_usable_m)`). Total loop length (`pole_plus_m + pole_minus_m + jumper_extension_m`) feeds cable sizing, native `RSCablageCh` resistance, shared tray occupancy, purchase BOM, USD cost, and `unverified_items` disclosures.
+- **Workspace inventory diagnostics, transient settle, non-synced local scratch isolation & partial comparison status**:
+  - `native.materialize.inventory()` now reports `phase`, `completed`, `expect_pdf`, and sanitized `missing`/`extra` file diffs on mismatch, and performs a short bounded post-run settle re-scan (without relaunching PVsystCLI) for transient 32-hex write-probe or sync temp files.
+  - On Windows, `bootstrap._provider()` isolates ephemeral PVsystCLI run workspaces under `%LOCALAPPDATA%\pvsyst-cli-mcp\native-runs\<workspace-hash>` (overridable via `PVSYST_NATIVE_WORKSPACE`) so cloud-synced project folders do not inject transient sync files into `PVsyst8.1_Data`, while keeping sealed study archives under `.pvsyst/studies/`.
+  - `pv_compare` / multi-candidate `pv_run` now reports `total_candidates`, `succeeded_count`, `failed_count`, `failed_candidates`, and `comparison_complete`; whenever any candidate fails, top-level `status` is `"partial"` and no unqualified `winner` is emitted.
+
 ## [0.250.0]
 
 - **3D constructible cable routing & shared cable tray graph (`extensions.routing_network`)**: Added `RoutableNetwork3D`, `load_module_placements` (supporting Chinese/English rooftop CSVs and inline dicts), `KeepOutZone` (gutters, ventilation ducts, maintenance aisles, obstacles with physical vs clearance-margin entry), `CrossingPoint` bridges, mandatory `VerticalShaft` transitions across elevation layers (never faking straight-line Euclidean shortcuts), bend allowances, and `shared_tray_summary` (deduplicating horizontal shared tray runs, vertical risers, tray sharing ratio, and per-segment occupancy).

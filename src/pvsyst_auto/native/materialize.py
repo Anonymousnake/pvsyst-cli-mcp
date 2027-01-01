@@ -252,9 +252,14 @@ def _scan_workspace(root: Path, *, completed: bool) -> set[str]:
                 if entry.is_dir(follow_symlinks=False):
                     pending.append(path)
                 else:
-                    info = path.lstat()
-                    _check_entry(info, directory=False)
                     name = path.relative_to(root).as_posix()
+                    try:
+                        info = path.lstat()
+                    except FileNotFoundError:
+                        if completed and _is_transient_extra(name):
+                            continue
+                        raise
+                    _check_entry(info, directory=False)
                     if not (completed and name in _EMPTY_FAVORITES and info.st_size == 0):
                         actual.add(name)
     return actual
@@ -272,7 +277,7 @@ def _is_transient_extra(name: str) -> bool:
     if probe_location and len(base) == 32 and all(ch in "0123456789abcdefABCDEF" for ch in base):
         return True
     return (base.startswith((".~", "~"))
-            or base.endswith((".tmp", ".part", ".crdownload", ".downloading")))
+            or base.casefold().endswith((".tmp", ".part", ".crdownload", ".downloading")))
 
 
 def inventory(root: Path, plan: NativeExecutionPlan, *, completed: bool, expect_pdf: bool = False,

@@ -1464,8 +1464,8 @@ def _comparison_result(study, evaluated, preview, objective, reference, routing_
         response["status"] = "partial"
         response.update(errors=[e for r in failed for e in r.get("errors", [])], missing_inputs=sorted(
             {k for r in failed for k in r.get("missing_inputs", [])}))
-        response.setdefault("warnings", []).append(f"Candidates failed: {', '.join(response['failed_candidates'])}. "
-                                                    "No final winner is declared until all candidates succeed.")
+        response.setdefault("warnings", []).append(
+            f"部分候选方案执行失败（{'、'.join(map(str, response['failed_candidates']))}），在全部候选完成前不输出最终推荐方案。")
         if not preview:
             if objective:
                 response["partial_ranking"] = verify.rank(rows, objective, reference)
