@@ -67,7 +67,9 @@ def convert_station(cli: PVsystCLI, runtime: Runtime, series: WeatherSeries, *, 
         sit = root / "Sites" / "Station.SIT"
         met = root / "Meteo" / "Station.MET"
         create = ["create-site", f"-sn:{identifier}", f"-lat:{latitude}", f"-lon:{longitude}", f"-wdf:{monthly}",
-                  f"-osf:{sit}", f"-alt:{altitude}", f"-tz:{offset / 60}", f"-cc:{country}"]
+                  f"-osf:{sit}", f"-alt:{altitude}", f"-tz:{offset / 60}"]
+        if country != "XX":
+            create.append(f"-cc:{country}")
         site_bytes = _convert(cli, runtime, root, create, sit)
         _validate_site(site_bytes, identifier, latitude, longitude, altitude, offset)
         convert = ["convert-meteo", f"-icf:{station}", f"-imf:{format_file}", f"-isf:{sit}", f"-omf:{met}", "-imt:0"]

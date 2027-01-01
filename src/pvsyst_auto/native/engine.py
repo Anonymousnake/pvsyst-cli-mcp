@@ -43,7 +43,7 @@ def _check_power(plan, inputs, observed):
         production = max(max(channels["EArray"]), max(output))
     require(limit > 0 and production > 0, "inconsistent_results: missing positive production")
     discharge = channels.get("EBatDis", repeat(0, len(grid)))
-    require(all(export <= ac + dis + 0.001 and ac <= limit + 0.001
+    require(all(export <= max(0.0, ac) + dis + 0.001 and ac <= limit + 0.001
                 for export, ac, dis in zip(grid, output, discharge, strict=True)),
             "inconsistent_results: AC excess")
 

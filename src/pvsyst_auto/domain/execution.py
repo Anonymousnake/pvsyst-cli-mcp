@@ -127,7 +127,7 @@ class IntervalSeries(Value):
             require(min(self.samples) >= -273.15, "inconsistent_results")
         elif self.variable == "SOC_End":
             require(min(self.samples) >= 0 and max(self.samples) <= 1.0001, "inconsistent_results")
-        elif self.variable not in ("E_Grid", "EOutInv"):
+        elif self.variable not in ("E_Grid", "EOutInv", "EDirUse"):
             require(min(self.samples) >= 0, "inconsistent_results")
 
 

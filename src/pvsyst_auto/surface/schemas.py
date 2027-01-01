@@ -223,8 +223,15 @@ class Results(Target):
 
 
 class Price(Target):
-    pricing: Pricing = Field(description="Rates/costs or JSON path.")
-    bess: Values | None = Field(None, description="Optional BESS dispatch or sweep spec.")
+    pricing: Pricing | None = Field(None, description="Rates/costs or JSON path.")
+    bess: Values | None = Field(None, validate_default=True, description="Optional BESS dispatch or sweep spec.")
+
+    @field_validator("bess")
+    @classmethod
+    def check_payload(cls, value, info: ValidationInfo):
+        if "pricing" in info.data and info.data["pricing"] is None and value is None:
+            raise ValueError("Provide pricing or bess")
+        return value
 
 
 class Export(Target):

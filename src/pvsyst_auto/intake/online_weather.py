@@ -122,7 +122,7 @@ def _local_hours(start, offset, lookup):
         samples.append((ghi, weather.clamp_dhi(ghi, dhi), temp, wind))
     if minutes:
         weight = minutes / 60
-        samples = [tuple(a * (1 - weight) + b * weight for a, b in zip(left, right))
+        samples = [tuple(round(a * (1 - weight) + b * weight, 4) for a, b in zip(left, right))
                    for left, right in zip(samples, samples[1:])]
     warnings = (_DHI_WARNING,) if adjusted else ()
     return samples, warnings
@@ -177,7 +177,14 @@ def fetch_open_meteo(*, latitude, longitude, utc_offset_minutes, year=2023, time
     require(all(isinstance(key, str) for key in times) and len(set(times)) == len(times),
             "invalid or duplicate Open-Meteo timestamps")
     rows = dict(zip(times, zip(*columns, strict=True), strict=True))
-    return _local_hours(start, utc_offset_minutes, lambda stamp: rows[stamp.isoformat(timespec="minutes")])
+
+    def lookup(stamp):
+        # Open-Meteo ERA5 irradiance is preceding-hour [T-1h, T]; T2m & wind are instantaneous at T.
+        left = rows[stamp.isoformat(timespec="minutes")]
+        right = rows[(stamp + _HOUR).isoformat(timespec="minutes")]
+        return right[0], right[1], round((left[2] + right[2]) / 2, 4), round((left[3] + right[3]) / 2, 4)
+
+    return _local_hours(start, utc_offset_minutes, lookup)
 
 
 def format_weather_csv(rows, *, site_name, latitude, longitude, elevation_m, utc_offset_minutes, year,
