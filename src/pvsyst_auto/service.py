@@ -54,19 +54,55 @@ def _component_ledger(details, nameplate):
         if value is not None and key != "model" and not (custom and key == "iam_mode"):
             origins.append(domain.InputProvenance(key, str(value), "user_assumption", "nameplate"))
     if kind == "PAN":
-        origins.append(domain.InputProvenance("single_diode", "铭牌拟合", "system_default", "silicon_diode_fit"))
+        if nameplate.get("iec61853_matrix") is not None:
+            origins.append(domain.InputProvenance("single_diode", "IEC 61853 矩阵校准", "user_assumption",
+                                                  "nameplate", "IEC 61853 矩阵校准"))
+            estimate = "单二极管参数按 IEC 61853 矩阵校准"
+        elif nameplate.get("rel_eff_200_pct") is not None:
+            origins.append(domain.InputProvenance("single_diode", "200 W/m² 低照度校准", "user_assumption",
+                                                  "nameplate", "低照度校准"))
+            estimate = "单二极管参数按 200 W/m² 低照度效率校准"
+        else:
+            origins.append(domain.InputProvenance("single_diode", "铭牌拟合", "system_default", "silicon_diode_fit"))
+            estimate = "单二极管参数为拟合估算"
         if custom:
-            estimate = "单二极管参数为拟合估算，入射角修正曲线（IAM）来自显式输入"
+            estimate += "，入射角修正曲线（IAM）来自显式输入"
         else:
             mode = nameplate.get("iam_mode", "FresnelAR")
             glass = "AR 镀膜玻璃" if mode == "FresnelAR" else "普通未镀膜玻璃"
             origins.append(domain.InputProvenance("iam_profile", mode, "system_default", "PVsyst 8.1", glass))
-            estimate = f"单二极管参数为拟合估算，入射角修正曲线（IAM）采用{glass}默认曲线"
+            estimate += f"，入射角修正曲线（IAM）采用{glass}默认曲线"
+    elif kind == "OND":
+        if nameplate.get("three_voltage_curves") is not None:
+            origins.append(domain.InputProvenance("efficiency_curve", "三电压曲线", "user_assumption", "nameplate",
+                                                  "三电压曲线用户假设"))
+            estimate = "效率曲线采用三电压曲线用户假设"
+        elif any(key.startswith("three_voltage_") for key in nameplate):
+            origins.append(domain.InputProvenance("efficiency_curve", "三电压曲线", "system_default", "estimated_efficiency",
+                                                  "三电压曲线默认估算"))
+            estimate = "效率曲线为三电压曲线默认估算"
+        else:
+            origins.append(domain.InputProvenance("efficiency_curve", "默认估算", "system_default", "estimated_efficiency"))
+            estimate = "效率曲线为默认估算"
     else:
-        origins.append(domain.InputProvenance("efficiency_curve", "默认估算", "system_default", "estimated_efficiency"))
-        estimate = "效率曲线为默认估算"
+        source = f"{nameplate.get('chemistry', 'LFP')}_default"
+        origins.append(domain.InputProvenance("battery_model", "化学体系默认参数估算", "system_default", source))
+        estimate = "电池模型采用化学体系默认参数估算"
     risk = f"该 .{kind} 由铭牌参数自建，{estimate}，正式设计建议核实厂家官方 .{kind} 文件。"
+    if kind == "BTR":
+        risk = "储能电池模型采用化学体系默认参数估算，正式设计请核实厂家 .BTR 或电芯参数。"
     return _ledger(origins, [risk])
+
+
+def _pdf_spec(pdf):
+    if pdf is None or pdf is False:
+        return None
+    if pdf is True:
+        return domain.PdfReportSpec(language="zh")
+    if isinstance(pdf, dict):
+        require(set(pdf) <= {"language", "pages"}, "unknown PDF report field")
+        return domain.PdfReportSpec(language=pdf.get("language", "zh"), pages=tuple(pdf.get("pages") or ()))
+    raise ValueError("pdf must be true, false, or an object")
 
 
 def _error(message, stage, field, code="invalid_input", actual=None, limit=None, unit=None):
@@ -193,7 +229,7 @@ def _inspect(files, root, paths):
         extension = path.suffix.lower()
         data = path.read_bytes()
         inventory.append(dict(path=name, size_bytes=len(data), kind=extension[1:]))
-        if extension in (".pan", ".ond"):
+        if extension in (".pan", ".ond", ".btr"):
             component = files.inspect_component(path)
             component["path"] = name
             parameters.append(component)
@@ -236,8 +272,15 @@ def _merge(base, changes):
             if key in ("module", "inverter") and value.keys() & {"path", "file", "model"}:
                 if _reference(value) != _reference(old):
                     old = {}
-            elif key == "horizon" and (value.keys() - old.keys()) & {"enabled", "points_deg", "dem"}:
+            elif key == "weather" and (value.get("provider") != old.get("provider") or
+                                        value.keys() & {"path", "file", "csv", "met"}):
                 old = {}
+            elif key == "horizon" and (value.get("provider") != old.get("provider") or
+                                        (value.keys() - old.keys()) & {"enabled", "points_deg", "dem"}):
+                old = {}
+            elif key == "storage" and "battery" in value and value.get("battery") != old.get("battery"):
+                old = dict(old)
+                old["battery"] = None
             elif key == "ac_wiring" and ("loss_fraction" in value) != ("loss_fraction" in old):
                 old = {}
             value = _merge(old, value)
@@ -347,7 +390,7 @@ def _bounds(planes, wiring, design):
 
 def _source_file(files, root, key, role, ref):
     try:
-        if role in ("PAN", "OND"):
+        if role in ("PAN", "OND", "BTR"):
             path = files.resolve_component(root, ref, role)
             require(any(path.is_relative_to(base) for base in files.roots(root)), "unknown component library")
         elif key == "weather" and Path(ref).suffix.lower() in ("", ".met"):
@@ -396,9 +439,26 @@ def _device_asset(doc, assets):
     return assets[identity]
 
 
+def _auto_battery(files, storage):
+    energy = float(storage["energy_kwh"])
+    module_energy = energy / 10 if energy >= 50 else energy
+    power = max(float(storage.get("power_kw", 0) or 0), float(storage.get("max_charge_kw", 0) or 0),
+                float(storage.get("max_discharge_kw", 0) or 0))
+    voltage = 51.2
+    capacity = module_energy * 1000 / voltage
+    module_count = 10 if energy >= 50 else 1
+    requested_current = power * 1000 / (voltage * module_count)
+    charge = max(0.5 * capacity, requested_current)
+    discharge = max(1.0 * capacity, requested_current)
+    plate = dict(model="Auto_LFP_Pack", manufacturer="pvsyst-auto", chemistry="LFP",
+                 nominal_voltage_v=voltage, energy_kwh=module_energy, max_charge_current_a=charge,
+                 max_discharge_current_a=discharge)
+    return files.create_component("BTR", plate)
+
+
 def _device_documents(files, root, data, retained, documents):
     # Keep each selector as a revision key. Aliases of a file share one evidence asset.
-    assets = {(d.extension, d.data): d for d in documents.values() if d.extension in ("pan", "ond")}
+    assets = {(d.extension, d.data): d for d in documents.values() if d.extension in ("pan", "ond", "btr")}
     references = []
     arrays = []
     for i, array in enumerate(data.get("subarrays") or [{}]):
@@ -417,20 +477,56 @@ def _device_documents(files, root, data, retained, documents):
                 resolved[label] = doc.logical_id
                 references.append(intake.component_reference(value, role, path, source_id=doc.logical_id))
         arrays.append(resolved)
-    return dict(data, subarrays=arrays) if data.get("subarrays") else data, tuple(references)
+    if data.get("subarrays"):
+        data = dict(data, subarrays=arrays)
+    storage = data.get("storage")
+    if storage is None:
+        return data, tuple(references), (), ()
+    return _battery_document(files, root, data, retained, documents, assets, references)
+
+
+def _battery_document(files, root, data, retained, documents, assets, references):
+    storage = data["storage"]
+    require(isinstance(storage, dict), "storage must be an object")
+    origins, risks = (), ()
+    if storage.get("battery") is not None:
+        ref = _reference(storage["battery"])
+        doc = retained.get(("BTR", ref)) or _source_file(files, root, "storage.battery", "BTR", ref)
+        doc = _device_asset(doc, assets)
+        references.append(intake.component_reference(storage["battery"], "BTR", "storage.battery",
+                                                     source_id=doc.logical_id))
+    elif storage.get("energy_kwh") is not None:
+        doc = retained.get("battery") or intake.Document("Auto_LFP_Pack.BTR", "BTR", "1",
+                                                        _auto_battery(files, storage))
+        references.append(domain.ComponentRef("BTR", doc.logical_id))
+        origins = (domain.InputProvenance("storage.battery", doc.logical_id, "system_default", doc.name),)
+        risks = ("储能电芯采用自动生成的默认磷酸铁锂（LFP）模型，正式设计请核实厂家 .BTR 或电芯参数",)
+    else:
+        return data, tuple(references), (), ()
+    documents["battery"] = doc
+    resolved = dict(data, storage=dict(storage, battery=doc.logical_id))
+    return resolved, tuple(references), origins, risks
 
 
 def _retained(previous, changes):
     result = {}
+    invalidate_weather = bool({"weather", "site", "horizon"} & set(changes))
     for key, doc in previous.documents.items():
         if key in ("module", "inverter"):
             if key not in changes:
                 ref = _reference(previous.metadata["design"][key])
                 result[doc.extension.upper(), ref] = doc
-        elif key.startswith(("PAN:", "OND:")):
+        elif key.startswith(("PAN:", "OND:", "BTR:")):
             role, _, ref = key.partition(":")
             result[role, ref] = doc
-        elif key not in changes:
+        elif key == "battery":
+            if "storage" not in changes:
+                battery = previous.metadata["design"].get("storage", {}).get("battery")
+                if battery is not None:
+                    result["BTR", _reference(battery)] = doc
+                else:
+                    result["battery"] = doc
+        elif key not in changes and not (key == "weather" and invalidate_weather):
             result[key] = doc
     return result
 
@@ -458,12 +554,96 @@ def _physical_spec(data, site, wiring, planes, references):
                geometry=geometry, wiring=intake.parse_wiring(wiring, target_kwp=data.get("target_kwp")), **params)
 
 
-def _form(files, root, data, retained, inherited=()):
+def _local_weather_site(files, root, weather, site_ref, retained):
+    if site_ref or not weather or (isinstance(weather, dict) and "provider" in weather):
+        return site_ref, None, None
+    ref = _reference(weather)
+    if Path(ref).suffix.lower() not in (".epw", ".csv"):
+        return site_ref, None, None
+    doc = retained.get("weather") or _source_file(files, root, "weather", "weather", ref)
+    if intake.is_epw(doc.data):
+        site = intake.extract_epw_site(doc.data)
+    elif intake.is_tmy3(doc.data):
+        site = intake.extract_tmy3_site(doc.data)
+    else:
+        return site_ref, None, None
+    return site, Path(doc.name), doc
+
+
+def _online_weather(root, data, site, retained):
+    weather = data.get("weather")
+    if not isinstance(weather, dict) or "provider" not in weather:
+        return data, retained, (), ()
+    require(site, "missing site for online weather")
+    if retained.get("weather") is not None:
+        return dict(data, weather=retained["weather"].name), retained, (), ()
+    cache = root / ".pvsyst" / "weather_cache"
+    explicit_horizon = data.get("horizon")
+    active = explicit_horizon is not None and explicit_horizon != {"enabled": False}
+    spec = dict(weather)
+    spec.pop("site", None)
+    if spec.get("horizon") == "pvgis":
+        require(explicit_horizon in (None, {"provider": "pvgis"}), "weather.horizon conflicts with design.horizon")
+    res = intake.acquire_online_weather(spec, site=site, external_horizon_active=active, cache_dir=cache)
+    doc = intake.Document(res.filename, "weather", "1", res.csv_bytes)
+    kept = dict(retained)
+    kept["weather"] = doc
+    resolved = dict(data, weather=res.filename)
+    warnings = tuple(res.warnings)
+    origins = (domain.InputProvenance("weather", res.filename, "document_fact", res.source_label,
+                                     "缓存命中" if res.cache_hit else "在线拉取并缓存"),)
+    if res.horizon_profile is not None:
+        resolved["horizon"] = {"name": res.horizon_profile.name,
+                               "points_deg": [list(point) for point in res.horizon_profile.points_deg]}
+        origins += (domain.InputProvenance("horizon", res.horizon_profile.name, "document_fact", res.source_label,
+                                           "缓存命中" if res.cache_hit else "在线拉取并缓存"),)
+    return resolved, kept, origins, warnings
+
+
+def _resolve_pvgis_horizon(root, data, site, weather_origins, weather_warnings):
+    horizon = data.get("horizon")
+    if not (isinstance(horizon, dict) and horizon.get("provider") == "pvgis"):
+        return data, weather_origins, weather_warnings
+    require(site, "missing site for PVGIS horizon")
+    require(set(horizon) <= {"provider", "name"}, "unknown PVGIS horizon field")
+    hz = intake.acquire_pvgis_horizon(latitude=site["latitude"], longitude=site["longitude"],
+                                      name=horizon.get("name"), cache_dir=root / ".pvsyst" / "weather_cache")
+    resolved = dict(data, horizon={"name": hz.profile.name,
+                                   "points_deg": [list(point) for point in hz.profile.points_deg]})
+    origin = domain.InputProvenance("horizon", hz.profile.name, "document_fact", hz.source_label,
+                                    "缓存命中" if hz.cache_hit else "在线拉取并缓存")
+    return resolved, weather_origins + (origin,), weather_warnings + tuple(hz.warnings)
+
+
+def _form_context(files, root, data, retained):
     weather = data.get("weather")
     site_ref = data.get("site") or (weather.get("site") if isinstance(weather, dict) else None)
-    if weather and not site_ref and Path(_reference(weather)).suffix.lower() == ".met":
+    site_ref, local_path, local_doc = _local_weather_site(files, root, weather, site_ref, retained)
+    online = isinstance(weather, dict) and "provider" in weather
+    if weather and not online and not site_ref and Path(_reference(weather)).suffix.lower() == ".met":
         site_ref = str(Path(_reference(weather)).with_suffix(".sit"))
     site, site_path = _site(files, root, site_ref)
+    if local_doc is not None:
+        retained = dict(retained, weather=local_doc)
+    return site, local_path or site_path, retained
+
+
+def _form_documents(files, root, data, retained, site, site_path, planes):
+    documents = _documents(files, root, data, planes, retained)
+    resolved, references, origins, risks = _device_documents(files, root, data, retained, documents)
+    spec = _physical_spec(resolved, site, data.get("wiring") or {}, planes, references)
+    if documents["weather"].extension == "met":
+        if "site" in retained:
+            documents["site"] = retained["site"]
+        else:
+            if site_path is None or site_path.suffix.lower() != ".sit":
+                site_path = files.station_file(root, Path(documents["weather"].name).stem, ".sit")
+            documents["site"] = intake.Document(site_path.name, "SIT", "1", site_path.read_bytes())
+    return spec, documents, origins, risks
+
+
+def _form(files, root, data, retained, inherited=()):
+    site, site_path, retained = _form_context(files, root, data, retained)
     geometry = data.get("geometry") or []
     planes = _geometry([geometry] if isinstance(geometry, dict) else geometry)
     wiring = data.get("wiring") or {}
@@ -473,20 +653,19 @@ def _form(files, root, data, retained, inherited=()):
         return dict(status="error", errors=errors)
     if missing := _missing(data, site, planes):
         return dict(status="needs_input", missing_inputs=missing)
-    documents = _documents(files, root, data, planes, retained)
     site.setdefault("name", "Site")
-    resolved, references = _device_documents(files, root, data, retained, documents)
-    spec = _physical_spec(resolved, site, wiring, planes, references)
-    if documents["weather"].extension == "met":
-        if "site" in retained:
-            documents["site"] = retained["site"]
-        else:
-            if site_path is None or site_path.suffix.lower() != ".sit":
-                site_path = files.station_file(root, Path(documents["weather"].name).stem, ".sit")
-            documents["site"] = intake.Document(site_path.name, "SIT", "1", site_path.read_bytes())
+    resolved, retained, origins, warnings = _online_weather(root, data, site, retained)
+    resolved, origins, warnings = _resolve_pvgis_horizon(root, resolved, site, origins, warnings)
+    spec, documents, device_origins, risks = _form_documents(files, root, resolved, retained, site, site_path, planes)
     prepared = verify.prepare(files, spec, documents)
-    origins = _source_origins(prepared, site_path, site, data, inherited)
-    return replace(prepared, provenance=tuple(origins)), documents, spec, {**data, "site": site}
+    external = origins + device_origins
+    replaced = {item.parameter for item in external}
+    sources = tuple(item for item in _source_origins(prepared, site_path, site, resolved, inherited)
+                    if item.parameter not in replaced and
+                    not ("horizon" in replaced and item.parameter.startswith("horizon.")))
+    prepared = replace(prepared, provenance=sources + external, warnings=prepared.warnings + warnings,
+                       unverified_items=prepared.unverified_items + risks)
+    return prepared, documents, spec, {**resolved, "site": site}
 
 
 def _source_origins(packet, path, site, data, inherited):
@@ -531,6 +710,14 @@ def _load(root, run_id):
     run, = verify.read_runs(_run_path(root, run_id).read_bytes())
     require(run.metadata["run_id"] == run_id, "saved run name mismatch")
     return run
+
+
+def _saved_run(root, run_id, artifact):
+    if artifact is None:
+        return _load(root, run_id)
+    runs = verify.read_runs(_path(root, artifact).read_bytes())
+    require(len(runs) == 1, "select a single-run archive")
+    return runs[0]
 
 
 def _select(root, study, run):
@@ -610,15 +797,19 @@ def _seal(run):
         assets["evidence/inputs.json"] = run.direct_input
     else:
         assets["evidence/project.json"] = _json(meta["project"])
+    if run.pdf is not None:
+        assets[prefix + "UserReports/Report.pdf"] = run.pdf
     assets["evidence/run.json"] = _json(meta)
-    records = tuple(domain.Asset(name, sha256(data).hexdigest(), "native" if name.startswith(prefix) else "evidence")
+    records = tuple(domain.Asset(name, sha256(data).hexdigest(),
+                                 "report" if name == prefix + "UserReports/Report.pdf" else
+                                 "native" if name.startswith(prefix) else "evidence")
                     for name, data in assets.items())
     sealed = domain.SealedRequest(plan.physical_request_sha256, ledger.evidence_id, None, None)
     return delivery.build_archive(domain.StudyArtifact(sealed, plan.plan_sha256, conclusion, records), assets=assets)
 
 
 def _summary(meta):
-    result = {k: v for k, v in meta.items() if k not in ("design", "spec", "documents", "project", "pricing")}
+    result = {k: v for k, v in meta.items() if k not in ("design", "spec", "documents", "project", "pricing", "bess_spec")}
     result["grid_kwh"] = meta["diagnostics"]["grid_kwh"]
     return result
 
@@ -720,12 +911,41 @@ def _reprice(files, run, pricing):
     _price_origins(run.metadata, pricing)
 
 
+def _apply_bess(bess_ext, files, run, bess):
+    pricing = verify.pricing_spec(run.metadata["pricing"]) if run.metadata.get("pricing") else None
+    load = run.prepared(files).load if "load" in run.documents else None
+    result = dict(bess_ext.evaluate_bess(run.receipt, bess, pricing=pricing,
+                                         dc_kwp=run.metadata["dc_kwp"], load=load))
+    origins = result.pop("provenance", ())
+    risks = result.pop("unverified_items", ())
+    converted = tuple(item if isinstance(item, domain.InputProvenance) else domain.InputProvenance(**item)
+                      for item in origins)
+    kept = [item for item in _origins(run.metadata) if not item.parameter.startswith("bess.")]
+    kept.extend(converted)
+    merged = list(dict.fromkeys((*run.metadata.get("unverified_items", ()), *risks)))
+    run.metadata.update(_ledger(kept, merged), bess=result, bess_spec=dict(bess))
+
+
+def _pdf_origin(pdf, explicit):
+    if pdf is None:
+        return None
+    return domain.InputProvenance("pdf.language", pdf.language, "user_assumption" if explicit else "system_default",
+                                  "user_input" if explicit else "default_pdf_language")
+
+
 class StudyService:
     def __init__(self, provider: NativeProvider, sessions, *, extensions=None):
         self.provider = provider
         self.sessions = sessions
         self.files = provider.files
         self.extensions = MappingProxyType(dict(extensions or {}))
+
+    def _bess_extension(self, bess):
+        extension = self.extensions.get("bess")
+        if extension is None:
+            raise ImportError("BESS extension is not enabled")
+        require(isinstance(bess, dict), "bess must be an object")
+        return extension
 
     @_operation
     def status(self, workspace_root: Path) -> dict[str, object]:
@@ -744,7 +964,9 @@ class StudyService:
                     license_status="not_checked" if ready else "unavailable",
                     pvsyst_roots=[str(p) for p in roots[1:]],
                     capabilities={"catalog": True, "local_catalog": len(roots) > 1, "offline_design": can_design,
-                                  "component": True, "native_simulation": ready})
+                                  "component": True, "native_simulation": ready, "bess": "bess" in self.extensions,
+                    "bom": "bom" in self.extensions, "pdf": True, "online_weather": True,
+                    "native_storage": True})
 
     @_operation
     def catalog(self, workspace_root: Path, *, kind: str = "components", query: str | None = None,
@@ -753,9 +975,9 @@ class StudyService:
         entries = self.files.discover_catalog(workspace_root, kind, query=query, project=project, source=source)
         result = dict(status="ok", total=len(entries), entries=_page(entries, offset, limit),
                       roots=[str(p) for p in self.files.roots(workspace_root)])
-        if not entries and kind in ("components", "modules", "inverters"):
+        if not entries and kind in ("components", "modules", "inverters", "batteries"):
             result["hint"] = ('本机库未找到匹配设备。可联网查厂家官方规格书，提取铭牌参数后用 '
-                              'pv_component(action="create") 创建 .PAN 或 .OND，或向用户索取规格书、放宽关键词。')
+                              'pv_component(action="create") 创建 .PAN、.OND 或 .BTR，或向用户索取规格书、放宽关键词。')
         return result
 
     @_operation
@@ -765,8 +987,8 @@ class StudyService:
     @_operation
     def component(self, workspace_root: Path, *, action: str, kind: str, source: str | None = None,
                   nameplate: dict[str, object] | None = None, destination: str | None = None) -> dict[str, object]:
-        kind = {"module": "PAN", "inverter": "OND"}.get(kind, kind.upper())
-        require(kind in ("PAN", "OND"), "expected PAN or OND")
+        kind = {"module": "PAN", "inverter": "OND", "battery": "BTR"}.get(kind, kind.upper())
+        require(kind in ("PAN", "OND", "BTR"), "expected PAN, OND or BTR")
         if action == "inspect":
             path = self.files.resolve_component(workspace_root, _reference(source), kind)
             require(any(path.is_relative_to(folder) for folder in self.files.roots(workspace_root)),
@@ -790,11 +1012,16 @@ class StudyService:
     @_operation
     def design(self, workspace_root: Path, *, design: dict[str, object], study_id: str | None = None,
                base_run: str | None = None, pricing: dict[str, object] | None = None, preview_only: bool = False,
-               request_id: str | None = None) -> dict[str, object]:
-        return self._design(workspace_root, design, study_id, base_run, pricing, preview_only, request_id)
+               request_id: str | None = None, pdf: bool | dict[str, object] | None = None,
+               bess: dict[str, object] | None = None) -> dict[str, object]:
+        return self._design(workspace_root, design, study_id, base_run, pricing, preview_only, request_id,
+                            pdf=pdf, bess=bess)
 
     def _design(self, root, design, study, base_run, pricing, preview, request, *, candidate=None, objective=None,
-                reference=None):
+                reference=None, pdf=None, bess=None):
+        pdf_spec = _pdf_spec(pdf)
+        if bess is not None:
+            self._bess_extension(bess)
         retained = {}
         inherited = ()
         if base_run:
@@ -812,9 +1039,13 @@ class StudyService:
             return {**_ledger(), **form}
         packet, documents, spec, restored = form
         terms = _pricing(root, pricing)
+        origins = list(packet.provenance)
+        pdf_origin = _pdf_origin(pdf_spec, isinstance(pdf, dict) and "language" in pdf)
+        if pdf_origin is not None:
+            origins.append(pdf_origin)
         meta = dict(study_id=study, name=candidate or study, design=restored, base_run=base_run,
                     objective=objective, reference=reference, spec=json.loads(domain.canonical_bytes(spec)),
-                    warnings=list(packet.warnings), **_ledger(packet.provenance, packet.unverified_items))
+                    warnings=list(packet.warnings), **_ledger(origins, packet.unverified_items))
         if missing := _missing_wiring(packet.design):
             return dict(status="needs_input", missing_inputs=missing, **_combined([meta]))
         try:
@@ -822,7 +1053,10 @@ class StudyService:
         except ValueError as exc:
             return dict(status="error", errors=[_error(str(exc), "modeling", "design", "infeasible")],
                         **_combined([meta]))
-        meta.update(_ledger(origins, packet.unverified_items))
+        merged_origins = list(origins)
+        if pdf_origin is not None:
+            merged_origins.append(pdf_origin)
+        meta.update(_ledger(merged_origins, packet.unverified_items))
         meta.update(self.files.ratings(model, **verify.component_inputs(packet, documents)))
         meta.update(module_count=model.spec.intent.module_count, inverter_count=len(model.inverters),
                     string_count=len(model.spec.wiring.topology.strings))
@@ -830,13 +1064,14 @@ class StudyService:
         if preview:
             return dict(status="preview", **_summary_preview(meta))
         try:
-            return self._simulate_design(root, meta, request, documents, packet)
+            return self._simulate_design(root, meta, request, documents, packet, pdf_spec=pdf_spec, bess=bess)
         except _ERRORS as exc:
             return {**_failure(exc, "native", "simulation"), **_combined([meta])}
 
-    def _simulate_design(self, root, meta, request, documents, packet):
+    def _simulate_design(self, root, meta, request, documents, packet, *, pdf_spec=None, bess=None):
         require(self.provider.runtime is not None, "native simulation unavailable")
-        token = _reserve(root, meta["study_id"], request, (meta, packet.ledger.evidence_id))
+        payload = (meta, packet.ledger.evidence_id, asdict(pdf_spec) if pdf_spec is not None else None, bess)
+        token = _reserve(root, meta["study_id"], request, payload)
         if _run_path(root, token[0]).exists():
             return _summary(_load(root, token[0]).metadata)
         if documents["weather"].extension == "met":
@@ -845,28 +1080,38 @@ class StudyService:
             met, sit = self.provider.convert(packet.station, packet.weather)
         model, compiled, points = verify.compile_design(self.files, packet, documents, met, sit)
         plan = verify.execution(model, compiled, self.provider.runtime)
-        return self._dispatch(root, token, meta, plan, dict(compiled.inputs), documents, packet, points)
+        return self._dispatch(root, token, meta, plan, dict(compiled.inputs), documents, packet, points,
+                              pdf_spec=pdf_spec, bess=bess)
 
-    def _dispatch(self, root, token, meta, plan, inputs, documents, packet, points):
+    def _dispatch(self, root, token, meta, plan, inputs, documents, packet, points, *, pdf_spec=None, bess=None):
         run_id, identifier, payload = token
         case = sha256(_json([str(root), meta["study_id"]])).hexdigest()
         session = self.sessions(inputs, case_id=case)
         receipt = session.run(plan, request_id=identifier, original_request_sha256=payload,
-                              effective_request_sha256=plan.execution_id)
+                              effective_request_sha256=plan.execution_id, pdf=pdf_spec)
         result = self.provider.results(receipt)
         self.files.validate(receipt, inputs, result, packet.weather if packet else None, points)
         meta.update(verify.metrics(receipt, meta["dc_kwp"], meta.get("pricing"), packet.load if packet else None))
         _price_origins(meta, meta.get("pricing"))
+        if pdf_spec is not None:
+            pdf_bytes = self.provider.pdf_report(receipt)
+            require(pdf_bytes is not None, "official PDF report was not generated")
+            meta["pdf_report"] = dict(language=pdf_spec.language, pages=list(pdf_spec.pages),
+                                      size_bytes=len(pdf_bytes))
         meta.update(status="ok", run_id=run_id, documents={
             key: dict(name=doc.name, id=doc.logical_id, kind=doc.kind) for key, doc in documents.items()})
-        run = verify.Run(meta, receipt, inputs, result, documents, verify.direct_input(packet) if packet else None)
+        run = verify.Run(meta, receipt, inputs, result, documents, verify.direct_input(packet) if packet else None,
+                         pdf=pdf_bytes if pdf_spec is not None else None)
+        if bess is not None:
+            _apply_bess(self._bess_extension(bess), self.files, run, bess)
         return _save(root, run)
 
     @_operation
     def compare(self, workspace_root: Path, *, candidates: tuple[dict[str, object], ...],
                 base: dict[str, object] | None = None, study_id: str | None = None, objective: str = "energy",
                 reference: str | None = None, pricing: dict[str, object] | None = None, preview_only: bool = False,
-                request_id: str | None = None) -> dict[str, object]:
+                request_id: str | None = None, pdf: bool | dict[str, object] | None = None,
+                bess: dict[str, object] | None = None) -> dict[str, object]:
         study = _name(study_id or "comparison")
         names = [c.get("name", f"option-{i}") for i, c in enumerate(candidates, 1)]
         require(names and len(set(names)) == len(names), "expected distinct candidate names")
@@ -879,22 +1124,28 @@ class StudyService:
             try:
                 if candidate.get("run_id"):
                     result = self._reuse(workspace_root, candidate["run_id"], study, name, terms, preview_only,
-                                         request, objective, reference)
+                                         request, objective, reference, pdf=pdf, bess=bess)
                 else:
                     changes = candidate.get("design", {k: v for k, v in candidate.items() if k != "name"})
                     result = self._design(workspace_root, _merge(base or {}, changes), study, None, terms,
                                           preview_only, request, candidate=name, objective=objective,
-                                          reference=reference)
+                                          reference=reference, pdf=pdf, bess=bess)
             except _ERRORS as exc:
                 result = _failure(exc, "comparison", name)
             evaluated.append({**result, "name": name})
         return _comparison_result(study, evaluated, preview_only, objective, reference)
 
-    def _reuse(self, root, key, study, name, pricing, preview, request, objective, reference):
+    def _reuse(self, root, key, study, name, pricing, preview, request, objective, reference, *, pdf=None,
+               bess=None):
         run = _load(root, key)
         meta = run.metadata
         if pricing is not None:
             _reprice(self.files, run, pricing)
+        if bess is not None:
+            _apply_bess(self._bess_extension(bess), self.files, run, bess)
+        pdf_spec = _pdf_spec(pdf)
+        if pdf_spec is not None:
+            require(run.pdf is not None, "selected run has no saved official PDF")
         meta.update(name=name, study_id=study, objective=objective, reference=reference, source_run=key)
         if preview:
             return {**_summary(meta), "status": "preview"}
@@ -902,12 +1153,15 @@ class StudyService:
         meta["run_id"] = run_id
         return _save(root, run)
 
-
     @_operation
     def run_native(self, workspace_root: Path, *, project: str | None = None, variant: str | None = None,
                    year: int | None = None, run_id: str | None = None, artifact: str | None = None,
                    study_id: str | None = None, pricing: dict[str, object] | None = None, preview_only: bool = False,
-                   request_id: str | None = None) -> dict[str, object]:
+                   request_id: str | None = None, pdf: bool | dict[str, object] | None = None,
+                   bess: dict[str, object] | None = None) -> dict[str, object]:
+        pdf_spec = _pdf_spec(pdf)
+        if bess is not None:
+            self._bess_extension(bess)
         require(sum(bool(x) for x in (project, run_id, artifact)) == 1, "select a project, saved run or archive")
         if project:
             model, compiled, record = self.files.project(workspace_root, project, variant, year)
@@ -919,27 +1173,22 @@ class StudyService:
             meta.update(self.files.capacity(model, inputs, compiled.dependencies))
             packet, points, documents = None, None, {}
         else:
-            if artifact:
-                runs = verify.read_runs(_path(workspace_root, artifact).read_bytes())
-                require(len(runs) == 1, "select a single-run archive")
-                prior = runs[0]
-            else:
-                prior = _load(workspace_root, run_id)
+            prior = _saved_run(workspace_root, run_id, artifact)
             meta = prior.metadata
             meta.update(study_id=_name(study_id or meta["study_id"]), source_run=meta["run_id"])
             model, compiled = prior.receipt.execution.model, prior.receipt.execution
-            inputs, documents, packet = prior.inputs, prior.documents, prior.prepared(self.files)
-            points = None
-            if packet:
-                roles = {d.role: inputs[d.name] for d in compiled.dependencies if d.role in ("MET", "SIT")}
-                fresh, built, points = verify.compile_design(self.files, packet, documents, roles["MET"], roles["SIT"])
-                require(verify.execution(fresh, built, compiled.runtime) == compiled and dict(built.inputs) == inputs,
-                        "stored native inputs differ from design")
-            else:
+            inputs, documents = prior.inputs, prior.documents
+            packet, points = prior.reconstruct(self.files)
+            if packet is None:
                 self.files.validate_project(compiled, inputs)
         if year is not None:
             require((_year(packet) if packet else meta["project"]["year"]) == year,
                     "year differs from native weather coverage")
+        meta.pop("pdf_report", None)
+        origins = [item for item in _origins(meta) if item.parameter != "pdf.language"]
+        if pdf_spec is not None:
+            origins.append(_pdf_origin(pdf_spec, isinstance(pdf, dict) and "language" in pdf))
+        meta.update(_ledger(origins, meta["unverified_items"]))
         if pricing is not None:
             _price_origins(meta, _pricing(workspace_root, pricing))
         if preview_only:
@@ -948,15 +1197,36 @@ class StudyService:
         plan = verify.execution(model, compiled, self.provider.runtime)
         if not packet:
             self.files.validate_project(plan, inputs)
-        token = _reserve(workspace_root, meta["study_id"], request_id, (meta, plan.execution_id))
+        payload = (meta, plan.execution_id, asdict(pdf_spec) if pdf_spec is not None else None, bess)
+        token = _reserve(workspace_root, meta["study_id"], request_id, payload)
         if _run_path(workspace_root, token[0]).exists():
             return _summary(_load(workspace_root, token[0]).metadata)
-        return self._dispatch(workspace_root, token, meta, plan, inputs, documents, packet, points)
+        return self._dispatch(workspace_root, token, meta, plan, inputs, documents, packet, points,
+                              pdf_spec=pdf_spec, bess=bess)
 
     @_operation
     def results(self, workspace_root: Path, *, study_id: str | None = None, run_id: str | None = None,
-                view: str = "summary", offset: int = 0, limit: int = 50) -> dict[str, object]:
+                view: str = "summary", routes: tuple[dict[str, object], ...] | None = None,
+                offset: int = 0, limit: int = 50) -> dict[str, object]:
+        require(routes is None or view == "bom", "routes are supported only for BOM results")
         runs = _select(workspace_root, study_id, run_id)
+        if view == "bom":
+            bom_ext = self.extensions.get("bom")
+            if bom_ext is None:
+                raise ImportError("BOM extension is not enabled")
+            rows = []
+            for run in runs:
+                summary = dict(bom_ext.summarize_bom(run.receipt.execution.model, routes=routes))
+                risks = summary.pop("unverified_items", ())
+                row = _summary(run.metadata)
+                row.update(bom=summary, **_ledger(_origins(row),
+                                                 dict.fromkeys((*row.get("unverified_items", ()), *risks))))
+                rows.append(dict(run_id=row["run_id"], bom=row["bom"],
+                                 **_ledger(_origins(row), row["unverified_items"])))
+            result = dict(status="ok", study_id=runs[0].metadata["study_id"], view=view,
+                          **_combined(rows))
+            result.update(rows[0] if len(rows) == 1 else {"runs": rows})
+            return result
         rows = [_project_view(r, view, offset, limit) for r in runs]
         result = dict(status="ok", study_id=runs[0].metadata["study_id"], view=view, **_combined(rows))
         if len(rows) == 1:
@@ -968,12 +1238,18 @@ class StudyService:
         return result
 
     @_operation
-    def reprice(self, workspace_root: Path, *, pricing: dict[str, object], study_id: str | None = None,
+    def reprice(self, workspace_root: Path, *, pricing: dict[str, object] | None = None,
+                bess: dict[str, object] | None = None, study_id: str | None = None,
                 run_id: str | None = None) -> dict[str, object]:
-        terms = _pricing(workspace_root, pricing)
+        require(pricing is not None or bess is not None, "supply pricing or bess")
+        terms = _pricing(workspace_root, pricing) if pricing is not None else None
         runs = _select(workspace_root, study_id, run_id)
         for run in runs:
-            _reprice(self.files, run, terms)
+            if terms is not None:
+                _reprice(self.files, run, terms)
+            spec = bess if bess is not None else run.metadata.get("bess_spec")
+            if spec is not None:
+                _apply_bess(self._bess_extension(spec), self.files, run, spec)
         comparison = _comparison(runs)
         rows = [_save(workspace_root, run, update=True) for run in runs]
         if len(rows) == 1:
@@ -989,8 +1265,24 @@ class StudyService:
         rows = [r.metadata for r in runs]
         comparison = _comparison(runs)
         views = _views(rows, comparison)
-        suffixes = {"markdown": ".md", "csv": ".csv", "native": "-native", "zip": ".zip"}
+        suffixes = {"markdown": ".md", "csv": ".csv", "native": "-native", "zip": ".zip", "pdf": ".pdf"}
         require(format in suffixes, "unknown export format")
+        if format == "pdf":
+            require(all(run.pdf is not None for run in runs),
+                    "run has no saved official PDF, re-run with pdf=true")
+            if len(runs) == 1:
+                name = destination or f"exports/{run_id or study_id}.pdf"
+                require(not re.search("[0-9a-fA-F]{64}", name), "use a readable export name")
+                _publish(_path(workspace_root, name), runs[0].pdf)
+            else:
+                name = destination or f"exports/{study_id}-pdf"
+                require(not re.search("[0-9a-fA-F]{64}", name), "use a readable export name")
+                target = _path(workspace_root, name)
+                target.mkdir(parents=True, exist_ok=False)
+                for run in runs:
+                    child = f"{name}/{run.metadata['run_id']}.pdf"
+                    _publish(_path(workspace_root, child), run.pdf)
+            return dict(status="ok", format=format, path=name, artifact=name, **_combined(rows))
         name = destination or f"exports/{run_id or study_id}{suffixes[format]}"
         require(not re.search("[0-9a-fA-F]{64}", name), "use a readable export name")
         target = _path(workspace_root, name)

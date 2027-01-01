@@ -125,12 +125,14 @@ def _optional_scales(units, hours):
     scales = {}
     for name, unit in units.items():
         if name in ("PR", "SOC", "SOC_End"):
-            require(unit in ("ratio", "%"), f"incompatible_units: {name}")
+            allowed = ("ratio", "%") if name == "PR" else ("frac", "ratio", "%", "-")
+            require(unit in allowed, f"incompatible_units: {name}")
             scales[name] = 0.01 if unit == "%" else 1.0
         elif name in ("GlobHrz", "GlobShd", "GlobSlg", "SlgLoss", "GlobBak", "GlobInc"):
             require(unit == "W/m2", f"incompatible_units: {name}")
         elif name in ("ShdElec", "EGrdLim", "EACOhmL", "EMVTrfL", "EHVTrfL", "EMVOhmL", "EHVOhmL",
-                      "E_User", "E_Miss", "EBatDis", "EUnused", "IL_Vmax", "IL_Vmin", "IL_Pmin"):
+                      "E_User", "E_Miss", "EFrGrid", "EDirUse", "EBatCh", "EBatDis", "CL_Chrg", "CL_InvB",
+                      "EUnused", "IL_Vmax", "IL_Vmin", "IL_Pmin"):
             require(unit in ("kW", "kWh"), f"incompatible_units: {name}")
             scales[name] = hours if unit == "kW" else 1.0
     return scales
@@ -287,6 +289,9 @@ def _integrity(stream, totals, interval_count):
 
 
 def _ac_balance(totals):
+    # Local loads and battery charging draw power upstream of the grid meter.
+    if "EBatCh" in totals or "E_User" in totals:
+        return None
     output = totals.get("EOutInv")
     grid = totals.get("E_Grid")
     if output is None or grid is None or not any(name in totals for name in (*_AC_CHANNELS, "EGrdLim")):

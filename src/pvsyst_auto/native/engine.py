@@ -324,6 +324,8 @@ class NativeFiles:
     def ratings(model, panel=None, inverter=None, *, components=()):
         ratings = {}
         for kind, name, data in _component_inputs(model, panel, inverter, components):
+            if kind == "BTR":
+                continue
             rating = number(lines(data), "PNom" if kind == "PAN" else "PNomConv")
             require(rating > 0, "invalid equipment rating")
             ratings[kind, name] = rating
@@ -335,7 +337,7 @@ class NativeFiles:
     def capacity(model, inputs, dependencies):
         entries = []
         for dep in dependencies:
-            if dep.role in ("PAN", "OND"):
+            if dep.role in ("PAN", "OND", "BTR"):
                 entries.append((dep.role, value(lines(inputs[dep.name]), "Model"), inputs[dep.name]))
         return NativeFiles.ratings(model, components=tuple(entries))
 

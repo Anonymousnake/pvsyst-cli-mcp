@@ -10,7 +10,7 @@ from .. import domain
 from ..domain import Dependency, OutputContract, canonical_bytes, require
 from . import effects as native_effects
 from .circuit import render_circuit
-from .materialize import digest, materialization_digest, relative, safe_name
+from .materialize import digest, materialization_digest
 from .outputs import emit_sfi
 from .scene import _angle, horizon_rows, orientation_map, render_scene, verify_detailed_scene
 from .storage import render_grid_storage_block, render_load_block, system_storage_fields
@@ -177,14 +177,6 @@ def verify_scene(variant, scene, model, origins):
     require(value(single(rows, "pvShdObjectGroup"), "Objects") == objects, "saved scene group mismatch")
 
 
-def _compiled_path(item):
-    if item.role != "BTR":
-        return relative(item)
-    safe_name(item.name)
-    require("/" not in item.name and item.name.endswith(".BTR"), "expected plain BTR dependency")
-    return "ComposPV/Batteries/" + item.name
-
-
 @dataclass(frozen=True)
 class Compilation:
     dependencies: tuple[Dependency, ...]
@@ -193,10 +185,6 @@ class Compilation:
 
     @property
     def materialization_sha256(self):
-        if any(item.role == "BTR" for item in self.dependencies):
-            # Include the physical battery destination in the same inventory identity as all other assets.
-            entries = tuple(sorted((_compiled_path(item), item.role, item.sha256) for item in self.dependencies))
-            return domain.fingerprint("native-materialization", entries)
         return materialization_digest(self.dependencies)
 
 

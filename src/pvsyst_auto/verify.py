@@ -35,6 +35,17 @@ class Run:
         require(direct_input(packet) == self.direct_input, "saved design input mismatch")
         return packet
 
+    def reconstruct(self, files):
+        packet = self.prepared(files)
+        if packet is None:
+            return None, None
+        plan = self.receipt.execution
+        roles = {d.role: self.inputs[d.name] for d in plan.dependencies if d.role in ("MET", "SIT")}
+        model, compiled, points = compile_design(files, packet, self.documents, roles["MET"], roles["SIT"])
+        require(execution(model, compiled, plan.runtime) == plan and dict(compiled.inputs) == self.inputs,
+                "independent native compilation mismatch")
+        return packet, points
+
 
 def prepare(files, spec, documents):
     docs = tuple(dict.fromkeys(documents.values()))
@@ -76,7 +87,10 @@ def pricing_spec(data):
 def grid_energy(receipt):
     grid = next((s for s in receipt.readback.series if s.variable == "E_Grid"), None)
     require(grid is not None and grid.unit == "kWh", "missing signed E_Grid kWh")
-    limit = receipt.execution.model.spec.intent.export_limit_kw
+    intent = receipt.execution.model.spec.intent
+    limit = intent.export_limit_kw
+    if isinstance(intent, domain.DetailedIntent) and intent.plant.storage and intent.plant.storage.grid_limit_kw is not None:
+        limit = intent.plant.storage.grid_limit_kw
     if limit is not None:
         maximum = limit * receipt.execution.output.cadence_seconds / 3600
         require(max(grid.samples) <= maximum + 0.001, "interval exceeds the grid export limit")
@@ -125,7 +139,7 @@ def solve(packet, weather_digest):
         _, geometry = modeling.resolve_fields(design, module=module, topology=topology)
     model, fields = modeling.solve(design, ledger=packet.ledger, components=components,
                                    topology=topology, weather_digest=weather_digest,
-                                   mapped_wind=weather.wind_m_s is not None)
+                                   mapped_wind=weather.wind_m_s is not None, load=packet.load)
     points = modeling.placement(model, fields)
     origins = {p.parameter: p for p in (*geometry, *wiring, *packet.provenance)}
     return model, fields[0] if len(fields) == 1 else fields, points, tuple(origins.values())
@@ -143,7 +157,7 @@ def compile_design(files, packet, documents, met, sit):
         require((met, sit) == (expected_met, expected_sit), "changed native station inputs")
     model, field, points, _ = solve(packet, sha256(met).hexdigest())
     compiled = files.compile(model, field, points, packet.station, packet.weather, met, sit, parent_variant=None,
-                             **component_inputs(packet, documents))
+                             load=packet.load, **component_inputs(packet, documents))
     return model, compiled, points
 
 
@@ -165,14 +179,7 @@ def metrics(receipt, dc_kwp, pricing, load):
 
 def _recompute(files, run):
     plan = run.receipt.execution
-    packet = run.prepared(files)
-    if packet:
-        roles = {d.role: run.inputs[d.name] for d in plan.dependencies if d.role in ("MET", "SIT")}
-        model, compiled, points = compile_design(files, packet, run.documents, roles["MET"], roles["SIT"])
-        require(execution(model, compiled, plan.runtime) == plan and dict(compiled.inputs) == run.inputs,
-                "independent native compilation mismatch")
-    else:
-        points = None
+    packet, points = run.reconstruct(files)
     files.validate(run.receipt, run.inputs, run.result, packet.weather if packet else None, points)
     meta = run.metadata
     capacity = files.capacity(plan.model, run.inputs, plan.dependencies)

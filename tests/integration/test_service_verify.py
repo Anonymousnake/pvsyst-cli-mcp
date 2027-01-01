@@ -1,5 +1,7 @@
 """Direct service paths using temporary workspaces and a deterministic transport."""
 
+from datetime import datetime, timedelta
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -38,12 +40,15 @@ class OfflineServiceTests(unittest.TestCase):
         self.assertFalse(status["capabilities"]["native_simulation"])
         request = dict(action="create", kind="OND", destination="devices/Grid.OND",
                        nameplate=dict(model="Grid20", manufacturer="Demo", pnom_kw=20, vmin_mppt_v=200,
-                                      vmax_mppt_v=950, vmax_abs_v=1100, imax_mppt_a=40))
+                                      vmax_mppt_v=950, vmax_abs_v=1100, imax_mppt_a=40,
+                                      three_voltage_voltages=[450, 600, 850], p_lim1_kw=17))
         with patch("os.link", side_effect=OSError("hard links unavailable")):
             created = service.component(root, **request)
         self.assertEqual(created["path"], "devices/Grid.OND")
         self.assertIn("效率曲线", created["unverified_items"][0])
-        self.assertEqual(created["provenance"]["defaults"][0]["parameter"], "efficiency_curve")
+        self.assertIn("三电压", created["provenance"]["defaults"][0]["value"])
+        self.assertTrue({"three_voltage_voltages", "p_lim1_kw"} <=
+                        {p["parameter"] for p in created["provenance"]["assumptions"]})
         self.assertEqual(service.component(root, **request)["errors"][0]["code"], "already_exists")
         found = service.component(root, action="inspect", kind="PAN", source="Mono361")
         self.assertEqual(found["pmax_w"], 361)
@@ -60,6 +65,11 @@ class OfflineServiceTests(unittest.TestCase):
         self.assertIn("显式输入", panel["unverified_items"][0])
         self.assertIn("iam_profile", {p["parameter"] for p in panel["provenance"]["assumptions"]})
         self.assertEqual([p["parameter"] for p in panel["provenance"]["defaults"]], ["single_diode"])
+        low = service.component(root, action="create", kind="PAN",
+                                nameplate=dict(plate, model="Calibrated", rel_eff_200_pct=-2.5))
+        assumptions = {p["parameter"]: p["value"] for p in low["provenance"]["assumptions"]}
+        self.assertIn("低照度", assumptions["single_diode"])
+        self.assertEqual(assumptions["rel_eff_200_pct"], "-2.5")
         decoded = decode_component((root / panel["path"]).read_bytes(), kind="PAN")
         fields = {f.key: f.raw for f in decoded.fields}
         self.assertEqual((fields["IAMMode"], fields["NPtsEff"], fields["Point_2"]), ("UserProfile", "3", "65,0.91"))
@@ -105,7 +115,7 @@ class ServiceVerificationTests(unittest.TestCase):
                 arrays.append(dict(id=key, plane_id=key, module=f"{key}.PAN", inverter=f"{key}.OND",
                                    wiring=dict(modules_per_string=18, string_count=3)))
             design = dict(family="ci_roof", weather="Station.MET", geometry=planes, subarrays=arrays)
-            result = service.design(root, design=design)
+            result = service.design(root, design=design, pdf=True)
             self.assertEqual(result["status"], "ok", result.get("errors"))
             key = result["run_id"]
             self.assertEqual((result["module_count"], result["ac_kw"]), (108, 40))
@@ -115,9 +125,112 @@ class ServiceVerificationTests(unittest.TestCase):
             child = service.design(root, design=dict(subarrays=revised), base_run=key, preview_only=True)
             self.assertEqual(child["status"], "preview", child.get("errors"))
             self.assertNotIn("B.PAN", {p["source"] for p in child["provenance"]["facts"]})
+            report = service.export(root, run_id=key, format="pdf")
+            pdf = (root / report["path"]).read_bytes()
+            self.assertTrue(pdf.startswith(b"%PDF-"))
+            archive = service.export(root, run_id=key, format="zip")["path"]
+            with ZipFile(root / archive) as saved:
+                self.assertEqual(saved.read("runs/01/native/UserReports/Report.pdf"), pdf)
+                assets = json.loads(saved.read("study.json"))["assets"]
+                self.assertEqual([a["role"] for a in assets if a["name"].endswith("Report.pdf")], ["report"])
+            self.assertEqual((len(engine.starts), len(engine.pdf_specs)), (1, 1))
+            checked = service.verify(root, artifact=archive, mode="recompute")
+            self.assertEqual(checked["status"], "ok", checked.get("errors"))
+
+    def test_native_storage_with_epw_site_and_battery_revision(self):
+        with TemporaryDirectory() as temporary, patch.dict(os.environ, {}, clear=True):
+            root = Path(temporary)
+            engine = OfflineEngine(root)
+            service = build_service(engine)
+            (root / "Panel.PAN").write_bytes(plant.PANEL)
+            (root / "Grid.OND").write_bytes(plant.INVERTER)
+            epw = ["LOCATION,Mesa,NM,US,N,1,35,-105,-7,1500", *(["header"] * 6), "DATA PERIODS,1,1"]
+            load = ["timestamp,demand_kw"]
+            for i in range(8760):
+                hour = datetime(2021, 1, 1) + timedelta(hours=i)
+                epw.append(f"2021,{hour.month},{hour.day},{hour.hour+1},60,?,15,,,,,,,200,,50,,,,,,2")
+                load.append(f"{hour.isoformat()},0.4")
+            (root / "Mesa.epw").write_text("\n".join(epw))
+            (root / "Demand.csv").write_text("\n".join(load))
+            battery = service.component(root, action="create", kind="BTR", nameplate=dict(
+                model="Rack", manufacturer="Lab", chemistry="NMC", energy_kwh=5))
+            self.assertEqual(battery["provenance"]["defaults"][0]["source"], "NMC_default")
+            design = dict(family="ci_roof", weather="Mesa.epw", load="Demand.csv", module="Panel.PAN",
+                          inverter="Grid.OND", geometry=dict(width_m=40, depth_m=30, tilt_deg=10),
+                          wiring=dict(modules_per_string=18, string_count=3),
+                          storage=dict(strategy="self_consumption", energy_kwh=50, power_kw=10))
+            auto = service.design(root, design=design)
+            self.assertEqual(auto["status"], "ok", auto.get("errors"))
+            facts = {p["parameter"] for p in auto["provenance"]["facts"] if p["source"] == "Mesa.epw"}
+            self.assertTrue({"site.latitude", "site.longitude", "site.utc_offset_minutes", "site.elevation_m"} <= facts)
+            self.assertTrue(any("默认磷酸铁锂" in risk for risk in auto["unverified_items"]))
+            key = auto["run_id"]
+            (root / "Mesa.epw").unlink()
+            preview = service.design(root, design={}, base_run=key, preview_only=True)
+            self.assertIn("storage.battery", {p["parameter"] for p in preview["provenance"]["defaults"]})
+            child = service.design(root, base_run=key, design={"storage": {"battery": battery["path"]}})
+            self.assertEqual(child["status"], "ok", child.get("errors"))
+            hourly = service.results(root, run_id=child["run_id"], view="hourly", limit=1)
+            self.assertTrue({"EBatCh", "EBatDis", "SOC_End", "E_User"} <= hourly["entries"][0].keys())
+            archive = service.export(root, study_id=auto["study_id"], format="zip")["path"]
+            checked = service.verify(root, artifact=archive, mode="recompute")
+            self.assertEqual(checked["status"], "ok", checked.get("errors"))
+            self.assertEqual(len(checked["runs"]), 2)
+
+    def test_online_weather_and_saved_dispatch(self):
+        with TemporaryDirectory() as temporary, patch.dict(os.environ, {}, clear=True), patch(
+                "urllib.request.build_opener") as opener:
+            root = Path(temporary)
+            engine = OfflineEngine(root)
+            service = build_service(engine, extensions=("bess", "bom"))
+            for doc in plant.documents()[1:4]:
+                (root / doc.name).write_bytes(doc.data)
+            weather = dict(provider="pvgis_tmy")
+            inputs = dict(site="Station.json", weather=weather, horizon={"provider": "pvgis"})
+            self.assertEqual(service.design(root, design=inputs)["status"], "needs_input")
+            design = dict(inputs, family="ci_roof", module="Panel.PAN", inverter="Grid.OND",
+                          geometry=dict(width_m=40, depth_m=30), wiring=dict(modules_per_string=18, string_count=3))
+            invalid = dict(design, geometry={"tilt_deg": 91})
+            self.assertEqual(service.design(root, design=invalid)["errors"][0]["code"], "invalid_geometry")
+            conflict = dict(design, weather=dict(weather, horizon="pvgis"), horizon={"enabled": False})
+            self.assertEqual(service.design(root, design=conflict)["status"], "error")
+            opener.assert_not_called()
+            hours = (datetime(2021, 1, 1) + timedelta(hours=i) for i in range(8760))
+            rows = [{"time(UTC)": h.strftime("%Y%m%d:%H00"), "G(h)": 200, "Gd(h)": 50,
+                     "T2m": 15, "WS10m": 2} for h in hours]
+            horizon = [dict(A=a, H_hor=5) for a in range(-180, 180, 45)]
+            fetch = opener.return_value.open
+            fetch.side_effect = [BytesIO(json.dumps(dict(outputs=out)).encode()) for out in
+                                 (dict(tmy_hourly=rows), dict(horizon_profile=horizon))]
+            preview = service.design(root, design=design, preview_only=True)
+            self.assertEqual(preview["status"], "preview", preview.get("errors"))
+            self.assertEqual(fetch.call_count, 2)
+            self.assertIn("usehorizon=0", fetch.call_args_list[0].args[0].full_url)
+            fetch.side_effect = AssertionError("unexpected network request after preview")
+            result = service.design(root, design=design)
+            self.assertEqual(result["status"], "ok", result.get("errors"))
+            key = result["run_id"]
+            self.assertEqual(service.export(root, run_id=key, format="pdf")["status"], "error")
+            pricing = dict(export_rate=0.5, cost_per_w=2)
+            size = dict(energy_kwh=20, power_kw=5)
+            single = service.reprice(root, run_id=key, pricing=pricing, bess=dict(size, coupling="ac"))
+            self.assertEqual(single["bess"]["coupling"], "ac")
+            sweep = service.reprice(root, run_id=key, pricing=pricing,
+                                    bess=dict(candidates=[size, dict(size, energy_kwh=40)]))["bess"]
+            self.assertEqual((sweep["screening"], sweep["verified"], sweep["selected_id"]), (True, False, None))
+            route = dict(kind="ac", source_id="INV1", target_id="bus", start_m=[0, 0, 0], end_m=[3, 4, 0])
+            bom = service.results(root, run_id=key, view="bom", routes=[route])["bom"]
+            self.assertEqual((bom["module_count"], bom["inverter_count"], bom["ac_cable_m"]), (54, 1, 7))
+            report = service.export(root, run_id=key, format="markdown")
+            self.assertIn("储能初筛", (root / report["path"]).read_text(encoding="utf-8"))
             archive = service.export(root, run_id=key, format="zip")["path"]
             checked = service.verify(root, artifact=archive, mode="recompute")
             self.assertEqual(checked["status"], "ok", checked.get("errors"))
+            bare = build_service(engine)
+            for failure in (bare.design(root, design=design, bess=size), bare.run_native(root, run_id=key, bess=size),
+                            bare.reprice(root, run_id=key, bess=size), bare.results(root, run_id=key, view="bom")):
+                self.assertEqual(failure["errors"][0]["code"], "capability_unavailable")
+            self.assertEqual(len(engine.starts), 1)
 
     def test_design_snapshot_comparison_and_handover(self):
         with TemporaryDirectory() as temporary, patch.dict(os.environ, {}, clear=True):

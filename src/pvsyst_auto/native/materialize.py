@@ -104,8 +104,8 @@ def _reference_fields(data: bytes, role: str) -> Iterator[tuple[str, str]]:
         if key == "hourlyload" and value.casefold() == "thourlyparams" and role in ("variant", "parent_variant"):
             require(not hourly_load, "nested hourly load")
             hourly_load = True
-        # These fields describe the source of the inline daily values.
-        if hourly_load and key in ("filename", "pathname"):
+        # The inline load records its source and hourly cadence here.
+        if hourly_load and (key in ("filename", "pathname") or (key == "varaccfile" and value.casefold() == "hour")):
             continue
         yield key, value
     require(not hourly_load, "unterminated hourly load")
