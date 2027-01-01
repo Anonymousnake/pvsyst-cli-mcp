@@ -137,7 +137,7 @@ def _inverter_nodes(layouts, inverters):
 
 
 def _subarray(identifier, array, sharing, panel, inverter, losses, effects):
-    panel_name, iam = panel
+    panel_name, iam, vmp, imp = panel
     inverter_name, ports, rating = inverter
     devices = {s.inverter_id for s in array.strings}
     channels = 1 if ports == 1 else len({(s.inverter_id, s.mppt) for s in array.strings})
@@ -148,6 +148,14 @@ def _subarray(identifier, array, sharing, panel, inverter, losses, effects):
         flags |= 0x40
         second.append(f"  NoOrientation2={array.orientations[1]}")
     fields = native_effects.subarray_fields(effects, array.array_id)
+    dc_loss = losses["dc_wiring"]
+    if dc_loss == 0:
+        resistance_mohm = Decimal("0")
+    else:
+        n_mod = array.strings[0].module_count
+        n_str = len(array.strings)
+        r_stc_mohm = (Decimal(n_mod) * vmp / (Decimal(n_str) * imp)) * Decimal(1000)
+        resistance_mohm = dc_loss * r_stc_mohm
     return ["PVObject_=pvSubArray", f"  Comment=Field {identifier}", "  Version=8.1.7", f"  Flags=${flags:08X}",
             "  Flags2=$0021" if mixed else "  Flags2=$0020", f"  SubArrayId={identifier}",
             f"  PVModule={panel_name}", f"  GInverter={inverter_name}", f"  NModSerie={array.strings[0].module_count}",
@@ -155,11 +163,11 @@ def _subarray(identifier, array, sharing, panel, inverter, losses, effects):
             f"  NoOrientation={array.orientations[0]}", *second, f"  NInverter={len(devices)}", f"  NInvMPPT={channels}",
             "  SEIsHeterogeneousString=False,", f"  PowerSharingInverterId={sharing}",
             f"  PNomAC_InMPPT={rating / ports:.6f}", *_nested(fields, 2),
-            f"  PMismMPP={losses['mismatch'] * 100:f}", "  PMismUFixe=2.50", "  LightSoaking=0.00", "  RSCablageCh=0.000",
-            f"  RSCablagePC={losses['dc_wiring'] * 100:f}", "  VDiodeSerie=0.00", "  PVObject_IAM=pvIAM",
+            f"  PMismMPP={losses['mismatch'] * 100:f}", "  PMismUFixe=2.50", "  LightSoaking=0.00",
+            f"  RSCablageCh={resistance_mohm:.3f}", f"  RSCablagePC={dc_loss * 100:f}", "  VDiodeSerie=0.00", "  PVObject_IAM=pvIAM",
             *_nested(iam, 4), "  End of PVObject pvIAM", "  WiringResistance=TWiringResistance", "    TypeLayout=1",
             "    TypeMetal=1", "    NGroupS=1", "    NGroupP=1", "    NChamp=1", "    Resistivity=18.800",
-            f"    TargetLoss={losses['dc_wiring']:f}", "    NoSect=1,1,1,", "  EndTags", "End of PVObject pvSubArray"]
+            f"    TargetLoss={dc_loss:f}", "    NoSect=1,1,1,", "  EndTags", "End of PVObject pvSubArray"]
 
 
 def _main_flags(effects):

@@ -487,8 +487,33 @@ def _topology(expected, slots, bindings):
     return Topology(expected.name, tuple(assignments))
 
 
-def _losses(model, rows, arrays):
+def _module_rows(plan, inputs, array):
+    name = value(array, "PVModule").casefold()
+    matches = [item for item in plan.dependencies if item.role == "PAN"
+               and PurePosixPath(item.name).name.casefold() == name]
+    require(len(matches) == 1, "mandatory_readback: unbound native PAN")
+    return lines(inputs[matches[0].name])
+
+
+def _verify_dc_wiring(plan, inputs, arrays, fraction):
+    for array in arrays.values():
+        module = _module_rows(plan, inputs, array)
+        vmp, imp = number(module, "Vmp"), number(module, "Imp")
+        require(vmp > 0 and imp > 0, "mandatory_readback: invalid PAN STC rating")
+        n_mod, n_str = count(array, "NModSerie"), count(array, "NStringCh")
+        require(n_mod > 0 and n_str > 0, "mandatory_readback: invalid DC string counts")
+        expected = (Decimal("0") if fraction == 0 else
+                    fraction * (Decimal(n_mod) * vmp / (Decimal(n_str) * imp)) * Decimal(1000))
+        actual = number(array, "RSCablageCh")
+        tolerance = max(Decimal("0.01"), expected * Decimal("0.005"))
+        require((actual == 0 if fraction == 0 else abs(actual - expected) <= tolerance),
+                "mandatory_readback: inconsistent DC wiring resistance")
+
+
+def _losses(plan, inputs, rows, arrays):
+    model = plan.model
     result = []
+    imported = any(source.source_id == "project" for source in model.spec.ledger.sources)
     for loss in model.losses:
         if loss.kind in ("dc_wiring", "mismatch"):
             key = "RSCablagePC" if loss.kind == "dc_wiring" else "PMismMPP"
@@ -499,6 +524,8 @@ def _losses(model, rows, arrays):
                 for array in arrays.values():
                     if any(row.partition("=")[0].strip() in ("WiringResistance", "TargetLoss") for row in array):
                         require(number(array, "TargetLoss") == fraction, "inconsistent DC wiring loss target")
+                if not imported:
+                    _verify_dc_wiring(plan, inputs, arrays, Decimal(str(loss.fraction)))
         elif loss.kind == "soiling":
             require(value(rows, "Soiling") == "Soiling" and value(rows, "IsYearly") == "True"
                     and value(rows, "IsMonthly") == value(rows, "IsFromFile") == "False", "unsupported soiling")
@@ -560,7 +587,7 @@ def saved_model(plan: NativeExecutionPlan, inputs: dict[str, bytes]) -> SavedMod
     topology, inverters = _observations(plan, inputs, body, arrays, bindings)
     if bindings:
         verify_physical_effects(intent.plant, project, main, arrays, bindings)
-    losses = _losses(plan.model, body, arrays)
+    losses = _losses(plan, inputs, body, arrays)
     observed = SavedModel(topology, inverters, losses, plan.model.model_id, digest(data))
     observed.validate(plan.model)
     return observed

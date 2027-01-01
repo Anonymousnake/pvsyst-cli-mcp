@@ -243,7 +243,9 @@ def _component_assets(components):
         assets.append((kind, name, data))
         rows = lines(data)
         if kind == "PAN":
-            panels[model] = name, single(rows, "pvIAM")
+            vmp, imp = number(rows, "Vmp"), number(rows, "Imp")
+            require(vmp > 0 and imp > 0, "invalid PAN STC voltage or current")
+            panels[model] = name, single(rows, "pvIAM"), vmp, imp
             sizes[model] = float(number(rows, "LargApp")), float(number(rows, "LongApp"))
         elif kind == "OND":
             inverters[model] = name, count(rows, "NbMPPT"), number(rows, "PNomConv")
