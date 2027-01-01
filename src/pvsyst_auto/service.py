@@ -900,7 +900,7 @@ def _project_evidence(files, compiled, record, model):
         return record
     inputs = dict(compiled.inputs)
     with TemporaryDirectory() as temporary:
-        root = Path(temporary)
+        root = Path(temporary).resolve()
         for dependency in compiled.dependencies:
             path = _path(root, files.layout(dependency))
             path.parent.mkdir(parents=True, exist_ok=True)
