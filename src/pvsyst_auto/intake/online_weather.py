@@ -9,6 +9,7 @@ import json
 import math
 import os
 from pathlib import Path
+import stat
 from tempfile import NamedTemporaryFile
 from urllib import parse, request
 from urllib.error import HTTPError
@@ -206,12 +207,22 @@ def format_weather_csv(rows, *, site_name, latitude, longitude, elevation_m, utc
     return data
 
 
+def _is_link(entry: Path) -> bool:
+    try:
+        info = entry.lstat()
+    except OSError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) in (
+        stat.IO_REPARSE_TAG_SYMLINK, stat.IO_REPARSE_TAG_MOUNT_POINT,
+    )
+
+
 def _cache_path(cache_dir, filename):
     if cache_dir is None:
         return None
     path = Path(cache_dir) / filename
     for entry in (path, *path.parents):
-        require(not entry.is_symlink() and not entry.is_junction(), "weather cache cannot follow links")
+        require(not _is_link(entry), "weather cache cannot follow links")
     return path
 
 
