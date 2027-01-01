@@ -173,11 +173,13 @@ def _inventory(decoded, snapshots):
             key = snapshot.kind, snapshot.model
             require(snapshot.model, f"missing model in {item.document.name}")
             require(inventory.setdefault(key, snapshot) == snapshot, f"conflicting {snapshot.kind} {snapshot.model}")
+            require(snapshot.kind != "BTR" or key not in sources, "ambiguous BTR documents")
             sources[key] = item.document
     for snapshot in snapshots:
-        require(type(snapshot) is domain.NativeComponentSnapshot and snapshot.kind in ("PAN", "OND")
+        require(type(snapshot) is domain.NativeComponentSnapshot and snapshot.kind in ("PAN", "OND", "BTR")
                 and snapshot.model, "invalid equipment snapshot")
         key = snapshot.kind, snapshot.model
+        require(snapshot.kind != "BTR" or key not in inventory, "ambiguous BTR snapshots")
         require(inventory.setdefault(key, snapshot) == snapshot, f"conflicting {snapshot.kind} {snapshot.model}")
     return inventory, sources
 
@@ -205,8 +207,26 @@ def _bind_arrays(design, inventory, sources, origins):
                 if value is not None:
                     origins.append(_origin(name + "." + field, f"{_number(value)} A"))
         arrays.append(replace(array, **refs))
-    require(used.keys() == inventory.keys(), "unreferenced equipment in subarray inputs")
+    require(used.keys() == {k for k in inventory if k[0] != "BTR"}, "unreferenced equipment in subarray inputs")
     return replace(design, features=replace(design.features, subarrays=tuple(arrays)))
+
+
+def _bind_battery(design, inventory, sources, origins):
+    storage = design.features.storage if isinstance(design, domain.DetailedDesignSpec) else None
+    key = _one((k for k in inventory if k[0] == "BTR"), "BTR", optional=True)
+    if key is None:
+        require(not storage or storage.battery is None, "storage.battery: missing BTR source")
+        return design
+    require(storage is not None, "BTR requires storage")
+    model = inventory[key].model
+    doc = sources.get(key)
+    aliases = {model, f"{model}.BTR"}
+    if doc:
+        aliases.update((doc.name, doc.logical_id))
+    require(storage.battery is None or storage.battery.source_id in aliases, "storage.battery: conflicting BTR source")
+    origins.append(_origin("storage.battery", model, document=doc.name if doc else None))
+    storage = replace(storage, battery=domain.ComponentRef("BTR", model))
+    return replace(design, features=replace(design.features, storage=storage))
 
 
 def _equipment(design, decoded, snapshots):
@@ -215,15 +235,16 @@ def _equipment(design, decoded, snapshots):
     arrays = isinstance(design, domain.DetailedDesignSpec) and design.features.subarrays
     if arrays:
         design = _bind_arrays(design, inventory, sources, origins)
+    design = _bind_battery(design, inventory, sources, origins)
     components = []
-    for label, kind in (("module", "PAN"), ("inverter", "OND")):
+    for label, kind in (("module", "PAN"), ("inverter", "OND"), ("battery", "BTR")):
         selected = [key for key in inventory if key[0] == kind]
-        require(selected, f"missing {kind}")
-        require(arrays or len(selected) == 1, f"conflicting {kind} inputs")
+        require(selected or kind == "BTR", f"missing {kind}")
+        require(arrays or len(selected) <= 1, f"conflicting {kind} inputs")
         for key in selected:
             snapshot = inventory[key]
             components.append(snapshot)
-            if not arrays:
+            if not arrays and kind != "BTR":
                 origins.append(_origin(label, snapshot.model, document=sources[key].name if key in sources else None))
             if key not in sources:
                 books.append(_component_book(design.scope, label, snapshot, multiple=len(selected) > 1))
@@ -289,7 +310,7 @@ def _component_book(scope, label, snapshot, *, multiple):
                            ("short_circuit_current", snapshot.short_circuit_current_a)):
             if value is not None:
                 book.add(Token(str(value), key), key, value, "STC", "module", model)
-    else:
+    elif label == "inverter":
         for key, value, level in (("mppt_count", snapshot.mppt_count, "inverter"),
                                   ("terminal_count", snapshot.terminals_per_mppt, "mppt")):
             if value is not None:
@@ -414,6 +435,8 @@ def _feature_risks(features, shading):
         yield "请结合现场照片核实所建遮挡物及地平线的覆盖范围与尺寸"
     else:
         yield shading
+    if features.storage:
+        yield "储能仿真未计入电芯多年衰减与更换周期，请结合厂家质保曲线核实"
     cable = features.losses.ac_wiring
     if isinstance(cable, domain.ACLossTarget) and cable.loss_fraction:
         yield "交流电缆由额定损耗比例估算，需核实实际长度与截面"

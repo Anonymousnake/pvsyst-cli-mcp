@@ -29,24 +29,47 @@ class PacketTests(unittest.TestCase):
 
     def test_detailed_sources_defaults_and_component_identity(self):
         geometry = self.design.geometry
+        auto = parse_features({"storage": {"energy_kwh": 30}}, geometry=geometry, references=())
+        self.assertIsNone(auto.storage.battery)
+        with self.assertRaisesRegex(ValueError, "resolve online horizon"):
+            parse_features({"horizon": {"provider": "pvgis"}}, geometry=geometry, references=())
+        for key in ("max_charge_kw", "max_discharge_kw"):
+            with self.assertRaisesRegex(ValueError, "storage.power_kw conflicts"):
+                parse_features({"storage": {"power_kw": 12, key: 10}}, geometry=geometry, references=())
+        pack = dict(path="Pack.BTR", model="Cell", batt_technol="LFP", nominal_voltage_v=48, capacity_ah=100,
+                    energy_kwh=4.8)
+        inverter = dict(path="Grid20", model="Grid20", vmax_abs_v=1000, imax_mppt_a=36)
         raw = dict(family="ci_roof", geometry=dict(orientation="landscape", tracking=dict(backtracking=False),
                    electrical_shading=dict(mode="partition", partitions_x=2, partitions_y=1)),
                    obstacles=[dict(kind="wall", id="w", start_m=[0, 0, 0], end_m=[2, 0, 0], height_m=2)],
                    horizon=dict(points_deg=[[-180, 0], [-90, 3], [90, 5], [180, 0]]),
                    module="Mono361", bifacial=dict(ground_albedo=0.3),
-                   subarrays=[dict(id="A", plane_id="South", inverter=dict(path="Grid20", imax_mppt_a=36),
-                                   target_kwp=20), dict(id="B", plane_id="South", inverter="Other", target_kwp=10)],
+                   storage=dict(battery=pack, power_kw=12, max_charge_kw=12),
+                   subarrays=[dict(id="A", plane_id="South", inverter=inverter,
+                                   target_kwp=20, inverter_group="Bus"),
+                              dict(id="B", plane_id="South", inverter="Other", target_kwp=10)],
                    losses=dict(albedo=[0.2] * 12, soiling=0, ac_wiring=dict(length_m=10, section_mm2=50),
                                transformers=dict(mv=dict(nominal_power_kva=100, iron_loss_kw=1, copper_loss_kw=2))))
         features = parse_features(raw, geometry=geometry, references=())
         spec = domain.DetailedDesignSpec("Mesa", "ci_roof", site=self.design.site, geometry=geometry,
                                          features=features, provenance=tuple(feature_origins(features, raw)))
         other = plant.inverter_sample("Other").snapshot
-        packet = prepare_design(spec, component_snapshots=(other,), **self.inputs)
+        doc = source("Pack.BTR", "Model=Cell")
+        battery = domain.NativeComponentSnapshot("BTR", doc.source("Mesa").sha256,
+                                                  (domain.NativeField(("Battery",), "Model", "Cell"),), "Cell")
+        with patch("pvsyst_auto.intake.bundle.codecs.decode_component", return_value=battery):
+            packet = prepare_design(spec, component_snapshots=(other,), documents=(doc,), **self.inputs)
+        storage = packet.design.features.storage
+        self.assertEqual((storage.battery.source_id, storage.max_charge_kw, storage.max_discharge_kw), ("Cell", 12, 12))
+        self.assertEqual(features.subarrays[0].inverter_group, "Bus")
+        self.assertTrue(any("衰减" in note for note in packet.unverified_items))
         self.assertFalse(features.mounts[0].tracking.backtracking)
         self.assertEqual(features.subarrays[0].wiring.target_kwp, 20)
-        self.assertEqual(len(packet.components), 3)
+        self.assertEqual((len(packet.components), packet.components[-1]), (4, battery))
         origins = {p.parameter: p for p in packet.provenance}
+        self.assertEqual(origins["storage.max_discharge_kw"].kind, "user_assumption")
+        self.assertEqual(origins["storage.battery"].kind, "document_fact")
+        self.assertEqual(origins["storage.battery"].source, "Pack.BTR")
         self.assertEqual(origins["losses.soiling"].kind, "user_assumption")
         self.assertEqual(origins["losses.ac_wiring.material"].kind, "system_default")
         self.assertFalse(any("未计入周边" in v for v in packet.unverified_items))
