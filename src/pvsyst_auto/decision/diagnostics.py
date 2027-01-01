@@ -10,6 +10,7 @@ import re
 
 from .. import domain
 from ..domain import IntervalSeries, LossObservation, OutputContract, VARIABLE_UNITS
+from ..domain.execution import storage_ratios, useful_energy_kwh as _useful_energy_kwh
 from ..domain.values import Digest, Value, distinct, require
 from .commercial import site_offset
 
@@ -370,7 +371,7 @@ def diagnose_simulation_csv(data: bytes, *, contract: OutputContract) -> Diagnos
 
 def _receipt_findings(stream, totals, pr, interval_count):
     stages = (_integrity(stream, totals, interval_count), _inverter(totals), _site_losses(totals),
-              _anomalies(stream, totals))
+              _balance(stream, totals, interval_count), _anomalies(stream, totals))
     findings = [dict(code=item.code, value=item.value, unit=item.unit)
                 for stage in stages for item in stage.metrics if item.flagged]
     if pr is not None and not 0.65 <= pr <= 0.94:
@@ -401,18 +402,6 @@ def _receipt_stream(receipt, channels):
     return stream, totals, months
 
 
-def _useful_energy_kwh(totals):
-    """Count export and on-site solar supply once, excluding unmet load (E_Miss)."""
-    grid = totals.get("E_Grid")
-    if grid is None:
-        return None
-    if "EDirUse" in totals or "EBatDis" in totals:
-        return grid + totals.get("EDirUse", 0.0) + totals.get("EBatDis", 0.0) - totals.get("CL_InvB", 0.0)
-    if "E_User" in totals and "EFrGrid" in totals:
-        return grid + (totals["E_User"] - totals["EFrGrid"] - totals.get("E_Miss", 0.0))
-    return grid
-
-
 def summarize_diagnostics(receipt: domain.NativeReceipt, *, dc_kwp: float | None = None) -> dict[str, object]:
     """Aggregate native energy in local standard time and expose only engineering metrics."""
     output = receipt.execution.output
@@ -433,7 +422,8 @@ def summarize_diagnostics(receipt: domain.NativeReceipt, *, dc_kwp: float | None
     soiling = totals.get("SlgLoss")
     rear = totals.get("GlobBak")
     balance = _ac_balance(totals)
-    return dict(grid_kwh=grid, useful_yield_kwh=useful,
+    return dict(storage_ratios(totals), grid_kwh=grid, useful_yield_kwh=useful,
+                unmet_load_kwh=totals.get("E_Miss"),
                 monthly_kwh=[month.result() if grid is not None else None for month in months],
                 specific_yield=specific, pr=pr, clipping_kwh=totals.get("IL_Pmax"),
                 current_limit_kwh=totals.get("IL_Imax"), curtailment_kwh=totals.get("EGrdLim"),

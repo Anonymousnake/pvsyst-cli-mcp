@@ -218,7 +218,12 @@ def rank(rows, objective, reference):
     field = "npv" if objective == "incremental_npv" else objective
     scores = []
     for row in rows:
-        value = row["diagnostics"]["grid_kwh"] if field == "energy" else (row.get("economics") or {}).get(field)
+        if field == "energy":
+            value = row["diagnostics"].get("useful_yield_kwh")
+            if value is None:
+                value = row["diagnostics"]["grid_kwh"]
+        else:
+            value = (row.get("economics") or {}).get(field)
         if value is not None:
             scores.append(dict(name=row["name"], run_id=row["run_id"], value=value))
     if field != "energy":

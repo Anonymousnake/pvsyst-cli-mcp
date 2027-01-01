@@ -453,16 +453,22 @@ class QuickEstimateTests(DecisionCase):
     def test_zero_export_uses_energy_supplied_to_load_for_pr(self):
         # Reproduce the reference energy and irradiation with constant hourly samples.
         hours = 2000
-        values = dict(GlobInc=748.05, E_User=45, EFrGrid=5.55395, EDirUse=30, EBatDis=10, CL_InvB=0.55395)
+        values = dict(GlobInc=748.05, E_User=51, EFrGrid=5.55395, E_Miss=6, EDirUse=30, EBatDis=10, CL_InvB=0.55395)
         output = replace(self.first.output, required_variables=("E_Grid", *values), interval_count=hours)
         run = self.receipt(replace(self.first, output=output), "storage", (0,) * hours,
                            **{key: (value,) * hours for key, value in values.items()})
         result = summarize_diagnostics(run, dc_kwp=62.64)
         self.assertEqual((result["grid_kwh"], result["monthly_kwh"]), (0, [0] * 12))
-        self.assertEqual(result["useful_yield_kwh"], 78892.1)
+        self.assertEqual((result["useful_yield_kwh"], result["unmet_load_kwh"], result["unmet_load_ratio"]),
+                         (78892.1, 12000, 6 / 51))
+        self.assertEqual((result["autarky_ratio"], result["self_consumption_ratio"]), (78892.1 / 102000, 1))
         self.assertEqual(result["specific_yield"], 78892.1 / 62.64)
         self.assertEqual(result["pr"], 78892.1 / 62.64 / 1496.1)
-        self.assertNotIn("PR_OUT_OF_RANGE", [item["code"] for item in result["findings"]])
+        codes = [item["code"] for item in result["findings"]]
+        self.assertNotIn("PR_OUT_OF_RANGE", codes)
+        self.assertIn("UNMET_LOAD_HIGH", codes)
+        pricing = domain.PricingSpec(export_rate=0.5, capex=1000, annual_opex=0, study_years=1, discount_rate=0)
+        self.assertAlmostEqual(calculate_economics(run, pricing, dc_kwp=62.64)["lcoe"], 1000 / 78892.1, places=15)
 
     def test_irradiance_loss_units_and_ac_balance_gate(self):
         run = self.bindings[0].receipt

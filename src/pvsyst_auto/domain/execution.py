@@ -53,6 +53,7 @@ _CHANNELS = (
     ("E_User", "viE_User", "kWh"),
     ("EFrGrid", "viEFrGrid", "kWh"),
     ("EDirUse", "viEDirUse", "kWh"),
+    ("E_Miss", "viE_Miss", "kWh"),
     ("EBatCh", "viEBatCh", "kWh"),
     ("EBatDis", "viEBatDis", "kWh"),
     ("SOC_End", "viSOC_End", "frac"),
@@ -62,6 +63,36 @@ _CHANNELS = (
 VARIABLE_TO_SFI = MappingProxyType({key: sfi for key, sfi, _ in _CHANNELS})
 SFI_TO_VARIABLE = MappingProxyType({sfi: key for key, sfi, _ in _CHANNELS})
 VARIABLE_UNITS = MappingProxyType({key: unit for key, _, unit in _CHANNELS})
+
+
+def storage_available_kwh(totals):
+    """PVsyst EAvailB includes both load supply and surplus export."""
+    if "EDirUse" in totals or "EBatDis" in totals:
+        return totals.get("EDirUse", 0.0) + totals.get("EBatDis", 0.0) - totals.get("CL_InvB", 0.0)
+    if "E_User" in totals and "EFrGrid" in totals:
+        supplied = totals["E_User"] - totals["EFrGrid"] - totals.get("E_Miss", 0.0)
+        return totals.get("E_Grid", 0.0) + supplied
+    return None
+
+
+def useful_energy_kwh(totals):
+    available = storage_available_kwh(totals)
+    return totals.get("E_Grid") if available is None else available
+
+
+def unmet_load_ratio(totals):
+    if "E_Miss" in totals and totals.get("E_User", 0) > 0:
+        return totals["E_Miss"] / totals["E_User"]
+    return None
+
+
+def storage_ratios(totals):
+    available = storage_available_kwh(totals)
+    supplied = max(0.0, available - totals.get("E_Grid", 0.0)) if available is not None else None
+    load = totals.get("E_User", 0.0)
+    return dict(autarky_ratio=supplied / load if supplied is not None and load > 0 else None,
+                self_consumption_ratio=supplied / available if available is not None and available > 0 else None,
+                unmet_load_ratio=unmet_load_ratio(totals))
 
 
 @dataclass(frozen=True, slots=True)

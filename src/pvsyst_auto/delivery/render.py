@@ -35,6 +35,7 @@ _STORAGE = {
     "name": "方案", "load_kwh": "负荷", "grid_import_kwh": "电网购电", "direct_solar_kwh": "光伏直供",
     "battery_charge_kwh": "电池充电", "battery_discharge_kwh": "电池放电", "charger_loss_kwh": "充电器损耗",
     "battery_inverter_loss_kwh": "电池逆变器损耗", "self_consumption_ratio": "自用率", "autarky_ratio": "自给率",
+    "unmet_load_kwh": "缺供电量", "unmet_load_ratio": "缺供比例",
 }
 _DISPATCH = {
     "name": "方案", "coupling": "耦合", "strategy": "策略", "energy_kwh": "容量 (kWh)", "power_kw": "功率 (kW)",
@@ -143,7 +144,7 @@ def _storage_table(lines, columns, rows):
     values = []
     for row in rows:
         item = dict(row)
-        for ratio in ("self_consumption_ratio", "autarky_ratio"):
+        for ratio in ("self_consumption_ratio", "autarky_ratio", "unmet_load_ratio"):
             if item.get(ratio) is not None:
                 item[ratio] = f"{item[ratio]:.2%}"
         values.append([item.get(key) for key in keys])
@@ -171,7 +172,7 @@ def _screening(lines, name, candidates):
 
 def _storage(lines, rows):
     native = [row for row in rows if row.get("battery_charge_kwh") is not None
-              or row.get("battery_discharge_kwh") is not None]
+              or row.get("battery_discharge_kwh") is not None or row.get("unmet_load_kwh") is not None]
     dispatch = [(row["name"], row["bess"]) for row in rows if "bess" in row]
     if not native and not dispatch:
         return

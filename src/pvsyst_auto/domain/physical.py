@@ -18,7 +18,7 @@ Variable = Literal[
     "E_Grid", "EOutInv", "EArray", "IL_Imax", "IL_Pmax", "EGrdLim", "WindVel", "GlobInc", "T_Amb",
     "GlobShd", "ShdElec", "GlobSlg", "SlgLoss", "GlobBak", "PhiAng", "PlTilt", "EACOhmL", "EMVTrfL",
     "EHVTrfL", "EMVOhmL", "EHVOhmL", "GlobHrz",
-    "E_User", "EFrGrid", "EDirUse", "EBatCh", "EBatDis", "SOC_End", "CL_Chrg", "CL_InvB",
+    "E_User", "EFrGrid", "EDirUse", "E_Miss", "EBatCh", "EBatDis", "SOC_End", "CL_Chrg", "CL_InvB",
 ]
 XYZ = tuple[float, float, float]
 Face = tuple[int, int, int]

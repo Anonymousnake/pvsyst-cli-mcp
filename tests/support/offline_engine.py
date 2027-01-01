@@ -54,7 +54,8 @@ class OfflineEngine(WindowsEngine):
             values = dict(E_Grid=grid, EOutInv=8.4, EArray=10, IL_Imax=0, IL_Pmax=0, EGrdLim=0,
                           EACOhmL=0.2, EMVTrfL=0.1, EHVTrfL=0.05, EMVOhmL=0.03, EHVOhmL=0.02,
                           ShdElec=0.1, GlobInc=500, GlobShd=450, GlobSlg=490, SlgLoss=10,
-                          GlobBak=50, GlobHrz=0, PhiAng=0, PlTilt=20, E_User=0.4, EFrGrid=0, EDirUse=0.4,
+                          GlobBak=50, GlobHrz=0, PhiAng=0, PlTilt=20, E_User=0.4, EFrGrid=0, E_Miss=0,
+                          EDirUse=max(0.4, grid + 0.4),
                           EBatCh=0, EBatDis=0, SOC_End=0.5, CL_Chrg=0, CL_InvB=0)
             if output.mapped_wind:
                 values["WindVel"] = self.weather.wind_m_s[i]

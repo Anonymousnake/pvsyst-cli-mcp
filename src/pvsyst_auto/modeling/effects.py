@@ -290,7 +290,7 @@ def _storage_variables(storage):
     if storage is None:
         return ()
     battery = ("EBatCh", "EBatDis", "SOC_End", "CL_Chrg", "CL_InvB")
-    return battery + (("E_User", "EFrGrid", "EDirUse") if storage.has_load else ())
+    return battery + (("E_User", "EFrGrid", "EDirUse", "E_Miss") if storage.has_load else ())
 
 
 def required_variables(plant, *, mapped_wind, export_limit_kw) -> tuple[domain.Variable, ...]:

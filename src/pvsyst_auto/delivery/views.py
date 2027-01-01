@@ -6,6 +6,7 @@ from math import fsum
 import re
 
 from .. import domain
+from ..domain.execution import storage_ratios, useful_energy_kwh as _useful_energy_kwh
 
 
 ROUTING_SITE_CHECK = "请现场核实候选位置可用性及施工通道。"
@@ -15,14 +16,15 @@ _METRICS = ("dc_kwp", "ac_kw", "grid_kwh", "useful_yield_kwh", "specific_yield",
             "current_limit_kwh", "curtailment_kwh", "inverter_loss_kwh", "shading_irradiance_kwh_m2",
             "electrical_shading_kwh", "soiling_loss_kwh_m2", "bifacial_rear_kwh_m2", "ac_ohmic_loss_kwh",
             "mv_transformer_loss_kwh", "hv_transformer_loss_kwh", "mv_ohmic_loss_kwh", "hv_ohmic_loss_kwh",
-            "ac_energy_balance_kwh", "ac_energy_balance_ok", "findings")
+            "ac_energy_balance_kwh", "ac_energy_balance_ok", "autarky_ratio", "self_consumption_ratio",
+            "unmet_load_kwh", "unmet_load_ratio", "findings")
 _FINANCIAL = ("currency", "capex", "annual_opex", "year1_revenue", "year1_net_cashflow", "simple_payback_years",
               "npv", "irr_pct", "lcoe", "cashflows", "defaults", "assumptions", "warnings")
 _AC_CHANNELS = ("EACOhmL", "EMVOhmL", "EMVTrfL", "EHVOhmL", "EHVTrfL")
 _STORAGE = {"E_User": "load_kwh", "EFrGrid": "grid_import_kwh", "EDirUse": "direct_solar_kwh",
-            "EBatCh": "battery_charge_kwh", "EBatDis": "battery_discharge_kwh",
+            "E_Miss": "unmet_load_kwh", "EBatCh": "battery_charge_kwh", "EBatDis": "battery_discharge_kwh",
             "CL_Chrg": "charger_loss_kwh", "CL_InvB": "battery_inverter_loss_kwh"}
-_STORAGE_METRICS = (*_STORAGE.values(), "self_consumption_ratio", "autarky_ratio")
+_STORAGE_METRICS = (*_STORAGE.values(), "self_consumption_ratio", "autarky_ratio", "unmet_load_ratio")
 
 
 def display_text(value):
@@ -30,20 +32,14 @@ def display_text(value):
 
 
 def _storage_observations(totals):
-    values = {key: totals[channel] for channel, key in _STORAGE.items() if channel in totals}
-    supplied = None
-    if "EDirUse" in totals or "EBatDis" in totals:
-        supplied = totals.get("EDirUse", 0.0) + totals.get("EBatDis", 0.0) - totals.get("CL_InvB", 0.0)
-    elif "E_User" in totals and "EFrGrid" in totals:
-        supplied = totals["E_User"] - totals["EFrGrid"] - totals.get("E_Miss", 0.0)
-    if supplied is not None and totals.get("E_User", 0) > 0:
-        values["autarky_ratio"] = supplied / totals["E_User"]
-    if supplied is not None and totals.get("EOutInv", 0) > 0:
-        values["self_consumption_ratio"] = supplied / totals["EOutInv"]
+    values = {key: totals.get(channel) for channel, key in _STORAGE.items()}
+    values.update(storage_ratios(totals))
     return values
 
 
 def _monthly(receipt, grid):
+    if not grid:
+        return [None] * 12
     output = receipt.execution.output
     ledger = receipt.execution.model.spec.ledger
     offsets = {f.normalized for f in ledger.facts if f.field == "utc_offset_minutes" and f.fact_id in ledger.resolved_ids}
@@ -57,25 +53,13 @@ def _monthly(receipt, grid):
 
 def _ac_balance(totals):
     # Local loads and charging draw inverter output before it reaches the export meter.
-    if "EBatCh" in totals or "E_User" in totals:
+    if "E_Grid" not in totals or "EBatCh" in totals or "E_User" in totals:
         return None
     channels = (*_AC_CHANNELS, "EGrdLim")
     if "EOutInv" in totals and any(key in totals for key in channels):
         network_loss = sum(totals.get(key, 0) for key in channels)
         return totals["EOutInv"] - network_loss - totals["E_Grid"]
     return None
-
-
-def _useful_energy_kwh(totals):
-    """Count export and on-site solar supply once, excluding unmet load (E_Miss)."""
-    grid = totals.get("E_Grid")
-    if grid is None:
-        return None
-    if "EDirUse" in totals or "EBatDis" in totals:
-        return grid + totals.get("EDirUse", 0.0) + totals.get("EBatDis", 0.0) - totals.get("CL_InvB", 0.0)
-    if "E_User" in totals and "EFrGrid" in totals:
-        return grid + (totals["E_User"] - totals["EFrGrid"] - totals.get("E_Miss", 0.0))
-    return grid
 
 
 def _observations(receipt, dc_kwp):
@@ -94,9 +78,10 @@ def _observations(receipt, dc_kwp):
         loss = totals["EArray"] - totals["EOutInv"]
     incident = totals.get("GlobInc")
     shaded = totals.get("GlobShd")
+    grid = series.get("E_Grid", ())
     balance = _ac_balance(totals)
-    tolerance = max(0.05, 0.0005 * len(series["E_Grid"]))
-    return dict(storage, grid_kwh=totals["E_Grid"], monthly_kwh=_monthly(receipt, series["E_Grid"]),
+    tolerance = max(0.05, 0.0005 * len(grid))
+    return dict(storage, grid_kwh=totals.get("E_Grid"), monthly_kwh=_monthly(receipt, grid),
                 useful_yield_kwh=useful, specific_yield=specific,
                 pr=specific / solar if specific is not None and solar > 0 else None,
                 clipping_kwh=totals.get("IL_Pmax"), current_limit_kwh=totals.get("IL_Imax"),
@@ -159,7 +144,7 @@ def _metrics(source, key, single):
 
 
 def _optional_fields(run, observed):
-    values = {key: observed[key] for key in _STORAGE_METRICS if key in observed}
+    values = {key: observed[key] for key in _STORAGE_METRICS if observed.get(key) is not None}
     values.update({key: run[key] for key in ("bess", "bom", "routing") if isinstance(run.get(key), dict)})
     return values
 

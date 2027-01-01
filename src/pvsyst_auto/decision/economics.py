@@ -9,6 +9,7 @@ from .. import domain
 from ..domain import require
 from ..domain.values import finite_number
 from .commercial import minor_digits, pricing_schedule, resolved, site_offset, verified_schedule
+from .diagnostics import _useful_energy_kwh
 from .settlement import MissingRate, year_one_minor
 
 
@@ -93,8 +94,10 @@ def _project_irr(flows, warnings):
 
 
 def _lcoe(receipt, capital, annual, pricing, scale):
-    grid = next((s for s in receipt.readback.series if s.variable == "E_Grid"), None)
-    if grid is None or (energy := fsum(grid.samples)) <= 0:
+    channels = ("E_Grid", "EDirUse", "EBatDis", "CL_InvB", "E_User", "EFrGrid", "E_Miss")
+    totals = {s.variable: fsum(s.samples) for s in receipt.readback.series if s.variable in channels}
+    energy = _useful_energy_kwh(totals)
+    if energy is None or energy <= 0:
         return None
     discount = 1 + _exact(pricing.discount_rate)
     decline = 1 - _exact(pricing.degradation)
@@ -163,7 +166,9 @@ def calculate_economics(
         if capital is not None:
             result.lcoe = _lcoe(receipt, capital, annual, pricing, scale)
             if result.lcoe is None:
-                result.warnings.append("缺少正的净并网电量，无法计算 LCOE")
+                local = any(s.variable in ("EDirUse", "EBatDis", "E_User") for s in receipt.readback.series)
+                basis = "有效发电量" if local else "净并网电量"
+                result.warnings.append(f"缺少正的{basis}，无法计算 LCOE")
         if load is None and (pricing.demand_rate_per_kw is not None or pricing.mode in ("self_use", "self_consumption")):
             result.warnings.append("缺少自用或需量计费所需的负荷曲线 load")
             return asdict(result)

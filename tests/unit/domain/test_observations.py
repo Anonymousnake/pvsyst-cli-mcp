@@ -37,7 +37,7 @@ class ObservationTests(unittest.TestCase):
     def test_sfi_channels_keep_units_and_observed_zero_without_clipping_denominator(self):
         energy = ("E_Grid", "EOutInv", "EArray", "IL_Imax", "IL_Pmax", "EGrdLim", "ShdElec",
                   "EACOhmL", "EMVTrfL", "EHVTrfL", "EMVOhmL", "EHVOhmL",
-                  "E_User", "EFrGrid", "EDirUse", "EBatCh", "EBatDis", "CL_Chrg", "CL_InvB")
+                  "E_User", "EFrGrid", "EDirUse", "E_Miss", "EBatCh", "EBatDis", "CL_Chrg", "CL_InvB")
         irradiance = ("GlobInc", "GlobShd", "GlobSlg", "SlgLoss", "GlobBak", "GlobHrz")
         units = {**dict.fromkeys(energy, "kWh"), **dict.fromkeys(irradiance, "W/m2"),
                  "WindVel": "m/s", "T_Amb": "degC", "PhiAng": "deg", "PlTilt": "deg", "SOC_End": "frac"}

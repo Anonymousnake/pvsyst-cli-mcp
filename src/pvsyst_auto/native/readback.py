@@ -17,7 +17,7 @@ from .variant import lines, saved_model, site_offset, value
 _ENERGY_VARIABLES = frozenset((
     "E_Grid", "EOutInv", "EArray", "IL_Imax", "IL_Pmax", "EGrdLim", "ShdElec",
     "EACOhmL", "EMVTrfL", "EHVTrfL", "EMVOhmL", "EHVOhmL",
-    "E_User", "EFrGrid", "EDirUse", "EBatCh", "EBatDis", "CL_Chrg", "CL_InvB",
+    "E_User", "EFrGrid", "EDirUse", "E_Miss", "EBatCh", "EBatDis", "CL_Chrg", "CL_InvB",
 ))
 
 

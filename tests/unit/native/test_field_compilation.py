@@ -213,7 +213,7 @@ class FieldCompilationTests(SurveyCase):
                                    runtime=domain.Runtime("2" * 64, 1), materialization_sha256=compiled.materialization_sha256)
         self.assertEqual(saved_model(plan, inputs).topology, model.spec.wiring.topology)
         self.assertEqual(inputs["Battery.BTR"], data)
-        self.assertIn(b"viSOC_End,viCL_Chrg,viCL_InvB,viE_User,viEFrGrid,viEDirUse", inputs["Field.SFI"])
+        self.assertIn(b"viSOC_End,viCL_Chrg,viCL_InvB,viE_User,viEFrGrid,viEDirUse,viE_Miss,", inputs["Field.SFI"])
         rows = lines(inputs["Field.VC0"])
         self.assertEqual(rows.count("PowerSharingInverterId=1"), 2)
         self.assertIn("Day_3112=" + "+w4" * 24, single(rows, "pvLoad"))

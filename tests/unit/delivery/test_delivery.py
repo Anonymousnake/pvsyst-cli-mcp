@@ -47,24 +47,33 @@ class ReportTests(unittest.TestCase):
         self.assertNotIn("有效发电量", plain)
         self.assertNotIn("储能与光储平衡", plain)
         self.assertNotIn("(BOM)", plain)
-        values = dict(EOutInv=10, E_User=8, EFrGrid=2, EDirUse=4, EBatCh=0, EBatDis=2.2, CL_Chrg=0.3, CL_InvB=0.2)
-        values.update(E_Grid=3, EACOhmL=1)
-        series = tuple(domain.IntervalSeries(k, "kWh", (0,), (v,)) for k, v in values.items())
         model = SimpleNamespace(spec=SimpleNamespace(ledger=SimpleNamespace(facts=())))
         execution = SimpleNamespace(model=model, output=SimpleNamespace(start_utc=0, cadence_seconds=3600))
-        receipt = SimpleNamespace(execution=execution, readback=SimpleNamespace(series=series))
-        observed = _observations(receipt, 10)
-        self.assertEqual(observed["useful_yield_kwh"], 9)
-        self.assertEqual((observed["self_consumption_ratio"], observed["autarky_ratio"]), (0.6, 0.75))
-        self.assertEqual((observed["ac_energy_balance_kwh"], observed["ac_energy_balance_ok"]), (None, True))
+
+        def observe(grid, direct, missed):
+            values = dict(E_Grid=grid, EDirUse=direct, E_Miss=missed, E_User=8, EFrGrid=2, GlobInc=1000,
+                          EBatCh=2, EBatDis=2.25, CL_Chrg=0.3, CL_InvB=0.25, EOutInv=10, EACOhmL=1)
+            series = tuple(domain.IntervalSeries(k, domain.VARIABLE_UNITS[k], (0,), (v,)) for k, v in values.items())
+            receipt = SimpleNamespace(execution=execution, readback=SimpleNamespace(series=series))
+            return _observations(receipt, 10)
+
+        weak = observe(2, 5, 1)
+        metrics = ("useful_yield_kwh", "pr", "autarky_ratio", "self_consumption_ratio",
+                   "unmet_load_kwh", "unmet_load_ratio")
+        for observed, expected in ((observe(0, 4, 0), (6, 0.6, 0.75, 1, 0, 0)),
+                                   (observe(3, 7, 0), (9, 0.9, 0.75, 2 / 3, 0, 0)),
+                                   (weak, (7, 0.7, 0.625, 5 / 7, 1, 0.125))):
+            self.assertEqual(tuple(observed[k] for k in metrics), expected)
+        self.assertEqual((weak["ac_energy_balance_kwh"], weak["ac_energy_balance_ok"]), (None, True))
         case = dict(energy_kwh=50, power_kw=25, strategy="tou_peak_shaving", economics=dict(incremental_npv=0),
                     energy_accounting=dict(charged_kwh=45, discharged_kwh=40))
-        rows = (dict(self.runs[0], diagnostics=observed, bom=dict(module_count=123)),
+        rows = (dict(self.runs[0], diagnostics=weak, bom=dict(module_count=123)),
                 dict(name="西区", bess=dict(mode="sweep", candidates=[case])))
         report = render_report(build_views(runs=rows))
-        for label in ("| 净上网电量 (kWh) | 3 | — |", "| 有效发电量 (kWh) | 9 | — |",
-                      "## 储能与光储平衡", "0.3 | 0.2 | 60.00% | 75.00%", "储能初筛参考（非 PVsyst 原生校验推荐）",
-                      "储能初筛 1", "| 容量 (kWh) | 功率 (kW) | 策略 | 充电 (kWh) | 放电 (kWh) | 增量 NPV |",
+        for label in ("| 净上网电量 (kWh) | 2 | — |", "| 有效发电量 (kWh) | 7 | — |",
+                      "## 储能与光储平衡", "缺供电量 | 缺供比例", "0.3 | 0.25 | 71.43% | 62.50% | 1 | 12.50%",
+                      "储能初筛参考（非 PVsyst 原生校验推荐）", "储能初筛 1",
+                      "| 容量 (kWh) | 功率 (kW) | 策略 | 充电 (kWh) | 放电 (kWh) | 增量 NPV |",
                       "| 50 | 25 | 分时削峰 | 45 | 40 | 0 |", "## 电气设备与线缆清单 (BOM)", "123"):
             self.assertIn(label, report)
 

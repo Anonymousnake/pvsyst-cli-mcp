@@ -458,7 +458,7 @@ def _project_model(assets, record, topology, devices):
     if any(row.endswith("=pvGridStorage") for row in rows):
         required += ("EBatCh", "EBatDis", "SOC_End", "CL_Chrg", "CL_InvB")
     if any(row.endswith("=pvLoad") for row in rows):
-        required += ("E_User", "EFrGrid", "EDirUse")
+        required += ("E_User", "EFrGrid", "EDirUse", "E_Miss")
     return domain.ModelPlan(spec, devices, losses, required, findings, clear)
 
 
