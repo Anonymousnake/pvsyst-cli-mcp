@@ -10,16 +10,19 @@ from pvsyst_auto import bootstrap
 from pvsyst_auto import domain
 from pvsyst_auto.domain import (ACLossTarget, Dependency, Inverter, NativeComponentSnapshot, NativeField,
                                 OutputContract, StringAssignment, Topology)
+from pvsyst_auto.intake import Station
 from pvsyst_auto.modeling.effects import _ac_power, _equivalent_cable, _stc_power
 from pvsyst_auto.native import materialize
 from pvsyst_auto.native.cli import Simulation
-from pvsyst_auto.native.engine import _check_power
+from pvsyst_auto.native.engine import NativeFiles, _check_power
 from pvsyst_auto.native.materialize import guard_path, materialization_digest, read_regular, relative
 from pvsyst_auto.native.effects import main_fields, project_albedo, verify_effects, wrap_transformers
 from pvsyst_auto.native.outputs import emit_sfi, validate_readback
 from pvsyst_auto.native.readback import intervals
 from pvsyst_auto.native.receipt import Launch, journal
 from pvsyst_auto.native.windows import _check_exit, profile_queue, protect_profile
+from tests.support.native_fixtures import detailed_field
+from tests.support.offline_engine import OfflineEngine
 
 
 class ExportContractTests(unittest.TestCase):
@@ -69,7 +72,7 @@ class ExportContractTests(unittest.TestCase):
         variant = (b"PVObject_UserNeeds=pvLoad\n  HourlyLoad=THourlyParams\n    PathName=UserHourlyParams\n"
                    b"    FileName=Load.csv\n  End of THourlyParams\nEnd of PVObject pvLoad\n"
                    b"BatteryFile=Battery.BTR\nFileName=External.csv")
-        self.assertEqual(materialize._references(variant, "variant"), {"battery.btr", "external.csv"})
+        self.assertEqual(materialize._references(variant, "variant").keys(), {"battery.btr", "external.csv"})
 
     def test_storage_production_with_only_grid_imports(self):
         spec = SimpleNamespace(intent=SimpleNamespace(export_limit_kw=None))
@@ -174,6 +177,61 @@ class ExportContractTests(unittest.TestCase):
         contract = replace(self.contract, calendar="no_leap", start_utc=1709164800)
         with self.assertRaisesRegex(ValueError, "calendar mismatch"):
             self.parse(self.csv.replace(b"01/01/25", b"29/02/24"), contract=contract)
+
+
+class ImportedProjectTests(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        station = Station("Harbor Mill", 51.7, -2.2, 19, 0)
+        weather = SimpleNamespace(timestamps_utc=range(1735689600, 1767225600, 3600), cadence_seconds=3600, wind_m_s=None)
+        met, sit = OfflineEngine(self.root).convert(station, weather)
+        model, fields, parts = detailed_field(met, "mixed")
+        compiled = NativeFiles.compile(model, fields, (), station, weather, met, sit, components=parts)
+        for name, data in compiled.inputs:
+            (self.root / name).write_bytes(data)
+        self.variant = self.root / "Field.VC0"
+        self.storage = self.variant.read_bytes().replace(
+            b"End of PVObject pvSystem", b"BatteryFile=Battery.BTR\r\nEnd of PVObject pvSystem\r\n"
+            b"PVObject_UserNeeds=pvLoad\r\nEnd of PVObject pvLoad\r\n"
+            b"PVObject_GridStorage=pvGridStorage\r\nEnd of PVObject pvGridStorage")
+
+    def project(self):
+        model, compiled, record = NativeFiles.project(self.root, "Field", "VC0", None)
+        plan = domain.NativeExecutionPlan(model, compiled.dependencies, compiled.materialization_sha256,
+                                          domain.Runtime("2" * 64, 1), compiled.output)
+        inputs = dict(compiled.inputs)
+        NativeFiles.validate_project(plan, inputs)
+        return plan, inputs, record
+
+    def test_import_storage_and_load(self):
+        self.variant.write_bytes(self.storage)
+        data = b"PVObject_=pvBattery\nModel=Cell\nEnd of PVObject pvBattery"
+        materialize.write_input(self.root, Dependency("BTR", "Battery.BTR", materialize.digest(data), True), data)
+        plan, inputs, record = self.project()
+        dep = materialize.one(plan, "BTR")
+        cell, = (item for item in plan.model.spec.equipment if item.kind == "battery")
+        self.assertEqual((dep.name, cell.model, cell.sha256), ("Battery.BTR", "Cell", dep.sha256))
+        self.assertIn(b"viEBatCh,viEBatDis,viSOC_End,viCL_Chrg,viCL_InvB,viE_User,viEFrGrid,viEDirUse", inputs["Export.SFI"])
+        self.assertIn("ACWireLength=0", " ".join(record["unverified_items"]))
+
+    def test_import_pv_only(self):
+        plan, _, _ = self.project()
+        self.assertFalse(materialize.many(plan, "BTR"))
+        self.assertEqual(plan.output.required_variables, ("E_Grid", "EOutInv", "EArray", "IL_Imax", "IL_Pmax", "GlobInc"))
+
+    def test_missing_imported_battery(self):
+        plan, inputs, _ = self.project()
+        self.variant.write_bytes(self.storage)
+        ref = r"Battery\.BTR referenced by Field\.VC0 \((?:pvSystem\.)?BatteryFile\).*ComposPV/Batteries"
+        with self.assertRaisesRegex(ValueError, "missing native file " + ref):
+            NativeFiles.project(self.root, "Field", "VC0", None)
+        inputs["Field.VC0"] = self.storage
+        deps = tuple(replace(d, sha256=materialize.digest(inputs[d.name])) for d in plan.dependencies)
+        plan = replace(plan, dependencies=deps, materialization_sha256=materialization_digest(deps))
+        with self.assertRaisesRegex(ValueError, "unbound transitive dependency: " + ref):
+            materialize.check_inventory(plan, inputs)
 
 
 class WorkspaceTests(unittest.TestCase):
