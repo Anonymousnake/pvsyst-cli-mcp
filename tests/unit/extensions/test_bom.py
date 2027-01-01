@@ -4,9 +4,10 @@ from collections import UserString
 from dataclasses import FrozenInstanceError, replace
 import math
 import unittest
+from unittest.mock import patch
 
 from pvsyst_auto import domain
-from pvsyst_auto.extensions.bom import CableRun, ElectricalBom, RouteSegment
+from pvsyst_auto.extensions.bom import CableRun, ElectricalBom, RouteSegment, summarize_bom
 
 
 class ElectricalBomTests(unittest.TestCase):
@@ -75,6 +76,19 @@ class ElectricalBomTests(unittest.TestCase):
         self.assertTrue(bom.holds.prohibits("launch"))
         changed = replace(self.plan, losses=(domain.Loss("dc_wiring", 0.02),))
         self.assertNotEqual(bom.model_id, ElectricalBom(changed).model_id)
+
+    def test_summary_decodes_routes_and_keeps_partial_lengths(self):
+        route = dict(kind="ac", source_id="east", target_id="panel", start_m=[0, 0, 0], end_m=[3, 0, 4])
+        segment = RouteSegment("ac", "east", "panel", (0, 0, 0), (3, 0, 4))
+        run = CableRun(segment, (segment.start_m, segment.end_m), 5.0)
+        with patch("pvsyst_auto.extensions.bom._route", return_value=(run,)) as router:
+            summary = summarize_bom(self.plan, routes=[route])
+        router.assert_called_once_with((segment,), None)
+        self.assertEqual(summary["cable_runs"][0]["points_m"], [[0, 0, 0], [3, 0, 4]])
+        self.assertEqual((summary["routed_by_kind"]["ac"], summary["ac_cable_m"]), (5, None))
+        for bad in ({}, dict(route, end_m=[0, 0]), dict(route, row_first="false")):
+            with self.assertRaises(ValueError):
+                summarize_bom(self.plan, routes=[bad])
 
     def test_no_segments_means_unmeasured_not_zero(self):
         bom = ElectricalBom(self.plan)

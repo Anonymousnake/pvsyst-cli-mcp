@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Mapping, Sequence
 from dataclasses import InitVar, dataclass, field
 from itertools import pairwise
 from math import dist, fsum, isclose, isfinite, sqrt, ulp
@@ -247,3 +248,48 @@ class ElectricalBom:
         _check_kind(kind)
         lengths = [run.length_m for run in self.cable_runs if run.segment.kind == kind]
         return fsum(lengths) if lengths else None
+
+
+def _segment(item: Mapping[str, object]) -> RouteSegment:
+    required = {"kind", "source_id", "target_id", "start_m", "end_m"}
+    if not isinstance(item, Mapping) or not required <= item.keys() <= required | {"row_first"}:
+        raise ValueError("expected route kind, source_id, target_id, start_m, end_m and optional row_first")
+    if not all(isinstance(item[key], (list, tuple)) for key in ("start_m", "end_m")):
+        raise ValueError("route endpoints must be XYZ arrays in metres")
+    return RouteSegment(item["kind"], item["source_id"], item["target_id"],
+                        tuple(item["start_m"]), tuple(item["end_m"]), item.get("row_first", True))
+
+
+def summarize_bom(model: ModelPlan, *, routes: Sequence[Mapping[str, object]] | None = None) -> dict[str, object]:
+    """Count installed equipment and report only the cable circuits supplied for routing."""
+    if routes is None:
+        routes = ()
+    if not isinstance(routes, Sequence) or isinstance(routes, (str, bytes, bytearray)):
+        raise ValueError("expected a sequence of cable routes")
+    bom = ElectricalBom(model, tuple(_segment(item) for item in routes))
+    risks = ["线缆按单程曼哈顿路径计量，未计预留长度和导体倍数。"]
+    if bom.missing_string_ids:
+        risks.append(f"还有 {len(bom.missing_string_ids)} 个组串缺少直流侧布线路径。")
+    if bom.missing_home_run_ids:
+        risks.append(f"还有 {len(bom.missing_home_run_ids)} 条汇流箱出线缺少直流侧布线路径。")
+    if bom.missing_ac_inverter_ids:
+        risks.append(f"还有 {len(bom.missing_ac_inverter_ids)} 台逆变器缺少交流侧布线路径。")
+    return dict(
+        model_id=bom.model_id,
+        modules_by_model=[dict(model=m, count=c) for m, c in bom.modules_by_model],
+        module_count=bom.module_count,
+        inverters_by_model=[dict(model=m, count=c) for m, c in bom.inverters_by_model],
+        inverter_count=bom.inverter_count, string_count=bom.string_count,
+        dc_cable_m=bom.dc_cable_m, ac_cable_m=bom.ac_cable_m,
+        routed_by_kind={kind: bom.routed_m(kind) for kind in get_args(RouteKind)},
+        cable_runs=[dict(kind=run.segment.kind, source_id=run.segment.source_id,
+                         target_id=run.segment.target_id, length_m=run.length_m,
+                         points_m=[list(point) for point in run.points_m]) for run in bom.cable_runs],
+        missing_string_ids=list(bom.missing_string_ids),
+        missing_home_run_ids=list(bom.missing_home_run_ids),
+        missing_ac_inverter_ids=list(bom.missing_ac_inverter_ids),
+        unverified_items=risks,
+    )
+
+
+__all__ = ("Point", "RouteKind", "RouteSegment", "CableRun", "ElectricalBom", "summarize_bom")

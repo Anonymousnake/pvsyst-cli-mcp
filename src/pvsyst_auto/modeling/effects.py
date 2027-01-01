@@ -260,9 +260,35 @@ def resolve_effects(design, *, components, topology, inverters) -> domain.Resolv
     return domain.ResolvedEffects(losses, tuple(cables), tuple(transformers))
 
 
+def _loss_variables(effects):
+    variables = []
+    losses = getattr(effects, "losses", None)
+    if losses and losses.soiling is not None:
+        variables.extend(("GlobSlg", "SlgLoss"))
+    if effects:
+        if effects.cables:
+            variables.append("EACOhmL")
+        for transformer in effects.transformers:
+            variables.append("EMVTrfL" if transformer.stage == "mv" else "EHVTrfL")
+        if losses and losses.transformers:
+            if losses.transformers.mv.cable:
+                variables.append("EMVOhmL")
+            if losses.transformers.hv and losses.transformers.hv.cable:
+                variables.append("EHVOhmL")
+    return variables
+
+
+def _storage_variables(storage):
+    if storage is None:
+        return ()
+    battery = ("EBatCh", "EBatDis", "SOC_End", "CL_Chrg", "CL_InvB")
+    return battery + (("E_User", "EFrGrid", "EDirUse") if storage.has_load else ())
+
+
 def required_variables(plant, *, mapped_wind, export_limit_kw) -> tuple[domain.Variable, ...]:
+    storage = getattr(plant, "storage", None)
     variables = ["E_Grid", "EOutInv", "EArray", "IL_Imax", "IL_Pmax", "GlobInc"]
-    if export_limit_kw is not None:
+    if export_limit_kw is not None or getattr(storage, "grid_limit_kw", None) is not None:
         variables.append("EGrdLim")
     if mapped_wind:
         variables.append("WindVel")
@@ -277,18 +303,6 @@ def required_variables(plant, *, mapped_wind, export_limit_kw) -> tuple[domain.V
         variables.extend(("PhiAng", "PlTilt"))
     if getattr(plant, "bifacial", ()):
         variables.append("GlobBak")
-    effects = getattr(plant, "effects", None)
-    losses = getattr(effects, "losses", None)
-    if losses and losses.soiling is not None:
-        variables.extend(("GlobSlg", "SlgLoss"))
-    if effects:
-        if effects.cables:
-            variables.append("EACOhmL")
-        for transformer in effects.transformers:
-            variables.append("EMVTrfL" if transformer.stage == "mv" else "EHVTrfL")
-        if losses and losses.transformers:
-            if losses.transformers.mv.cable:
-                variables.append("EMVOhmL")
-            if losses.transformers.hv and losses.transformers.hv.cable:
-                variables.append("EHVOhmL")
+    variables.extend(_loss_variables(getattr(plant, "effects", None)))
+    variables.extend(_storage_variables(storage))
     return tuple(dict.fromkeys(variables))

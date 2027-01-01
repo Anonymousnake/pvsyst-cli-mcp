@@ -1,11 +1,12 @@
 """Pure unit coverage for the quarantined BESS wrapper."""
 
 from dataclasses import FrozenInstanceError
+from types import SimpleNamespace
 from unittest.mock import patch
 import unittest
 
 from pvsyst_auto import domain
-from pvsyst_auto.bootstrap import OfflineProvider, build_service, maintenance_extension
+from pvsyst_auto.bootstrap import OfflineProvider, build_operations, build_service, maintenance_extension
 from pvsyst_auto.extensions import BessInputs as PublicInputs, ElectricalBom
 from pvsyst_auto.extensions import bess
 
@@ -69,6 +70,66 @@ class BessUnitTests(unittest.TestCase):
         self.assertEqual(result.energy, (2.0,))
         self.assertEqual(native.call_count, 1)
 
+    def _receipt(self):
+        stamps = (167400, 169200)
+        values = {"E_Grid": (3, 0), "EOutInv": (3.5, 0), "IL_Pmax": (0.5, 0)}
+        series = tuple(domain.IntervalSeries(k, "kWh", stamps, v) for k, v in values.items())
+        offset = SimpleNamespace(field="utc_offset_minutes", normalized=60, applicability="site",
+                                 fact_id="tz", source_id="site", revision="1", model_column="site", context="site")
+        ledger = SimpleNamespace(facts=(offset,), resolved_ids=("tz",), scope="site")
+        output = SimpleNamespace(cadence_seconds=1800, calendar="gregorian")
+        model = SimpleNamespace(spec=SimpleNamespace(ledger=ledger))
+        receipt = object.__new__(domain.NativeReceipt)
+        object.__setattr__(receipt, "execution", SimpleNamespace(output=output, model=model))
+        object.__setattr__(receipt, "readback", SimpleNamespace(series=series))
+        return receipt
+
+    def test_local_tou_and_incremental_cashflow(self):
+        receipt = self._receipt()
+        load = domain.LoadSeries("a" * 64, receipt.readback.series[0].timestamps_utc, 1800, (2, 8))
+        peak = domain.TariffPeriodSpec(day_type="weekend", end_hour=1, import_rate=2)
+        pricing = domain.PricingSpec(export_rate=0.2, import_rate=1, periods=(peak,), demand_rate_per_kw=3,
+                                     capex=10, annual_opex=0, discount_rate=0, study_years=1)
+        spec = dict(bess_kwh=4, pcs_kw=3, cost_per_kwh=1, cost_per_kw=2)
+        raw = ([0.5, 3, 2.5, 1.5, 1, 1.1, 1.5, 0, 1.1], [0, 6] + [0] * 11)
+        with patch.object(bess, "_tou_kernel", return_value=raw) as kernel:
+            row = bess.evaluate_bess(receipt, spec, pricing=pricing, load=load)
+        args = kernel.call_args.args
+        self.assertEqual(args[:6], (0.5, (19700102, 19700103), (0, 1), (1, 1), (23, 0), (6, 0)))
+        self.assertEqual((args[21][71:73], args[22][1], row["monthly_peaks_kw"]), (bytes([1, 2]), 8, raw[1][1:]))
+        self.assertEqual(row["energy_accounting"]["equivalent_full_cycles"], 0.25)
+        self.assertEqual({p["kind"] for p in row["provenance"]}, {"system_default", "user_assumption"})
+        money = row["economics"]
+        self.assertEqual((money["year1_revenue"], money["npv"], money["incremental_npv"]), (9.1, -11.05, -2.45))
+        self.assertEqual((money["irr_pct"], money["lcoe"]), (-55.25, 8.06))
+
+    def test_dc_delta_excludes_ac_losses_and_preserves_zero_limit(self):
+        receipt = self._receipt()
+        spec = dict(coupling="dc", energy_kwh=0, power_kw=0)
+        raw = ([3.5] + [0] * 10, [0] * 13)
+        with patch.object(bess, "_dc_kernel", return_value=raw) as kernel:
+            row = bess.evaluate_bess(receipt, spec, pricing=domain.PricingSpec(export_rate=1))
+            kernel.return_value = ([0] * 11, [0] * 13)
+            zero = bess.evaluate_bess(receipt, dict(spec, ac_limit_kw=0.0))
+        money = row["economics"]
+        self.assertEqual((money["year1_revenue"], money["incremental_year1_revenue"]), (3, 0))
+        limit = next(p for p in zero["provenance"] if p["parameter"] == "bess.ac_limit_kw")
+        self.assertEqual((kernel.call_args.args[18], limit["kind"]), (0.0, "user_assumption"))
+
+    def test_dc_accounting_and_ordered_screening(self):
+        receipt = self._receipt()
+        case = dict(energy_kwh=5, power_kw=3)
+        with patch.object(bess, "_dc_kernel", return_value=(list(range(11)), [0] * 13)) as kernel:
+            result = bess.evaluate_bess(receipt, dict(case, coupling="dc"))
+        self.assertEqual(kernel.call_args.args[5:8], ((7, 0), (1, 0), (0, 0)))
+        energy = result["energy_accounting"]
+        self.assertEqual((energy["clipping_recovered_kwh"], energy["baseline_clipped_kwh"], energy["grid_charge_kwh"]),
+                         (7, 8, 9))
+        with patch.object(bess, "_sweep_kernel", return_value=[(list(range(9)), [0] * 13)] * 2):
+            sweep = bess.evaluate_bess(receipt, dict(candidates=[case, dict(case, energy_kwh=1)]))
+        self.assertEqual([row["energy_kwh"] for row in sweep["candidates"]], [5, 1])
+        self.assertEqual((sweep["screening"], sweep["verified"], sweep["selected_id"]), (True, False, None))
+
     def test_settlement_facade_delegates_to_authoritative_engine(self):
         receipt = object.__new__(domain.NativeReceipt)
         schedule = object.__new__(bess.TariffSchedule)
@@ -85,6 +146,7 @@ class ExtensionCompositionTests(unittest.TestCase):
         self.assertIs(maintenance_extension("bom").ElectricalBom, ElectricalBom)
         provider = OfflineProvider()
         self.assertFalse(build_service(provider).extensions)
+        self.assertEqual(set(build_operations(provider=provider).service.extensions), {"bess", "bom"})
         enabled = build_service(provider, extensions=("bess", "bom"))
         self.assertEqual(set(enabled.extensions), {"bess", "bom"})
         with self.assertRaises(TypeError):

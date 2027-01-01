@@ -85,7 +85,8 @@ def build_operations(*, root=None, provider=None):
     from .surface.operations import StudyOperations
 
     workspace = Path(root or os.environ.get("PVSYST_WORKSPACE", ".")).resolve(strict=True)
-    service = build_service(provider if provider is not None else _provider(workspace))
+    service = build_service(provider if provider is not None else _provider(workspace),
+                            extensions=("bess", "bom"))
     return StudyOperations(service, workspace)
 
 

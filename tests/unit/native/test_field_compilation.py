@@ -9,13 +9,13 @@ from types import SimpleNamespace
 
 from pvsyst_auto import domain
 from pvsyst_auto.intake import Station
-from pvsyst_auto.modeling import placement, solve
+from pvsyst_auto.modeling import expand_wiring, placement, solve
 from pvsyst_auto.native.compiler import compile_field, verify_scene
 from pvsyst_auto.native.conversion import _label_site, _validate_site
 from pvsyst_auto.native.engine import NativeFiles
 from pvsyst_auto.native.materialize import check_inventory
 from pvsyst_auto.native.session import NativeWorkspaceSession, compile_native_plan
-from pvsyst_auto.native.variant import blocks, lines, own_fields, saved_model, single, site_identifier, value
+from pvsyst_auto.native.variant import _check_system, blocks, lines, own_fields, saved_model, single, site_identifier, value
 from tests.support.electrical import SurveyCase
 from tests.support.native_fixtures import detailed_field
 from tests.support.plant import inverter_sample, panel_sample
@@ -125,6 +125,48 @@ class FieldCompilationTests(SurveyCase):
                 self.assertEqual(len(result.origins), 2)
                 self.assertAlmostEqual(result.origins[0][1] - result.origins[1][1], 6)
                 self.assertNotIn(b"MPPTNode Start;", result.variant)
+
+    def test_shared_arrays_with_embedded_load_and_battery(self):
+        self.inverter = inverter_sample("Grid", roof=True)
+        mount = domain.PlaneMount("Yard", "portrait", 0, 0, "fixed")
+        arrays = tuple(domain.SubarraySpec(key, "Yard", domain.ComponentRef("PAN", "Larch-36"),
+                                           domain.ComponentRef("OND", "Grid"), domain.WiringSpec(12, None, 2),
+                                           inverter_group="G") for key in ("A", "B"))
+        storage = domain.StorageSpec(series_count=8, parallel_count=2, grid_limit_kw=0)
+        features = domain.DesignFeatures((mount,), (), None, None, arrays, domain.PhysicalLossSpec(), storage)
+        site = domain.SiteSpec(self.station.site, 51.7, -2.2, 19, 0, "GB")
+        design = domain.DetailedDesignSpec("wharf", "fixed_ground", site=site, geometry=self.geometry, features=features)
+        ledger = self.prepare(design, weather=self.weather).ledger
+        data = b"Model=Cell\nVNomCell=3.2\nNCellSerie=16\nCapNomC10=100\nIMaxCharge=50\nIMaxDischarge=80"
+        source = domain.Source("input:battery", "1", sha256(data).hexdigest(), "8" * 64)
+        fact = domain.CandidateFact("b", "Model", source.source_id, "1", "equipment", "Cell", "Cell",
+                                    "id", "battery", "declared", "Cell", "battery")
+        ledger = replace(ledger, sources=ledger.sources + (source,), facts=ledger.facts + (fact,),
+                         resolved_ids=ledger.resolved_ids + ("b",))
+        ratings = tuple(domain.NativeField((), *line.split("=")) for line in data.decode().splitlines())
+        parts = self.panel.snapshot, self.inverter.snapshot, domain.NativeComponentSnapshot("BTR", source.sha256, ratings, "Cell")
+        load = domain.LoadSeries("b" * 64, self.weather.timestamps_utc, 3600, (1.,) * 8760)
+        model, fields = solve(design, ledger=ledger, topology=expand_wiring(design, components=parts)[0],
+                              components=parts, weather_digest=sha256(self.met).hexdigest(), mapped_wind=False, load=load)
+        self.assertEqual([a.power_sharing_id for a in model.spec.intent.plant.arrays], [1, 1])
+        assets = (("PAN", "Larch-36", self.panel.data), ("OND", "Grid", self.inverter.data), ("BTR", "Cell", data))
+        compiled = compile_field(model, fields, (), self.station, self.weather, self.met, self.sit, components=assets, load=load)
+        inputs = dict(compiled.inputs)
+        plan = compile_native_plan(model, dependencies=compiled.dependencies, output=compiled.output,
+                                   runtime=domain.Runtime("2" * 64, 1), materialization_sha256=compiled.materialization_sha256)
+        self.assertEqual(saved_model(plan, inputs).topology, model.spec.wiring.topology)
+        self.assertEqual(inputs["Battery.BTR"], data)
+        self.assertIn(b"viSOC_End,viCL_Chrg,viCL_InvB,viE_User,viEFrGrid,viEDirUse", inputs["Field.SFI"])
+        rows = lines(inputs["Field.VC0"])
+        self.assertEqual(rows.count("PowerSharingInverterId=1"), 2)
+        self.assertIn("Day_3112=" + "+w4" * 24, single(rows, "pvLoad"))
+        self.assertIn("Strategy=SelfConsumption", single(rows, "pvGridStorage"))
+        with self.assertRaises(ValueError):
+            _check_system(model.spec.intent, ["Version=8.1.7", "Flags=$00180001"])
+        for old, new in ((b"NBattSerie=8", b"NBattSerie=9"), (b"$00180001", b"$00100001"), (b"PLimGrid=0", b"PLimGrid=5"),
+                         (b"$15000040", b"$05000000"), (b"SOCChDecl=0.95", b"SOCChDecl=0.75")):
+            with self.assertRaises(ValueError):
+                saved_model(plan, {**inputs, "Field.VC0": inputs["Field.VC0"].replace(old, new)})
 
     def test_detailed_field_and_native_inventory(self):
         for wiring in ("dual_mppt", "mixed"):

@@ -30,6 +30,17 @@ _LOSS_UNITS = {
     "soiling_loss_kwh_m2": "kWh/m²",
     "bifacial_rear_kwh_m2": "kWh/m²",
 }
+_STORAGE = {
+    "name": "方案", "load_kwh": "负荷", "grid_import_kwh": "电网购电", "direct_solar_kwh": "光伏直供",
+    "battery_charge_kwh": "电池充电", "battery_discharge_kwh": "电池放电", "charger_loss_kwh": "充电器损耗",
+    "battery_inverter_loss_kwh": "电池逆变器损耗", "self_consumption_ratio": "自用率", "autarky_ratio": "自给率",
+}
+_DISPATCH = {
+    "name": "方案", "coupling": "耦合", "strategy": "策略", "energy_kwh": "容量 (kWh)", "power_kw": "功率 (kW)",
+    "charged_kwh": "充电 (kWh)", "discharged_kwh": "放电 (kWh)", "clipping_recovered_kwh": "回收削峰电量 (kWh)",
+    "equivalent_full_cycles": "等效满循环次数", "currency": "币种", "year1_revenue": "光储首年收益",
+    "incremental_npv": "增量 NPV",
+}
 _CASH = ("revenue", "opex", "net_cashflow", "discounted_cashflow")
 
 
@@ -109,6 +120,76 @@ def _diagnostics(lines, views):
                ([row["name"], *(row[key] for key in _LOSSES)] for row in views["runs"]))
 
 
+def _storage_table(lines, columns, rows):
+    keys = [key for key in columns if any(row.get(key) is not None for row in rows)]
+    values = []
+    for row in rows:
+        item = dict(row)
+        for ratio in ("self_consumption_ratio", "autarky_ratio"):
+            if item.get(ratio) is not None:
+                item[ratio] = f"{item[ratio]:.2%}"
+        values.append([item.get(key) for key in keys])
+    _table(lines, [columns[key] for key in keys], values)
+
+
+def _dispatch_row(name, bess):
+    strategy = {"self_consumption": "自发自用", "tou_peak_shaving": "分时削峰"}.get(bess.get("strategy"))
+    metrics = {**bess.get("energy_accounting", {}), **(bess.get("economics") or {})}
+    return dict(metrics, name=name, coupling=str(bess.get("coupling", "")).upper(), strategy=strategy,
+                energy_kwh=bess.get("energy_kwh"), power_kw=bess.get("power_kw"))
+
+
+def _screening(lines, name, candidates):
+    lines.extend((f"### {_markdown(name)} · 储能初筛 {len(candidates)} 个方案", "",
+                  "储能初筛参考（非 PVsyst 原生校验推荐）", ""))
+    if not candidates:
+        return
+    rows = [_dispatch_row(name, case) for case in candidates]
+    keys = ["energy_kwh", "power_kw", "strategy", "charged_kwh", "discharged_kwh"]
+    if any(row.get("incremental_npv") is not None for row in rows):
+        keys.append("incremental_npv")
+    _table(lines, [_DISPATCH[key] for key in keys], ([row.get(key) for key in keys] for row in rows))
+
+
+def _storage(lines, rows):
+    native = [row for row in rows if row.get("battery_charge_kwh") is not None
+              or row.get("battery_discharge_kwh") is not None]
+    dispatch = [(row["name"], row["bess"]) for row in rows if "bess" in row]
+    if not native and not dispatch:
+        return
+    lines.extend(("## 储能与光储平衡", ""))
+    if native:
+        lines.extend(("PVsyst 原生储能读数（电量单位为 kWh）", ""))
+        _storage_table(lines, _STORAGE, native)
+    singles = [_dispatch_row(name, bess) for name, bess in dispatch if bess.get("mode") != "sweep"]
+    if singles:
+        lines.extend(("基于光伏时序的储能调度估算", ""))
+        _storage_table(lines, _DISPATCH, singles)
+    for name, bess in dispatch:
+        if bess.get("mode") == "sweep":
+            _screening(lines, name, bess.get("candidates") or ())
+
+
+def _equipment(bom, kind, count):
+    models = "、".join(f"{item['model']} × {item['count']}" for item in bom.get(kind, ()))
+    return f"{bom[count]}（{models}）" if models else bom.get(count)
+
+
+def _bom(lines, rows):
+    summaries = [(row["name"], row["bom"]) for row in rows if "bom" in row]
+    if not summaries:
+        return
+    lines.extend(("## 电气设备与线缆清单 (BOM)", "",
+                  "线缆按单程曼哈顿路径计量，未计预留长度及导体倍数。回路未全部布线时，相应总长留空。", ""))
+    _table(lines, ["方案", "组件 (块)", "逆变器 (台)", "组串 (串)", "直流线缆 (m)", "交流线缆 (m)",
+                   "未布线 DC 回路", "未布线 AC 回路"],
+           ([name, _equipment(bom, "modules_by_model", "module_count"),
+             _equipment(bom, "inverters_by_model", "inverter_count"), bom.get("string_count"),
+             bom.get("dc_cable_m"), bom.get("ac_cable_m"),
+             len(bom.get("missing_string_ids", ())) + len(bom.get("missing_home_run_ids", ())),
+             len(bom.get("missing_ac_inverter_ids", ()))] for name, bom in summaries))
+
+
 def _comparison(lines, views):
     comparison = dict(views["comparison"])
     rows = views["runs"]
@@ -153,6 +234,8 @@ def render_report(views: dict[str, object]) -> str:
     if not inputs:
         lines.extend(("未提供分层输入依据。", ""))
     _diagnostics(lines, views)
+    _storage(lines, views["runs"])
+    _bom(lines, views["runs"])
     _, months = _series(views["runs"], "monthly_kwh", ("grid_kwh",))
     if months:
         lines.extend(("## 月度发电量", ""))

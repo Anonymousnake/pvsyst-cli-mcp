@@ -3,12 +3,14 @@
 import csv
 from io import StringIO
 import json
+from types import SimpleNamespace
 import unittest
 
 from pvsyst_auto import domain
 from pvsyst_auto.delivery import build_views, render_csv, render_report
 from pvsyst_auto.delivery.archive import check_sizes
 from pvsyst_auto.delivery.manifest import check_names
+from pvsyst_auto.delivery.views import _observations
 
 
 class ReportTests(unittest.TestCase):
@@ -35,6 +37,29 @@ class ReportTests(unittest.TestCase):
         self.assertLess(report.index("| 工程假设 |"), report.index("| 系统默认 |"))
         self.assertNotIn("a" * 64, report)
         json.dumps(views, allow_nan=False)
+
+    def test_storage_flows_and_optional_inventory(self):
+        plain = render_report(build_views(runs=self.runs))
+        self.assertNotIn("储能与光储平衡", plain)
+        self.assertNotIn("(BOM)", plain)
+        values = dict(EOutInv=10, E_User=8, EFrGrid=2, EDirUse=4, EBatCh=0, EBatDis=1, CL_Chrg=0.3, CL_InvB=0.2)
+        values.update(E_Grid=3, EACOhmL=1)
+        series = tuple(domain.IntervalSeries(k, "kWh", (0,), (v,)) for k, v in values.items())
+        model = SimpleNamespace(spec=SimpleNamespace(ledger=SimpleNamespace(facts=())))
+        execution = SimpleNamespace(model=model, output=SimpleNamespace(start_utc=0, cadence_seconds=3600))
+        receipt = SimpleNamespace(execution=execution, readback=SimpleNamespace(series=series))
+        observed = _observations(receipt, 10)
+        self.assertEqual((observed["self_consumption_ratio"], observed["autarky_ratio"]), (0.6, 0.75))
+        self.assertEqual((observed["ac_energy_balance_kwh"], observed["ac_energy_balance_ok"]), (None, True))
+        case = dict(energy_kwh=50, power_kw=25, strategy="tou_peak_shaving", economics=dict(incremental_npv=0),
+                    energy_accounting=dict(charged_kwh=45, discharged_kwh=40))
+        rows = (dict(self.runs[0], diagnostics=observed, bom=dict(module_count=123)),
+                dict(name="西区", bess=dict(mode="sweep", candidates=[case])))
+        report = render_report(build_views(runs=rows))
+        for label in ("## 储能与光储平衡", "0.3 | 0.2 | 60.00% | 75.00%", "储能初筛参考（非 PVsyst 原生校验推荐）",
+                      "储能初筛 1", "| 容量 (kWh) | 功率 (kW) | 策略 | 充电 (kWh) | 放电 (kWh) | 增量 NPV |",
+                      "| 50 | 25 | 分时削峰 | 45 | 40 | 0 |", "## 电气设备与线缆清单 (BOM)", "123"):
+            self.assertIn(label, report)
 
     def test_horizontal_tables_keep_each_run_and_time_point_distinct(self):
         runs = (dict(self.runs[0], diagnostics=self.diagnostics, economics=self.economics),

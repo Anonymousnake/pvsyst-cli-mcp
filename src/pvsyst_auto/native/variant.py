@@ -14,6 +14,7 @@ from . import effects as native_effects
 from .materialize import digest, native_text, one
 from .circuit import detailed_arrays
 from .scene import orientation_map, verify_detailed_scene
+from .storage import verify_storage_readback
 
 
 def lines(data: bytes) -> list[str]:
@@ -132,9 +133,31 @@ def _check_context(plan, inputs, rows):
                 "native site mismatch")
         if any(line.partition("=")[0].strip() == "NomF" for line in site):
             require(value(site, "NomF").casefold() == site_name, "native site reference mismatch")
-    system = own_fields(single(rows, "pvSystem"))
-    _check_limit(system, plan.model.spec.intent.export_limit_kw)
+    storage = _check_system(plan.model.spec.intent, rows)
+    if storage:
+        _check_battery(plan, inputs, storage)
     return own_fields(project)
+
+
+def _check_battery(plan, inputs, storage):
+    items = [d for d in plan.dependencies if d.role == "BTR" and PurePosixPath(d.name).name == storage.battery_file]
+    expected = next(e for e in plan.model.spec.equipment if e.kind == "battery" and e.model == storage.battery_model)
+    require(len(items) == 1 and items[0].name in inputs and
+            digest(inputs[items[0].name]) == items[0].sha256 == expected.sha256, "unbound or changed storage battery")
+
+
+def _check_system(intent, rows):
+    system = own_fields(single(rows, "pvSystem"))
+    storage = intent.plant.storage if isinstance(intent, DetailedIntent) else None
+    limit = intent.export_limit_kw
+    if storage:
+        require(value(system, "SystemType") == "Grid", "expected grid storage")
+        header = rows[:next((i for i, row in enumerate(rows) if row.startswith("PVObject_")), len(rows))]
+        verify_storage_readback(storage, rows, system, _flags(header))
+        if storage.grid_limit_kw is not None:
+            limit = storage.grid_limit_kw
+    _check_limit(system, limit)
+    return storage
 
 
 def _flags(rows):

@@ -18,25 +18,60 @@ _METRICS = ("dc_kwp", "ac_kw", "grid_kwh", "specific_yield", "pr", "monthly_kwh"
 _FINANCIAL = ("currency", "capex", "annual_opex", "year1_revenue", "year1_net_cashflow", "simple_payback_years",
               "npv", "irr_pct", "lcoe", "cashflows", "defaults", "assumptions", "warnings")
 _AC_CHANNELS = ("EACOhmL", "EMVOhmL", "EMVTrfL", "EHVOhmL", "EHVTrfL")
+_STORAGE = {"E_User": "load_kwh", "EFrGrid": "grid_import_kwh", "EDirUse": "direct_solar_kwh",
+            "EBatCh": "battery_charge_kwh", "EBatDis": "battery_discharge_kwh",
+            "CL_Chrg": "charger_loss_kwh", "CL_InvB": "battery_inverter_loss_kwh"}
+_STORAGE_METRICS = (*_STORAGE.values(), "self_consumption_ratio", "autarky_ratio")
 
 
 def display_text(value):
     return _DIGEST.sub("…", str(value))
 
 
-def _observations(receipt, dc_kwp):
+def _storage_observations(totals):
+    values = {key: totals[channel] for channel, key in _STORAGE.items() if channel in totals}
+    supplied = None
+    if "E_User" in totals and "EFrGrid" in totals:
+        supplied = totals["E_User"] - totals["EFrGrid"]
+        if totals["E_User"] > 0:
+            values["autarky_ratio"] = supplied / totals["E_User"]
+    if supplied is None and "EDirUse" in totals and "EBatDis" in totals:
+        supplied = totals["EDirUse"] + totals["EBatDis"]
+    if supplied is not None and totals.get("EOutInv", 0) > 0:
+        values["self_consumption_ratio"] = supplied / totals["EOutInv"]
+    return values
+
+
+def _monthly(receipt, grid):
     output = receipt.execution.output
-    series = {s.variable: s.samples for s in receipt.readback.series}
-    if "E_Grid" not in series:
-        return {}
     ledger = receipt.execution.model.spec.ledger
     offsets = {f.normalized for f in ledger.facts if f.field == "utc_offset_minutes" and f.fact_id in ledger.resolved_ids}
     offset = next(iter(offsets), 0) if len(offsets) <= 1 else 0
     months = [[] for _ in range(12)]
-    for index, sample in enumerate(series["E_Grid"]):
+    for index, sample in enumerate(grid):
         stamp = output.start_utc + index * output.cadence_seconds + offset * 60
         months[datetime.fromtimestamp(stamp, timezone.utc).month - 1].append(sample)
+    return list(map(fsum, months))
+
+
+def _ac_balance(totals):
+    # Local loads and charging draw inverter output before it reaches the export meter.
+    if "EBatCh" in totals or "E_User" in totals:
+        return None
+    channels = (*_AC_CHANNELS, "EGrdLim")
+    if "EOutInv" in totals and any(key in totals for key in channels):
+        network_loss = sum(totals.get(key, 0) for key in channels)
+        return totals["EOutInv"] - network_loss - totals["E_Grid"]
+    return None
+
+
+def _observations(receipt, dc_kwp):
+    output = receipt.execution.output
+    series = {s.variable: s.samples for s in receipt.readback.series}
     totals = {key: fsum(samples) for key, samples in series.items()}
+    storage = _storage_observations(totals)
+    if "E_Grid" not in series:
+        return storage
     specific = totals["E_Grid"] / dc_kwp if dc_kwp else None
     solar = totals.get("GlobInc", 0) * output.cadence_seconds / 3600000
     loss = None
@@ -44,14 +79,10 @@ def _observations(receipt, dc_kwp):
         loss = totals["EArray"] - totals["EOutInv"]
     incident = totals.get("GlobInc")
     shaded = totals.get("GlobShd")
-    balance = None
-    if ("EOutInv" in totals and "E_Grid" in totals
-            and any(key in totals for key in (*_AC_CHANNELS, "EGrdLim"))):
-        network_loss = sum(totals.get(key, 0) for key in
-                           (*_AC_CHANNELS, "EGrdLim"))
-        balance = totals["EOutInv"] - network_loss - totals["E_Grid"]
+    balance = _ac_balance(totals)
     tolerance = max(0.05, 0.0005 * len(series["E_Grid"]))
-    return dict(grid_kwh=totals["E_Grid"], monthly_kwh=list(map(fsum, months)), specific_yield=specific,
+    return dict(storage, grid_kwh=totals["E_Grid"], monthly_kwh=_monthly(receipt, series["E_Grid"]),
+                specific_yield=specific,
                 pr=specific / solar if specific is not None and solar > 0 else None,
                 clipping_kwh=totals.get("IL_Pmax"), current_limit_kwh=totals.get("IL_Imax"),
                 curtailment_kwh=totals.get("EGrdLim"), inverter_loss_kwh=loss,
@@ -112,6 +143,12 @@ def _metrics(source, key, single):
     return source if single else {}
 
 
+def _optional_fields(run, observed):
+    values = {key: observed[key] for key in _STORAGE_METRICS if key in observed}
+    values.update({key: run[key] for key in ("bess", "bom") if isinstance(run.get(key), dict)})
+    return values
+
+
 def _row(run, index, single, economics, diagnostics):
     key = str(run.get("candidate_id") or run.get("run_id") or run.get("name") or f"方案 {index}")
     observed = {**_metrics(diagnostics, key, single), **(run.get("diagnostics") or {}), **run}
@@ -122,6 +159,7 @@ def _row(run, index, single, economics, diagnostics):
                amount_minor=run.get("amount_minor"), incremental_npv_minor=run.get("incremental_npv_minor"))
     row.update({field: observed.get(field) for field in _METRICS})
     row.update({field: financial.get(field) for field in _FINANCIAL})
+    row.update(_optional_fields(run, observed))
     row["warnings"] = notices
     if row["specific_yield"] is None and row["dc_kwp"] and row["grid_kwh"] is not None:
         row["specific_yield"] = row["grid_kwh"] / row["dc_kwp"]
