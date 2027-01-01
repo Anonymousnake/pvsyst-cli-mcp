@@ -39,7 +39,7 @@ def _check_power(plan, inputs, observed):
     grid = channels["E_Grid"]
     output = channels["EOutInv"]
     production = max(channels["EArray"]) if plan.model.spec.intent.export_limit_kw == 0 else max(grid)
-    if ("EBatCh" in channels or "E_User" in channels) and max(grid) == 0:
+    if ("EBatCh" in channels or "E_User" in channels) and max(grid) <= 0:
         production = max(max(channels["EArray"]), max(output))
     require(limit > 0 and production > 0, "inconsistent_results: missing positive production")
     discharge = channels.get("EBatDis", repeat(0, len(grid)))
@@ -451,6 +451,7 @@ class WindowsEngine:
 
     def pdf_report(self, receipt: NativeReceipt, *, replay: bool = False) -> bytes | None:
         path = self._run_root(receipt, replay) / PDF_REPORT
+        guard_path(path, within=self.workspace)
         if not path.exists():
             return None
         data = read_regular(path, within=self.workspace)

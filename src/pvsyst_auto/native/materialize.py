@@ -1,6 +1,6 @@
 """Closed native inventory, including the exact bytes needed for isolated replay."""
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from hashlib import sha256
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -25,7 +25,9 @@ EXTRA_FOLDERS = (
 )
 RESULT = "UserHourly/Intervals.csv"
 PDF_REPORT = "UserReports/Report.pdf"
-_EMPTY_FAVORITES = {"ComposPV/PVmodules/PVModule.Fav", "ComposPV/Inverters/Inverter.Fav"}
+_EMPTY_FAVORITES = {
+    "ComposPV/PVmodules/PVModule.Fav", "ComposPV/Inverters/Inverter.Fav", "ComposPV/Batteries/Battery.Fav",
+}
 _REFERENCE = re.compile(r"\.(?:pan|ond|sit|met|shd|sfi|prj|v[c-z][a-z0-9]|hor|btr|rvt|csv|pvc2?|dat|txt)$", re.I)
 _AUXILIARY = {".hor", ".btr", ".rvt", ".csv", ".pvc", ".pvc2", ".dat", ".txt"}
 
@@ -89,6 +91,26 @@ def _file_field(key: str) -> bool:
             or key in ("nomf", "pvmodule", "ginverter", "batteryfile"))
 
 
+def _reference_fields(data: bytes, role: str) -> Iterator[tuple[str, str]]:
+    hourly_load = False
+    for line in native_text(data).splitlines():
+        key, sep, raw = line.partition("=")
+        key = key.strip().casefold()
+        if not sep:
+            if key == "end of thourlyparams":
+                hourly_load = False
+            continue
+        value = raw.strip()
+        if key == "hourlyload" and value.casefold() == "thourlyparams" and role in ("variant", "parent_variant"):
+            require(not hourly_load, "nested hourly load")
+            hourly_load = True
+        # These fields describe the source of the inline daily values.
+        if hourly_load and key in ("filename", "pathname"):
+            continue
+        yield key, value
+    require(not hourly_load, "unterminated hourly load")
+
+
 def _references(data: bytes, role: str) -> set[str]:
     if role == "BTR":
         return set()
@@ -96,16 +118,13 @@ def _references(data: bytes, role: str) -> set[str]:
         data = data.partition(b"End of PVObject pvMeteo")[0]
         require(data.lstrip(b"\xef\xbb\xbf \n\r\t").startswith(b"PVObject_=pvMeteo"), "native MET required")
     names = set()
-    for line in native_text(data).splitlines():
-        key, sep, raw = line.partition("=")
-        key = key.strip().casefold()
+    for key, value in _reference_fields(data, role):
         if role == "MET" and key in ("nomfsource", "nomformat"):
             continue
-        if key == "iamprofile" and raw.strip() == "TCubicProfile":
+        if key == "iamprofile" and value == "TCubicProfile":
             continue
-        if not sep or key in ("comment", "subarrayname", "isfromfile") or role == "SFI" and key == "filenamewr":
+        if key in ("comment", "subarrayname", "isfromfile") or role == "SFI" and key == "filenamewr":
             continue
-        value = raw.strip()
         if value.startswith('"') and value.endswith('"'):
             value = value[1:-1]
         reference = _REFERENCE.search(value)

@@ -13,6 +13,7 @@ from pvsyst_auto.domain import (ACLossTarget, Dependency, Inverter, NativeCompon
 from pvsyst_auto.modeling.effects import _ac_power, _equivalent_cable, _stc_power
 from pvsyst_auto.native import materialize
 from pvsyst_auto.native.cli import Simulation
+from pvsyst_auto.native.engine import _check_power
 from pvsyst_auto.native.materialize import guard_path, materialization_digest, read_regular, relative
 from pvsyst_auto.native.effects import main_fields, project_albedo, verify_effects, wrap_transformers
 from pvsyst_auto.native.outputs import emit_sfi, validate_readback
@@ -64,6 +65,21 @@ class ExportContractTests(unittest.TestCase):
             energy, soc = self.parse(data, contract=contract, sfi=emit_sfi(contract)).series
             self.assertEqual((energy.unit, energy.samples, soc.unit, soc.samples), ("kWh", (2, 1), "frac", (0.29, 0.5)))
 
+    def test_embedded_load_references(self):
+        variant = (b"PVObject_UserNeeds=pvLoad\n  HourlyLoad=THourlyParams\n    PathName=UserHourlyParams\n"
+                   b"    FileName=Load.csv\n  End of THourlyParams\nEnd of PVObject pvLoad\n"
+                   b"BatteryFile=Battery.BTR\nFileName=External.csv")
+        self.assertEqual(materialize._references(variant, "variant"), {"battery.btr", "external.csv"})
+
+    def test_storage_production_with_only_grid_imports(self):
+        spec = SimpleNamespace(intent=SimpleNamespace(export_limit_kw=None))
+        model = SimpleNamespace(spec=spec, inverters=(Inverter("inv", "Grid", 1),))
+        dep = Dependency("OND", "Grid.OND", "a" * 64, True)
+        plan = SimpleNamespace(model=model, output=self.contract, dependencies=(dep,))
+        channels = dict(E_Grid=(-0.2, -0.1), EOutInv=(0, 0), EArray=(0, 2), EBatCh=(0, 2))
+        series = tuple(domain.IntervalSeries(k, "kWh", (0, 3600), v) for k, v in channels.items())
+        _check_power(plan, {dep.name: b"Model=Grid\nPMaxOUT=5"}, SimpleNamespace(series=series))
+
     def test_optional_pdf_and_battery_inventory(self):
         files = (("PRJ", "A.PRJ", b"project"), ("variant", "A.VC0", b"BatteryFile=Cell.BTR"),
                  ("MET", "A.MET", b"PVObject_=pvMeteo"), ("SFI", "A.SFI", emit_sfi(self.contract)),
@@ -87,6 +103,7 @@ class ExportContractTests(unittest.TestCase):
                     sim.pdf_report.write_bytes(data)
                 with self.assertRaisesRegex(ValueError, "invalid or missing official PDF report"):
                     materialize.inventory(sim.workspace, plan, completed=True, expect_pdf=True)
+            (sim.workspace / "ComposPV/Batteries/Battery.Fav").touch()
             sim.pdf_report.write_bytes(b"%PDF-1.4")
             materialize.inventory(sim.workspace, plan, completed=True, expect_pdf=True)
 
