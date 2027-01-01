@@ -70,6 +70,12 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertIsNone(metrics[code])
         self.assertEqual(result.loss_totals, ())
 
+    def test_optional_grid_power_keeps_signed_interval_energy(self):
+        data = self.data.replace(b"kWh", b"kW", 1).replace(b"22:30;0;", b"22:30;-1;")
+        result = diagnose_simulation_csv(data, contract=replace(self.contract, required_variables=("WindVel",)))
+        metrics = {metric.code: metric.value for stage in result.stages for metric in stage.metrics}
+        self.assertEqual((metrics["E_Grid"], metrics["peak_grid"]), (1, 3))
+
     def test_failed_contract_is_not_a_zero_sample(self):
         cases = (
             (b"IL_Imax", b"IL_Vmax", "required_channel_missing"),

@@ -106,7 +106,9 @@ class ReportTests(unittest.TestCase):
         metrics = ("grid_kwh", "useful_yield_kwh", "specific_yield", "pr")
         self.assertEqual([row[key] for key in metrics], [0, 12, 0.4, 0.8])
         files = documents(study, assets={RUN: run})
-        summary, = csv.DictReader(StringIO(files["summary.csv"].decode()))
+        header, cells = csv.reader(StringIO(files["summary.csv"].decode()), strict=True)
+        self.assertEqual(len(header), len(set(header)))
+        summary = dict(zip(header, cells, strict=True))
         self.assertEqual([float(summary[key]) for key in metrics], [row[key] for key in metrics])
         for report in (render_report(views), files["report.md"].decode()):
             self.assertIn("净上网电量 (kWh) | 有效发电量 (kWh)", report)

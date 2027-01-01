@@ -130,7 +130,7 @@ def _optional_scales(units, hours):
             scales[name] = 0.01 if unit == "%" else 1.0
         elif name in ("GlobHrz", "GlobShd", "GlobSlg", "SlgLoss", "GlobBak", "GlobInc"):
             require(unit == "W/m2", f"incompatible_units: {name}")
-        elif name in ("ShdElec", "EGrdLim", "EACOhmL", "EMVTrfL", "EHVTrfL", "EMVOhmL", "EHVOhmL",
+        elif name in ("E_Grid", "ShdElec", "EGrdLim", "EACOhmL", "EMVTrfL", "EHVTrfL", "EMVOhmL", "EHVOhmL",
                       "E_User", "E_Miss", "EFrGrid", "EDirUse", "EBatCh", "EBatDis", "CL_Chrg", "CL_InvB",
                       "EUnused", "IL_Vmax", "IL_Vmin", "IL_Pmin"):
             require(unit in ("kW", "kWh"), f"incompatible_units: {name}")
@@ -395,8 +395,8 @@ def _receipt_stream(receipt, channels):
         if "E_Grid" in values:
             months[datetime.fromtimestamp(stamp, timezone.utc).month - 1].add(values["E_Grid"])
     totals = stream.totals(output)
-    if "E_Grid" in channels:
-        # Match the signed meter sum used for receipt verification exactly.
+    if "E_Grid" in channels and channels["E_Grid"].unit == "kWh":
+        # Match receipt verification exactly only for samples already expressed as energy.
         totals["E_Grid"] = fsum(channels["E_Grid"].samples)
     return stream, totals, months
 
