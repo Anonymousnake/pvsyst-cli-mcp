@@ -136,7 +136,27 @@ def _inverter_nodes(layouts, inverters):
     return nodes, {key: min(group) if len(group) > 1 else -1 for key, group in sharing.items()}
 
 
-def _subarray(identifier, array, sharing, panel, inverter, losses, effects):
+def dc_overrides(arrays, specs):
+    """Resolve logical IDs (including split sections) and native SubArrayId aliases."""
+    if not specs:
+        return {}
+    by_id = {spec.subarray_id: spec for spec in specs}
+    owners = {}
+    overrides = {}
+    for key, array in arrays.items():
+        matches = {array.array_id, str(key)} & by_id.keys()
+        require(len(matches) <= 1, f"conflicting DC resistance overrides for subarray {key}")
+        if matches:
+            name = matches.pop()
+            require(owners.setdefault(name, array.array_id) == array.array_id,
+                    f"ambiguous DC resistance subarray ID: {name}")
+            overrides[key] = by_id[name]
+    unknown = by_id.keys() - owners.keys()
+    require(not unknown, f"unknown DC resistance subarrays: {sorted(unknown)}")
+    return overrides
+
+
+def _subarray(identifier, array, sharing, panel, inverter, losses, effects, override):
     panel_name, iam, vmp, imp = panel
     inverter_name, ports, rating = inverter
     devices = {s.inverter_id for s in array.strings}
@@ -148,8 +168,10 @@ def _subarray(identifier, array, sharing, panel, inverter, losses, effects):
         flags |= 0x40
         second.append(f"  NoOrientation2={array.orientations[1]}")
     fields = native_effects.subarray_fields(effects, array.array_id)
-    dc_loss = losses["dc_wiring"]
-    if dc_loss == 0:
+    dc_loss = override.stc_loss_fraction if override is not None else losses["dc_wiring"]
+    if override is not None:
+        resistance_mohm = override.resistance_mohm
+    elif dc_loss == 0:
         resistance_mohm = Decimal("0")
     else:
         n_mod = array.strings[0].module_count
@@ -192,12 +214,13 @@ def render_circuit(model, panels, inverters, effects):
     wrapped = native_effects.wrap_transformers(effects, nodes)
     main = native_effects.main_fields(effects, flags=_main_flags(effects), flags2="$082A")
     losses = {item.kind: Decimal(str(item.fraction)) for item in model.losses}
+    overrides = dc_overrides(arrays, effects.losses.dc_wiring_mohm)
     devices = {device.inverter_id: device.model for device in model.inverters}
     children = []
     for key, array in sorted(arrays.items()):
         first = array.strings[0]
         children.extend(_subarray(key, array, sharing[key], panels[first.module_model],
-                                  inverters[devices[first.inverter_id]], losses, effects))
+                                  inverters[devices[first.inverter_id]], losses, effects, overrides.get(key)))
     return ("PVObject_PVMainArray=pvMainArray", *_nested(main, 2),
             "  Alpha=0.9", "  UFAverEffic=18.4", "  UseSpectralCorr=False",
             "  PVObject_SystemCircuit=pvCircuit", "    Version=8.1.7", "    Flags=$00", "    PaperOrient=poPortrait",

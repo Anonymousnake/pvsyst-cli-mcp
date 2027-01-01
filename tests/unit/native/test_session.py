@@ -14,7 +14,7 @@ from pvsyst_auto.intake import Station
 from pvsyst_auto.modeling.effects import _ac_power, _equivalent_cable, _stc_power
 from pvsyst_auto.native import materialize
 from pvsyst_auto.native.cli import Simulation
-from pvsyst_auto.native.engine import NativeFiles, _check_power
+from pvsyst_auto.native.engine import NativeFiles, _check_power, patch_variant_wiring
 from pvsyst_auto.native.materialize import guard_path, materialization_digest, read_regular, relative
 from pvsyst_auto.native.effects import main_fields, project_albedo, verify_effects, wrap_transformers
 from pvsyst_auto.native.outputs import emit_sfi, validate_readback
@@ -197,8 +197,8 @@ class ImportedProjectTests(unittest.TestCase):
             b"PVObject_UserNeeds=pvLoad\r\nEnd of PVObject pvLoad\r\n"
             b"PVObject_GridStorage=pvGridStorage\r\nEnd of PVObject pvGridStorage")
 
-    def project(self):
-        model, compiled, record = NativeFiles.project(self.root, "Field", "VC0", None)
+    def project(self, **options):
+        model, compiled, record = NativeFiles.project(self.root, "Field", "VC0", None, **options)
         plan = domain.NativeExecutionPlan(model, compiled.dependencies, compiled.materialization_sha256,
                                           domain.Runtime("2" * 64, 1), compiled.output)
         inputs = dict(compiled.inputs)
@@ -220,6 +220,35 @@ class ImportedProjectTests(unittest.TestCase):
         plan, _, _ = self.project()
         self.assertFalse(materialize.many(plan, "BTR"))
         self.assertEqual(plan.output.required_variables, ("E_Grid", "EOutInv", "EArray", "IL_Imax", "IL_Pmax", "GlobInc"))
+
+    def test_import_routed_wiring(self):
+        original = self.variant.read_bytes()
+        overrides = dict(dc_by_subarray_mohm={1: (12.5, .001), 2: (25, .002), 3: (37.5, .003), 4: (50, .004)},
+                         ac_by_inverter=[(80, "copper", 50, 2), (30, "aluminium", 70, 1),
+                                         (60, "copper", 95, 1), (90, "copper", 120, 3)])
+        plan, inputs, record = self.project(wiring_overrides=overrides)
+        patched = inputs["Field.VC0"]
+        self.assertEqual(self.variant.read_bytes(), original)
+        self.assertEqual(plan.model.losses[0].fraction, .0026)  # Subarray 3 has twice as many modules.
+        self.assertIn(b"viEAcOhmL", inputs["Export.SFI"])
+        self.assertEqual(record["unverified_items"], ["Native project has no additional export limit"])
+        self.assertEqual([r.strip() for r in patched.splitlines() if r.strip().startswith(b"RSCablageCh=")],
+                         [b"RSCablageCh=12.500", b"RSCablageCh=25.000", b"RSCablageCh=37.500", b"RSCablageCh=50.000"])
+        self.assertEqual([r.strip() for r in patched.splitlines() if r.strip().startswith(b"ACWireLength=")],
+                         [b"ACWireLength=40.0", b"ACWireLength=40.0", b"ACWireLength=30.0",
+                          b"ACWireLength=60.0", b"ACWireLength=30.0"])
+        self.assertIn(b"Flags=$00300400", patched)
+        self.assertEqual(patched.count(b"CableDefinition=Start"), 4)
+        self.assertIn(b"Length=40 m", patched)
+        self.assertIn(b"Material=Aluminium", patched)
+        self.assertEqual(patch_variant_wiring(patched, **overrides), patched)
+        plain = original.decode("utf-8-sig").replace("\r\n", "\n").encode()
+        plain_patch = patch_variant_wiring(plain, **overrides)
+        self.assertEqual(patched, plain_patch.decode().replace("\n", "\r\n").encode("utf-8-sig"))
+        with self.assertRaisesRegex(ValueError, "SubArrayId"):
+            patch_variant_wiring(original, dc_by_subarray_mohm={9: (1, .001)})
+        with self.assertRaisesRegex(ValueError, "InverterNode"):
+            patch_variant_wiring(original, ac_by_inverter=overrides["ac_by_inverter"][:-1])
 
     def test_missing_imported_battery(self):
         plan, inputs, _ = self.project()

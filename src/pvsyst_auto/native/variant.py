@@ -12,7 +12,7 @@ from unicodedata import normalize
 from ..domain import DetailedIntent, Inverter, Loss, NativeExecutionPlan, SavedModel, StringAssignment, Topology, require
 from . import effects as native_effects
 from .materialize import digest, native_text, one
-from .circuit import detailed_arrays
+from .circuit import dc_overrides, detailed_arrays
 from .scene import orientation_map, verify_detailed_scene
 from .storage import verify_storage_readback
 
@@ -70,7 +70,8 @@ def count(rows, key: str) -> int:
     return int(raw)
 
 
-def blocks(rows, kind: str) -> list[list[str]]:
+def block_spans(rows, kind: str) -> list[tuple[int, int]]:
+    """Locate PVObject bodies without losing source positions or line endings."""
     end = {"pvOrient": "End of TOrientGroup", "pvDomeOrient": "End of TDomeOrientGroup"}.get(
         kind, "End of PVObject " + kind)
     start = None
@@ -81,10 +82,14 @@ def blocks(rows, kind: str) -> list[list[str]]:
             start = index + 1
         elif line == end:
             require(start is not None, f"unmatched {kind} end")
-            found.append(rows[start:index])
+            found.append((start, index))
             start = None
     require(start is None and found, f"missing or incomplete {kind}")
     return found
+
+
+def blocks(rows, kind: str) -> list[list[str]]:
+    return [rows[start:end] for start, end in block_spans(rows, kind)]
 
 
 def single(rows, kind: str) -> list[str]:
@@ -93,18 +98,21 @@ def single(rows, kind: str) -> list[str]:
     return matches[0]
 
 
-def own_fields(rows):
+def own_field_rows(rows):
+    """Yield offsets and text for assignments outside nested PVObjects."""
     nested = []
-    result = []
-    for row in rows:
+    for index, row in enumerate(rows):
         if row.startswith("PVObject_"):
             nested.append(row.partition("=")[2])
         elif row.startswith("End of PVObject "):
             require(nested and row == "End of PVObject " + nested.pop(), "malformed nested native object")
         elif not nested:
-            result.append(row)
+            yield index, row
     require(not nested, "unclosed nested native object")
-    return result
+
+
+def own_fields(rows):
+    return [row for _, row in own_field_rows(rows)]
 
 
 def _site_binding(plan, inputs):
@@ -495,8 +503,24 @@ def _module_rows(plan, inputs, array):
     return lines(inputs[matches[0].name])
 
 
-def _verify_dc_wiring(plan, inputs, arrays, fraction):
-    for array in arrays.values():
+def imported_dc_fraction(arrays):
+    """Weight different STC percentages by installed module count."""
+    percentages = [number(array, "RSCablagePC") for array in arrays]
+    require(all(0 <= pc <= 100 for pc in percentages), "invalid DC wiring loss percentage")
+    if len(set(percentages)) == 1:
+        return percentages[0] / 100
+    modules = [count(array, "NModSerie") * count(array, "NStringCh") for array in arrays]
+    require(modules and min(modules) > 0, "invalid DC string counts")
+    weighted = sum(n * pc for n, pc in zip(modules, percentages, strict=True))
+    return round(weighted / sum(modules) / 100, 6)
+
+
+def _verify_dc_wiring(plan, inputs, array, fraction, override):
+    if override is not None:
+        expected = Decimal(str(override.resistance_mohm))
+        require(0 <= fraction <= 1 and abs(fraction - Decimal(str(override.stc_loss_fraction))) <= Decimal("0.0002"),
+                "mandatory_readback: inconsistent DC wiring loss fraction")
+    else:
         module = _module_rows(plan, inputs, array)
         vmp, imp = number(module, "Vmp"), number(module, "Imp")
         require(vmp > 0 and imp > 0, "mandatory_readback: invalid PAN STC rating")
@@ -504,29 +528,47 @@ def _verify_dc_wiring(plan, inputs, arrays, fraction):
         require(n_mod > 0 and n_str > 0, "mandatory_readback: invalid DC string counts")
         expected = (Decimal("0") if fraction == 0 else
                     fraction * (Decimal(n_mod) * vmp / (Decimal(n_str) * imp)) * Decimal(1000))
-        actual = number(array, "RSCablageCh")
-        tolerance = max(Decimal("0.01"), expected * Decimal("0.005"))
-        require((actual == 0 if fraction == 0 else abs(actual - expected) <= tolerance),
-                "mandatory_readback: inconsistent DC wiring resistance")
+    actual = number(array, "RSCablageCh")
+    tolerance = max(Decimal("0.01"), expected * Decimal("0.005"))
+    if override is None and fraction == 0:
+        tolerance = Decimal(0)
+    require(actual >= 0 and abs(actual - expected) <= tolerance,
+            "mandatory_readback: inconsistent DC wiring resistance")
 
 
-def _losses(plan, inputs, rows, arrays):
-    model = plan.model
+def _dc_loss(plan, inputs, arrays, bindings, planned):
+    spec = plan.model.spec
+    intent = spec.intent
+    detailed = isinstance(intent, DetailedIntent)
+    imported = not detailed and all(spec.ledger.cite(plane.geometry_fact_id, "geometry").normalized == plane.plane_id
+                                    for plane in spec.planes)
+    overrides = {}
+    if detailed and intent.plant.effects.losses.dc_wiring_mohm:
+        overrides = dc_overrides(bindings or detailed_arrays(plan.model), intent.plant.effects.losses.dc_wiring_mohm)
+    for key, array in arrays.items():
+        fraction = number(array, "RSCablagePC") / 100
+        override = overrides.get(key)
+        if override is not None:
+            # TargetLoss and the percentage are independently printed to six decimal places.
+            require(abs(number(array, "TargetLoss") - fraction) <= Decimal("0.0000005"),
+                    "inconsistent DC wiring loss target")
+        elif any(row.partition("=")[0].strip() in ("WiringResistance", "TargetLoss") for row in array):
+            require(number(array, "TargetLoss") == fraction, "inconsistent DC wiring loss target")
+        if not imported:
+            require(override is not None or fraction == Decimal(str(planned)), "inconsistent DC wiring loss fraction")
+            _verify_dc_wiring(plan, inputs, array, fraction, override)
+    return imported_dc_fraction(arrays.values()) if imported else planned
+
+
+def _losses(plan, inputs, rows, arrays, bindings=None):
     result = []
-    imported = all(model.spec.ledger.cite(plane.geometry_fact_id, "geometry").normalized == plane.plane_id
-                   for plane in model.spec.planes)
-    for loss in model.losses:
-        if loss.kind in ("dc_wiring", "mismatch"):
-            key = "RSCablagePC" if loss.kind == "dc_wiring" else "PMismMPP"
-            fractions = {number(array, key) / 100 for array in arrays.values()}
+    for loss in plan.model.losses:
+        if loss.kind == "dc_wiring":
+            fraction = _dc_loss(plan, inputs, arrays, bindings, loss.fraction)
+        elif loss.kind == "mismatch":
+            fractions = {number(array, "PMismMPP") / 100 for array in arrays.values()}
             require(len(fractions) == 1, "heterogeneous loss fractions need independent evidence")
             fraction = fractions.pop()
-            if loss.kind == "dc_wiring":
-                for array in arrays.values():
-                    if any(row.partition("=")[0].strip() in ("WiringResistance", "TargetLoss") for row in array):
-                        require(number(array, "TargetLoss") == fraction, "inconsistent DC wiring loss target")
-                if not imported:
-                    _verify_dc_wiring(plan, inputs, arrays, fraction)
         elif loss.kind == "soiling":
             require(value(rows, "Soiling") == "Soiling" and value(rows, "IsYearly") == "True"
                     and value(rows, "IsMonthly") == value(rows, "IsFromFile") == "False", "unsupported soiling")
@@ -541,7 +583,7 @@ def _losses(plan, inputs, rows, arrays):
     return tuple(result)
 
 
-def verify_physical_effects(plant, project, main, arrays, bindings):
+def verify_physical_effects(plant, project, main, arrays, bindings, inverters):
     require(arrays.keys() == bindings.keys(), "saved logical subarray inventory mismatch")
     logical = defaultdict(list)
     for key, binding in bindings.items():
@@ -555,7 +597,8 @@ def verify_physical_effects(plant, project, main, arrays, bindings):
     # A split binding must pass on every native section, without merging duplicate fields.
     for index in range(max(map(len, logical.values()))):
         sections = {key: group[min(index, len(group) - 1)] for key, group in logical.items()}
-        native_effects.verify_effects(plant.effects, project=project, main=header, arrays=sections, circuit=circuit)
+        native_effects.verify_effects(plant.effects, project=project, main=header, arrays=sections,
+                                      circuit=circuit, inverters=inverters)
 
 
 def saved_model(plan: NativeExecutionPlan, inputs: dict[str, bytes]) -> SavedModel:
@@ -587,8 +630,8 @@ def saved_model(plan: NativeExecutionPlan, inputs: dict[str, bytes]) -> SavedMod
     bindings = detailed_arrays(plan.model) if isinstance(intent, DetailedIntent) else {}
     topology, inverters = _observations(plan, inputs, body, arrays, bindings)
     if bindings:
-        verify_physical_effects(intent.plant, project, main, arrays, bindings)
-    losses = _losses(plan, inputs, body, arrays)
+        verify_physical_effects(intent.plant, project, main, arrays, bindings, inverters)
+    losses = _losses(plan, inputs, body, arrays, bindings)
     observed = SavedModel(topology, inverters, losses, plan.model.model_id, digest(data))
     observed.validate(plan.model)
     return observed

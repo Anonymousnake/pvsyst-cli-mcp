@@ -1,6 +1,6 @@
 """Decode shallow design objects into the frozen physical input types."""
 
-from dataclasses import MISSING, fields, is_dataclass, replace
+from dataclasses import MISSING, asdict, fields, is_dataclass, replace
 from datetime import date, datetime
 import json
 import math
@@ -138,15 +138,32 @@ def _transformer(value, stage):
                    night_disconnect=False, cable=None)
 
 
+def _inverter_cable(item, path):
+    raw = _object(item, path)
+    owner = {key: raw.pop(key) for key in ("inverter_id", "parallel_runs") if key in raw}
+    return _record(domain.InverterCableSpec, owner, path, cable=_record(domain.CableSpec, raw, path))
+
+
+def _ac_wiring(value):
+    path = "losses.ac_wiring"
+    if isinstance(value, (list, tuple)):
+        require(value, f"{path} requires at least one inverter cable")
+        return tuple(_inverter_cable(item, f"{path}[{i}]") for i, item in enumerate(value))
+    cable = _object(value, path)
+    if "loss_fraction" in cable:
+        return _record(domain.ACLossTarget, cable, path)
+    return _record(domain.CableSpec, cable, path, material="copper")
+
+
 def _losses(raw):
     params = {k: v for k, v in raw.items() if k not in DC_KEYS}
+    if "dc_wiring_mohm" in params:
+        path = "losses.dc_wiring_mohm"
+        items = _array(params["dc_wiring_mohm"], path)
+        params["dc_wiring_mohm"] = tuple(_record(domain.SubarrayResistanceSpec, item, f"{path}[{i}]")
+                                        for i, item in enumerate(items))
     if "ac_wiring" in params:
-        path = "losses.ac_wiring"
-        cable = _object(params["ac_wiring"], path)
-        if "loss_fraction" in cable:
-            params["ac_wiring"] = _record(domain.ACLossTarget, cable, path)
-        else:
-            params["ac_wiring"] = _record(domain.CableSpec, cable, path, material="copper")
+        params["ac_wiring"] = _ac_wiring(params["ac_wiring"])
     if "transformers" in params:
         path = "losses.transformers"
         stages = _object(params["transformers"], path, {"mv", "hv"})
@@ -310,32 +327,33 @@ def _check_bifacial_inputs(features):
                         f"geometry.{mount.plane_id}: supply bifacial.ground_albedo with monthly losses.albedo")
 
 
+def _origin_record(item):
+    if isinstance(item, domain.InverterCableSpec):
+        return dict(inverter_id=item.inverter_id, **asdict(item.cable), parallel_runs=item.parallel_runs)
+    return asdict(item)
+
+
 def _origin(path, value, supplied, source=None):
-    text = json.dumps(value, ensure_ascii=False, separators=(",", ":")) if type(value) is not str else value
+    text = value if type(value) is str else json.dumps(
+        value, ensure_ascii=False, separators=(",", ":"), default=_origin_record
+    )
     if supplied:
         return domain.InputProvenance(path, text, "user_assumption", "user_input")
     return domain.InputProvenance(path, text, "system_default", source or "default_" + path.rsplit(".", 1)[-1])
 
 
 def _properties(record, path, raw):
+    identifiers = ("id", "plane_id") if isinstance(record, domain.PlaneMount) else ("id",)
     for member in fields(record):
         key = member.name
         value = getattr(record, key)
-        if key == "id" or isinstance(value, domain.ComponentRef):
-            continue
-        if key == "plane_id" and isinstance(record, domain.PlaneMount):
+        if key in identifiers or isinstance(value, domain.ComponentRef):
             continue
         if key == "partition":
             key = "electrical_shading"
             supplied = "mode" in raw.get(key, {}) if raw is not None else value is not None
             yield _origin(path + "." + key + ".mode", "partition" if value else "linear", supplied)
         name = path + "." + key
-        if key == "unavailability_periods":
-            supplied = key in raw if raw is not None else value != member.default
-            serializable = [{"start_hour": item.start_hour, "duration_hours": item.duration_hours}
-                            for item in value]
-            yield _origin(name, serializable, supplied)
-            continue
         if isinstance(value, domain.Topology):
             yield _origin(name, f"{value.name} ({len(value.strings)} strings)", True)
         elif is_dataclass(value):

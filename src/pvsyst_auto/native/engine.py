@@ -1,8 +1,11 @@
 """Windows runtime and independent byte-level checks for a compiled field."""
 
+from codecs import BOM_UTF8
 from collections import Counter
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal
 from functools import cached_property
 from itertools import repeat
 import json
@@ -10,7 +13,8 @@ from pathlib import Path
 
 from .. import domain
 from ..domain import NativeReceipt, Runtime, fingerprint, require
-from . import catalog
+from ..domain.values import finite_number
+from . import catalog, effects
 from .cli import NativeBackend, PVsystCLI
 from .compiler import Compilation, _component_inputs, compile_field, verify_scene
 from .conversion import convert_station
@@ -21,8 +25,8 @@ from .materialize import (
 from .outputs import emit_sfi
 from .readback import intervals
 from .variant import (
-    _inverter_nodes, _trackers, array_orientations, blocks, count, lines, number, own_fields, read_orientations,
-    saved_model, single, site_offset, value,
+    _flags, _inverter_nodes, _trackers, array_orientations, block_spans, blocks, count, imported_dc_fraction,
+    lines, number, own_field_rows, own_fields, read_orientations, saved_model, single, site_offset, value,
 )
 from .weather import normalize_weather, verify_wind
 
@@ -148,6 +152,110 @@ def _project_files(root, project, variant):
     return assets
 
 
+def _wire_lines(template, fields, extra=""):
+    indent = template[:len(template) - len(template.lstrip())] + extra
+    ending = "\r\n" if template.endswith("\r\n") else "\n"
+    return "".join(f"{indent}{field}{ending}" for field in fields)
+
+
+def _patch_fields(source, rows, span, updates):
+    first, stop = span
+    positions = {}
+    for index, row in own_field_rows(rows[first:stop]):
+        key = row.partition("=")[0].strip()
+        if key in updates or key == "WiringResistance":
+            require(key not in positions, f"ambiguous wiring field: {key}")
+            positions[key] = first + index
+    missing = []
+    for key, raw in updates.items():
+        field = f"{key}={raw}"
+        if key in positions:
+            index = positions[key]
+            source[index] = _wire_lines(source[index], (field,))
+        elif key == "TargetLoss":
+            if "WiringResistance" in positions:
+                index = positions["WiringResistance"]
+                source[index] += _wire_lines(source[index], (field,), "  ")
+            else:
+                missing.extend(("WiringResistance=TWiringResistance", "  " + field, "EndTags"))
+        else:
+            missing.append(field)
+    source[first - 1] += _wire_lines(source[first - 1], missing, "  ")
+
+
+def _ac_fields(length, material, section, runs):
+    require(type(runs) is int and 1 <= runs <= 16, "invalid parallel cable runs")
+    require(type(section) is int and section in domain.ISO60228_SECTIONS, "unsupported cable section")
+    require(type(material) is str and material.lower() in ("copper", "aluminium"), "invalid cable material")
+    equivalent = finite_number(length) / runs
+    require(round(equivalent, 2) > 0, "invalid equivalent cable length")
+    fields = dict(ACWireNoSect=domain.ISO60228_SECTIONS[section], ACWireLength=f"{equivalent:.1f}")
+    return fields, effects.cable_definition(round(equivalent, 2), material, section)
+
+
+def _patch_ac(source, rows, cables):
+    (base, end), = block_spans(rows, "pvCircuit")
+    spans = list(effects.inverter_spans(rows[base:end]))
+    require(cables and len(cables) == len(spans), f"expected {len(spans)} InverterNode cables")
+    profiles = [_ac_fields(*cable) for cable in cables]
+    default = profiles[0][0]
+    (span,) = block_spans(rows, "pvMainArray")
+    header = own_fields(rows[slice(*span)])
+    flags = _flags(header) if any(row.partition("=")[0].strip() == "Flags" for row in header) else 0
+    main = dict(default, ACWireMetal=cables[0][1].title(), Flags=f"${flags | 0x00200000:08X}")
+    _patch_fields(source, rows, span, main)
+    owners = {}
+    edits = []
+    for (start, stop), (fields, definition) in zip(spans, profiles, strict=True):
+        node = rows[base + start:base + stop]
+        members = {int(row.partition("=")[2]) for row in node if row.partition("=")[0].strip() == "SubArrayId"}
+        for key in members - {0}:
+            owners[key] = default if key in owners else fields
+        first, last = effects.cable_span(node)
+        index = base + start + first
+        edits.append((index, base + start + last, _wire_lines(source[index], definition)))
+    return default, owners, edits
+
+
+def _dc_fields(key, resistance, fraction):
+    spec = domain.SubarrayResistanceSpec(str(key), resistance, fraction)
+    # Both native fields describe the same fraction, including at rounding ties.
+    percentage = f"{spec.stc_loss_fraction * 100:.3f}"
+    return dict(RSCablageCh=f"{spec.resistance_mohm:.3f}", RSCablagePC=percentage,
+                TargetLoss=f"{Decimal(percentage) / 100:.5f}")
+
+
+def patch_variant_wiring(
+    vc0_bytes: bytes, *,
+    dc_by_subarray_mohm: Mapping[int, tuple[float, float]] | None = None,
+    ac_by_inverter: Sequence[tuple[float, str, int, int]] | None = None,
+) -> bytes:
+    """Patch only the requested PVObject fields in a copy of an imported variant."""
+    if not dc_by_subarray_mohm and ac_by_inverter is None:
+        return vc0_bytes
+    dc = dict(dc_by_subarray_mohm or {})
+    require(all(type(key) is int and key > 0 for key in dc), "expected positive SubArrayId")
+    source = vc0_bytes.decode("utf-8-sig").splitlines(keepends=True)
+    rows = [line.strip() for line in source]
+    edits = []
+    if ac_by_inverter is not None:
+        default, owners, edits = _patch_ac(source, rows, ac_by_inverter)
+    seen = set()
+    for span in block_spans(rows, "pvSubArray"):
+        key = count(own_fields(rows[slice(*span)]), "SubArrayId")
+        require(key > 0 and key not in seen, "duplicate or invalid SubArrayId")
+        seen.add(key)
+        updates = _dc_fields(key, *dc.pop(key)) if key in dc else {}
+        if ac_by_inverter is not None:
+            updates.update(owners.get(key, default))
+        if updates:
+            _patch_fields(source, rows, span, updates)
+    require(not dc, f"unknown SubArrayId: {sorted(dc)}")
+    for first, last, definition in reversed(edits):
+        source[first:last] = [definition]
+    return "".join(source).encode("utf-8-sig" if vc0_bytes.startswith(BOM_UTF8) else "utf-8")
+
+
 def _role_assets(assets, role):
     direct = assets.get(role)
     if direct is not None:
@@ -213,13 +321,25 @@ def _optional_number(fields, key, default=None):
     return default
 
 
-def _wiring_warnings(rows):
+def _has_ac_wiring(circuit, header, arrays):
+    return ("CableDefinition=Start" in circuit
+            or any(_optional_number(fields, "ACWireLength", 0) > 0 for fields in (header, *arrays))
+            or any(number([row], "ACWireLength") > 0 for row in circuit
+                   if row.partition("=")[0].strip() == "ACWireLength"))
+
+
+def _project_warnings(rows, limit, *, routed_dc=False):
+    if limit is None:
+        yield "Native project has no additional export limit"
+    yield from _wiring_warnings(rows, routed_dc=routed_dc)
+
+
+def _wiring_warnings(rows, *, routed_dc=False):
     main = single(rows, "pvMainArray")
     circuit = single(main, "pvCircuit")
     header = own_fields(main)
     arrays = [own_fields(array) for array in blocks(main, "pvSubArray")]
-    has_ac = ("CableDefinition=Start" in circuit
-              or any(_optional_number(fields, "ACWireLength", 0) > 0 for fields in (header, *arrays)))
+    has_ac = _has_ac_wiring(circuit, header, arrays)
     has_grid_wire = any(_optional_number(fields, key, 0) > 0
                         for fields in (header, circuit, *arrays) for key in ("MVWireLength", "HVWireLength"))
     if not has_ac and not has_grid_wire and "TransformerNode Start;" not in circuit:
@@ -227,7 +347,7 @@ def _wiring_warnings(rows):
     dc = [array for array in arrays if _optional_number(array, "RSCablagePC", 0) > 0]
     if any(_optional_number(array, "RSCablageCh") == 0 for array in dc):
         yield "导入工程直流线损百分比 RSCablagePC>0 但等效电阻 RSCablageCh=0，原生实算直流线损将为 0%，请核对各子阵毫欧电阻值"
-    elif dc:
+    elif dc and not routed_dc:
         yield "导入工程直流线损按固定百分比/等效电阻建模，未按逐串实际走线复核，请结合现场桥架与回路长度确认"
 
 
@@ -259,8 +379,7 @@ def _project_record(assets):
                   utc_offset_minutes=site["utc_offset_minutes"], module=topology.strings[0].module_model,
                   inverter=devices[0].model, components=components, geometry=planes,
                   total_quantity=sum(per_plane.values()), export_limit_kw=limit,
-                  unverified_items=["Native project has no additional export limit"] if limit is None else [])
-    record["unverified_items"].extend(_wiring_warnings(rows))
+                  unverified_items=list(_project_warnings(rows, limit)))
     return record, topology, devices, start, duration
 
 
@@ -300,11 +419,14 @@ def _project_model(assets, record, topology, devices):
     spec = domain.ProjectSpec(ledger, "fixed_ground", intent, tuple(planes), tuple(equipment),
                               domain.ProposedWiring(topology), None, clear)
     rows = lines(assets["variant"][1])
-    first = blocks(rows, "pvSubArray")[0]
-    losses = tuple(domain.Loss(kind, float(number(first, key) / 100))
-                   for kind, key in (("dc_wiring", "RSCablagePC"), ("mismatch", "PMismMPP")))
+    main = single(rows, "pvMainArray")
+    arrays = [own_fields(block) for block in blocks(main, "pvSubArray")]
+    losses = (domain.Loss("dc_wiring", float(imported_dc_fraction(arrays))),
+              domain.Loss("mismatch", float(number(arrays[0], "PMismMPP") / 100)))
     findings = (domain.Finding("pass", scope, ("quantity",), "Native circuit inventory"),)
     required = ("E_Grid", "EOutInv", "EArray", "IL_Imax", "IL_Pmax", "GlobInc")
+    if _has_ac_wiring(single(main, "pvCircuit"), own_fields(main), arrays):
+        required += ("EACOhmL",)
     if any(row.endswith("=pvGridStorage") for row in rows):
         required += ("EBatCh", "EBatDis", "SOC_End", "CL_Chrg", "CL_InvB")
     if any(row.endswith("=pvLoad") for row in rows):
@@ -344,13 +466,20 @@ class NativeFiles:
     validate = staticmethod(check_observations)
 
     @staticmethod
-    def project(root, project, variant, year):
+    def project(root, project, variant, year, *, wiring_overrides=None):
         assets = _project_files(root, project, variant)
+        if wiring_overrides is not None:
+            name, data = assets["variant"]
+            assets["variant"] = name, patch_variant_wiring(data, **wiring_overrides)
         record, topology, devices, start, duration = _project_record(assets)
         require(year is None or year == record["year"], "year differs from MET")
-        require(single(lines(assets["variant"][1]), "pvShading") == single(lines(assets["scene"][1]), "pvShading"),
+        rows = lines(assets["variant"][1])
+        require(single(rows, "pvShading") == single(lines(assets["scene"][1]), "pvShading"),
                 "project shading scene mismatch")
         model = _project_model(assets, record, topology, devices)
+        # Keep the model reproducible from the files alone. Routing evidence changes the returned advice.
+        if wiring_overrides and wiring_overrides.get("dc_by_subarray_mohm"):
+            record["unverified_items"] = list(_project_warnings(rows, record["export_limit_kw"], routed_dc=True))
         output = domain.OutputContract(model.spec.intent.weather_sha256, model.required_observations,
                                        "gregorian", start, 3600, duration, False)
         assets["SFI"] = "Export.SFI", emit_sfi(output)
