@@ -694,20 +694,22 @@ _Matrix = list[list[float | None]] | tuple[tuple[float | None, ...], ...]
 
 
 def _matrix_points(matrix: _Matrix) -> list[tuple[float, float, float, float | None, float | None]]:
-    if not isinstance(matrix, (list, tuple)) or len(matrix) < 3:
-        raise ValueError("iec61853_matrix requires at least 3 operating points")
+    if not isinstance(matrix, (list, tuple)) or not 3 <= len(matrix) <= 200:
+        raise ValueError("iec61853_matrix requires 3..200 operating points")
     points = []
     for row in matrix:
         if not isinstance(row, (list, tuple)) or not 3 <= len(row) <= 5:
             raise ValueError("expected an iec61853_matrix row [G, T, Pmp, Vmp?, Imp?]")
         sun, temp, power, voltage, current = (*row, None, None)[:5]
-        _positive(G=sun, Pmp=power)
+        sun = _bounded("G", sun, 20, 1500)
+        temp = _bounded("T", temp, -40, 100)
+        _positive(Pmp=power)
         if voltage is not None:
             _positive(Vmp=voltage)
         if current is not None:
             _positive(Imp=current)
-        points.append((float(sun), _bounded("T", temp, -50, 100), float(power),
-                       None if voltage is None else float(voltage), None if current is None else float(current)))
+        points.append((sun, temp, float(power), None if voltage is None else float(voltage),
+                       None if current is None else float(current)))
     return points
 
 
@@ -819,14 +821,16 @@ def _cubic_profile(name, points, indent="    "):
 
 
 _Voltages = list[float] | tuple[float, ...]
+_CurvePoint = list[float] | tuple[float, float]
+_EfficiencyCurve = list[_CurvePoint] | tuple[_CurvePoint, ...]
 _VOLTAGE_PROFILES = ("ProfilPIOV1", "ProfilPIOV2", "ProfilPIOV3")
 # Fraction of rated AC output, relative efficiency, European weighting.
 _LOADS = ((0.03, 0.935, 0), (0.05, 0.965, 0.03), (0.10, 0.98, 0.06),
           (0.20, 0.993, 0.13), (0.30, 0.998, 0.10), (0.50, 1.0, 0.48))
 
 
-def _ond_curve(nominal, threshold, efficiency, euro):
-    """Mode 1 curve in whole watts. Shift the loads when startup exceeds the first input."""
+def _ond_curve(maximum, threshold, efficiency, euro):
+    """Shift the Mode 1 loads when startup exceeds the first input. Keep PMaxOUT exact."""
     peak = efficiency / 100
     gap = max(0.001, (efficiency - euro) / 100)
     scale = min(1, peak / 0.98)
@@ -834,24 +838,26 @@ def _ond_curve(nominal, threshold, efficiency, euro):
              (0.30, 0.95, 0.2), (0.50, 0.98, 0), (1.00, 0.94, 0.4))
     ratios = [(load, min(peak, max(minimum * scale, peak - drop * gap))) for load, minimum, drop in loads]
     start = round(threshold)
-    full = nominal / ratios[-1][1]
-    end = max(start + len(loads), round(full))
+    full = maximum / ratios[-1][1]
+    end = max(start + len(loads), round(full), ceil(maximum / peak))
     shifted = end * ratios[0][0] <= start + 1
     offset = start if shifted else 0
     span = max(len(loads), ceil(start + full) - start) if shifted else end
     points = [(start, 0)]
-    for load, ratio in ratios:
+    for load, ratio in ratios[:-1]:
         pin = max(points[-1][0] + 1, round(offset + span * load))
         cap = floor(pin * peak + 1e-9)
         target = round((pin - offset) * ratio)
         if shifted or pin < start * 5:
             target = min(target, max(1, floor((pin - start) * peak + 1e-9)))
         points.append((pin, max(points[-1][1] + 1, min(cap, target))))
+    # Rounding the DC input must not move the AC endpoint above or below PMaxOUT.
+    points.append((offset + span, maximum))
     return points
 
 
 def _check_curve(tag, points, threshold, efficiency):
-    if not isinstance(points, list) or not 4 <= len(points) <= 11:
+    if not isinstance(points, (list, tuple)) or not 4 <= len(points) <= 11:
         raise ValueError(f"{tag} requires 4..11 [p_in_w, p_out_w] pairs")
     previous_in, previous_out = -1, 0
     for pair in points:
@@ -892,7 +898,7 @@ def _voltage_ratings(efficiency, euro, window, voltages, peaks, euros):
     return (v1, v2, v3), peaks, euros
 
 
-def _three_voltages(nominal, threshold, efficiency, euro, window, voltages, peaks, euros, curves):
+def _three_voltages(maximum, threshold, efficiency, euro, window, voltages, peaks, euros, curves):
     (v1, v2, v3), peaks, euros = _voltage_ratings(efficiency, euro, window, voltages, peaks, euros)
     if curves is None:
         curves = {}
@@ -907,10 +913,11 @@ def _three_voltages(nominal, threshold, efficiency, euro, window, voltages, peak
             points = curves[tag]
             _check_curve(tag, points, threshold, peak)
         else:
-            points = _ond_curve(nominal, threshold, peak, weighted)
+            points = _ond_curve(maximum, threshold, peak, weighted)
         profiles[tag] = points
         rows.append(_cubic_profile(tag, points))
-    return profiles["ProfilPIOV2"], "\n".join(rows)
+    source = "three-voltage efficiency curves" if curves else "estimated three-voltage efficiency curves"
+    return profiles["ProfilPIOV2"], "\n".join(rows), source
 
 
 def _efficiency_profile(nominal, maximum, efficiency, euro, threshold, window, voltage_inputs):
@@ -927,8 +934,9 @@ def _efficiency_profile(nominal, maximum, efficiency, euro, threshold, window, v
     else:
         _bounded("effic_euro_pct", euro, 50, efficiency)
     three = any(value is not None for value in voltage_inputs)
+    source = "estimated efficiency curve"
     if three:
-        points, extra = _three_voltages(nominal, threshold, efficiency, weighted, window, *voltage_inputs)
+        points, extra, source = _three_voltages(maximum, threshold, efficiency, weighted, window, *voltage_inputs)
         profile = "    HasdefaultPThresh=True\n" + _cubic_profile("ProfilPIO", points) + "\n" + extra
     elif euro is not None or threshold >= nominal * 0.03 / (peak * 0.935):
         points = _ond_curve(maximum, threshold, efficiency, weighted)
@@ -947,7 +955,7 @@ def _efficiency_profile(nominal, maximum, efficiency, euro, threshold, window, v
 {rows}
     End of TCubicProfile"""
     best_input, _ = max((pair for pair in points if pair[0]), key=lambda pair: pair[1] / pair[0])
-    return (0x1560 if three else 0x0570), f"""    PSeuil={threshold:.12g}
+    return (0x1560 if three else 0x0570), source, f"""    PSeuil={threshold:.12g}
     EfficMax={efficiency:.12g}
     EfficEuro={weighted:.12g}
     PInEffMax={best_input:.12g}
@@ -985,7 +993,7 @@ def build_ond_text(model: str, manufacturer: str, pnom_kw: float, *, pmax_kw: fl
                    tan_phi_min: float | None = None, tan_phi_max: float | None = None,
                    three_voltage_voltages: _Voltages | None = None, three_voltage_effic_max: _Voltages | None = None,
                    three_voltage_effic_euro: _Voltages | None = None,
-                   three_voltage_curves: dict[str, list[list[float]]] | None = None,
+                   three_voltage_curves: dict[str, _EfficiencyCurve] | None = None,
                    tp_nom_c: float = 50.0, tp_max_c: float = 60.0, tp_lim1_c: float | None = None,
                    p_lim1_kw: float | None = None, tp_lim_abs_c: float | None = None,
                    p_lim_abs_kw: float | None = None) -> str:
@@ -1007,19 +1015,18 @@ def build_ond_text(model: str, manufacturer: str, pnom_kw: float, *, pmax_kw: fl
     if maximum < pnom_kw or short < imax_mppt_a or efficiency_pct > 100:
         raise ValueError("invalid inverter power, current or efficiency")
     night_loss_w = _bounded("night_loss_w", night_loss_w, 0, float_info.max)
-    source = "three-voltage efficiency curves" if three_voltage_curves else "estimated efficiency curve"
-    if isc_max_mppt_a is None:
-        source += ", short-circuit limit assumed equal to operating limit"
     _positive(mppt_count=mppt_count, total_inputs=terminals_per_mppt * mppt_count)
     dc_limit = imax_mppt_a * mppt_count
     ac_current = pnom_kw * 1000 / (sqrt(phases) * vac_v)
     _positive(dc_limit=dc_limit, ac_current=ac_current)
-    flags, profile = _efficiency_profile(
+    flags, source, profile = _efficiency_profile(
         pnom_kw * 1000, maximum * 1000, efficiency_pct, effic_euro_pct, p_seuil_w,
         (vmin_mppt_v, vmax_mppt_v, vmax_abs_v),
         (three_voltage_voltages, three_voltage_effic_max, three_voltage_effic_euro, three_voltage_curves))
     flag_text, limits = _converter_limits(flags, pnom_kw, maximum, tp_nom_c, tp_max_c, tp_lim1_c, p_lim1_kw,
                                           tp_lim_abs_c, p_lim_abs_kw, tan_phi_min, tan_phi_max)
+    if isc_max_mppt_a is None:
+        source += ", short-circuit limit assumed equal to operating limit"
     header = _header("pvGInverter", flag_text, model, manufacturer, source)
     return header + f"""  End of PVObject pvCommercial
   Transfo=Without

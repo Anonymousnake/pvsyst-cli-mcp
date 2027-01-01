@@ -185,6 +185,9 @@ class CatalogTests(unittest.TestCase):
             fit.return_value = (params, (), 80, False, [])
             with self.assertRaisesRegex(ValueError, "converge"):
                 catalog.build_pan_text(*plate, iec61853_matrix=matrix)
+        for invalid in ([[19, 25, 1]] * 3, [[1501, 25, 1]] * 3, [[200, -41, 1]] * 3, [[200, 25, 1]] * 201):
+            with self.subTest(point=invalid[0], rows=len(invalid)):
+                self.assertRaises(ValueError, catalog._matrix_points, invalid)
         for options in (dict(rel_eff_200_pct=6), dict(iec61853_matrix=matrix[:2]),
                         dict(iec61853_matrix=matrix[:2] + [[500, 25, float("nan")]]),
                         dict(rel_eff_200_pct=0, iec61853_matrix=matrix)):
@@ -192,7 +195,13 @@ class CatalogTests(unittest.TestCase):
 
     def test_three_voltage_converter_with_thermal_limits(self):
         ratings = dict(vmin_mppt_v=400, vmax_mppt_v=900, vmax_abs_v=1000, imax_mppt_a=50)
-        curve = [[30, 0], [500, 450], [5000, 4850], [10300, 10000]]
+        estimated = catalog.build_ond_text("Grid", "Lab", 10, **ratings, pmax_kw=12, p_seuil_w=500,
+                                           three_voltage_voltages=(450, 600, 850))
+        self.assertIn("DataSource=Nameplate, estimated three-voltage efficiency curves", estimated)
+        for tag in ("ProfilPIO", "ProfilPIOV1", "ProfilPIOV2", "ProfilPIOV3"):
+            profile = estimated.split(f"{tag}=TCubicProfile")[1].split("End of TCubicProfile")[0]
+            self.assertIn(",12000\n", profile)
+        curve = ((30, 0), (500, 450), (5000, 4850), (10300, 10000))
         ond = catalog.build_ond_text("Grid", "Lab", 10, **ratings, night_loss_w=0, p_seuil_w=30,
                                      effic_euro_pct=98, tan_phi_min=-0.4, tan_phi_max=0.5,
                                      three_voltage_voltages=[450, 600, 850], three_voltage_curves={"ProfilPIOV2": curve},
@@ -201,6 +210,7 @@ class CatalogTests(unittest.TestCase):
                       "EfficEuroV=97.650,98.000,97.550,", "TanPhiMin=-0.4", "TanPhiMax=0.5",
                       "TPLimAbs=70.0", "PLim1=8.000", "PLimAbs=0.000"):
             self.assertIn(field, ond)
+        self.assertIn("DataSource=Nameplate, three-voltage efficiency curves", ond)
         self.assertEqual(ond.count("ProfilPIOV"), 3)
         self.assertEqual(ond.count("Point_4=10300,10000"), 2)
         with TemporaryDirectory() as tmp:
