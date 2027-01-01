@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 from pvsyst_auto import domain
 from pvsyst_auto.native.cli import NativeBackend
+from pvsyst_auto.native.engine import WindowsEngine
 from pvsyst_auto.native.materialize import materialization_digest
 from pvsyst_auto.native.outputs import emit_sfi
 from pvsyst_auto.native.readback import observe
@@ -103,6 +104,12 @@ assert args['-p'] == 'Case.PRJ' and args['-v'] == 'VC0'
 assert os.path.isfile(args['-imf']) and args['-ts'] == 'hour'
 with open(args['-isf'], 'rb') as variables:
     assert variables.read().count(b'viWindVel') == 1
+if mode in ('pdf', 'omit_pdf'):
+    assert args['-rl'] == 'zh' and args['-rp'] == 'cover,results'
+    assert args['-rpf'] == os.path.join(args['-w'], 'UserReports', 'Report.pdf')
+    if mode == 'pdf':
+        with open(args['-rpf'], 'xb') as report:
+            report.write(b'%PDF-1.4\\n%%EOF\\n')
 if mode == 'error':
     sys.exit(7)
 if mode == 'timeout':
@@ -273,6 +280,21 @@ class NativeSessionTests(unittest.TestCase):
             self.execute()
         self.assertEqual(len(self.transport.calls), 1)
 
+    def test_single_launch_with_official_pdf(self):
+        session = NativeWorkspaceSession(self.backend)
+        options = dict(original_request_sha256="f" * 64, effective_request_sha256="e" * 64,
+                       pdf=domain.PdfReportSpec("zh", ("cover", "results")))
+        self.transport.mode = "pdf"
+        receipt = session.run(self.plan, request_id="report", **options)
+        self.assertEqual(WindowsEngine(Path(sys.executable), self.root).pdf_report(receipt), b"%PDF-1.4\n%%EOF\n")
+        self.assertEqual(session.run(self.plan, request_id="report", **options), receipt)
+        self.assertEqual(self.transport.starts, 1)
+        self.transport.mode = "omit_pdf"
+        with self.assertRaisesRegex(ValueError, "invalid or missing official PDF report"):
+            session.run(self.plan, request_id="missing", **options)
+        self.assertEqual(self.transport.starts, 2)
+        self.assertEqual(self.journal()[-1][1], "post_start_failure")
+
     def test_durable_pre_and_post_start_failures_and_timeout(self):
         for mode in ("pre", "pre_timeout", "timeout", "error"):
             self.transport.mode = mode
@@ -325,8 +347,8 @@ class NativeSessionTests(unittest.TestCase):
         self.assertEqual(len(self.transport.calls), 1)
 
     def test_mutation_between_observation_and_seal_never_creates_a_success(self):
-        def changed_after_readback(root, plan):
-            observations = observe(root, plan)
+        def changed_after_readback(root, plan, **options):
+            observations = observe(root, plan, **options)
             self.transport.calls[0].result.write_bytes(b"stale")
             return observations
 

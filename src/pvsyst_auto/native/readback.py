@@ -17,6 +17,7 @@ from .variant import lines, saved_model, site_offset, value
 _ENERGY_VARIABLES = frozenset((
     "E_Grid", "EOutInv", "EArray", "IL_Imax", "IL_Pmax", "EGrdLim", "ShdElec",
     "EACOhmL", "EMVTrfL", "EHVTrfL", "EMVOhmL", "EHVOhmL",
+    "E_User", "EFrGrid", "EDirUse", "EBatCh", "EBatDis", "CL_Chrg", "CL_InvB",
 ))
 
 
@@ -58,7 +59,13 @@ def _sample(token: str) -> float:
 def _energy_units(names, units, columns, cadence):
     canonical = {"°C": "degC", "W/m²": "W/m2", "°": "deg"}
     for name, unit in zip(names, units, strict=True):
-        if unit == "kW" and name in _ENERGY_VARIABLES:
+        if name == "SOC_End":
+            if unit == "%":
+                columns[name] = [sample / 100.0 for sample in columns[name]]
+                unit = "frac"
+            elif unit in ("", "frac", "ratio", "-"):
+                unit = "frac"
+        elif unit == "kW" and name in _ENERGY_VARIABLES:
             columns[name] = [sample * (cadence / 3600) for sample in columns[name]]
             unit = "kWh"
         yield name, canonical.get(unit, unit)
@@ -95,8 +102,8 @@ def intervals(data: bytes, *, contract: OutputContract, source_sha256: str, sfi:
     return result
 
 
-def observe(root: Path, plan: NativeExecutionPlan) -> tuple[SavedModel, IntervalReadback, str]:
-    inputs = inventory(root, plan, completed=True)
+def observe(root: Path, plan: NativeExecutionPlan, *, expect_pdf: bool = False) -> tuple[SavedModel, IntervalReadback, str]:
+    inputs = inventory(root, plan, completed=True, expect_pdf=expect_pdf)
     saved = saved_model(plan, inputs)
     raw = read_regular(root / RESULT, within=root)
     readback = intervals(raw, contract=plan.output, source_sha256=digest(inputs[one(plan, "MET").name]),

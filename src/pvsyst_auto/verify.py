@@ -22,6 +22,7 @@ class Run:
     result: bytes
     documents: dict[str, intake.Document]
     direct_input: bytes | None = None
+    pdf: bytes | None = None
 
     def prepared(self, files):
         if self.direct_input is None:
@@ -46,7 +47,7 @@ def prepare(files, spec, documents):
 def component_inputs(packet, documents):
     """Recover each inspected component by content for ratings and compilation."""
     bodies = {(d.extension.upper(), sha256(d.data).hexdigest()): d.data
-              for d in set(documents.values()) if d.extension in ("pan", "ond")}
+              for d in set(documents.values()) if d.extension in ("pan", "ond", "btr")}
     inputs = []
     for snapshot in packet.components or (packet.module, packet.inverter):
         key = snapshot.kind, snapshot.sha256
@@ -192,6 +193,9 @@ def _read_run(data):
         meta = json_object(archive.read("evidence/run.json"))
         inputs = {d.name: archive.read("runs/01/native/" + d.name) for d in receipt.execution.dependencies}
         result = archive.read("runs/01/native/UserHourly/Intervals.csv")
+        report = "runs/01/native/UserReports/Report.pdf"
+        pdf = archive.read(report) if report in archive.namelist() else None
+        require(pdf is None or pdf.startswith(b"%PDF-"), "invalid official PDF report")
         documents = {}
         for key, record in meta["documents"].items():
             content = archive.read("evidence/source/" + record["id"])
@@ -199,7 +203,7 @@ def _read_run(data):
         direct = archive.read("evidence/inputs.json") if meta.get("spec") else None
     require(meta["run_id"] == binding.candidate_id and isinstance(meta["provenance"], dict)
             and set(meta["provenance"]) == {"facts", "assumptions", "defaults"}, "run metadata mismatch")
-    return Run(meta, receipt, inputs, result, documents, direct)
+    return Run(meta, receipt, inputs, result, documents, direct, pdf=pdf)
 
 
 def rank(rows, objective, reference):

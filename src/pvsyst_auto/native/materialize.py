@@ -15,14 +15,16 @@ from .outputs import emit_sfi
 FOLDERS = {
     "PRJ": "Projects", "variant": "Projects", "parent_variant": "Projects", "SIT": "Sites", "MET": "Meteo",
     "scene": "Shadings", "SFI": "Models", "PAN": "ComposPV/PVmodules", "OND": "ComposPV/Inverters",
+    "BTR": "ComposPV/Batteries",
 }
 EXTRA_FOLDERS = (
     "Results", "DataMeas", "Other", "Templates", "UserBatch", "UserData", "UserHourly",
-    "UserHourlyParams", "UserOptimization", "UserRecycleBin", "UserImages", "ComposPV/Batteries",
+    "UserHourlyParams", "UserOptimization", "UserRecycleBin", "UserImages", "UserReports",
     "ComposPV/Clients", "ComposPV/Gensets", "ComposPV/Pumps", "ComposPV/Regulators",
     "ComposPV/RegulPmp", "ComposPV/Sellers",
 )
 RESULT = "UserHourly/Intervals.csv"
+PDF_REPORT = "UserReports/Report.pdf"
 _EMPTY_FAVORITES = {"ComposPV/PVmodules/PVModule.Fav", "ComposPV/Inverters/Inverter.Fav"}
 _REFERENCE = re.compile(r"\.(?:pan|ond|sit|met|shd|sfi|prj|v[c-z][a-z0-9]|hor|btr|rvt|csv|pvc2?|dat|txt)$", re.I)
 _AUXILIARY = {".hor", ".btr", ".rvt", ".csv", ".pvc", ".pvc2", ".dat", ".txt"}
@@ -45,8 +47,9 @@ def relative(item: Dependency) -> str:
     safe_name(item.name)
     name = PurePosixPath(item.name)
     if item.role == "transitive":
-        require(len(name.parts) >= 2 and name.parts[0] in {folder.split('/')[0] for folder in
-                (*FOLDERS.values(), *EXTRA_FOLDERS)} - {"Results", "UserImages"}, "invalid transitive directory")
+        folders = {folder.split("/")[0] for folder in (*FOLDERS.values(), *EXTRA_FOLDERS)}
+        require(len(name.parts) >= 2 and name.parts[0] in folders - {"Results", "UserImages", "UserReports"},
+                "invalid transitive directory")
         require(name.suffix.casefold() in _AUXILIARY, "unsupported or misclassified transitive format")
         return item.name
     suffix = {"variant": r"V[C-Z][0-9A-Z]", "parent_variant": r"V[C-Z][0-9A-Z]",
@@ -81,7 +84,14 @@ def native_text(data: bytes) -> str:
         return data.decode("cp1252")
 
 
+def _file_field(key: str) -> bool:
+    return (key.endswith(("file", "filename")) or key.startswith("filename")
+            or key in ("nomf", "pvmodule", "ginverter", "batteryfile"))
+
+
 def _references(data: bytes, role: str) -> set[str]:
+    if role == "BTR":
+        return set()
     if role == "MET":
         data = data.partition(b"End of PVObject pvMeteo")[0]
         require(data.lstrip(b"\xef\xbb\xbf \n\r\t").startswith(b"PVObject_=pvMeteo"), "native MET required")
@@ -98,9 +108,9 @@ def _references(data: bytes, role: str) -> set[str]:
         value = raw.strip()
         if value.startswith('"') and value.endswith('"'):
             value = value[1:-1]
-        file_field = key.endswith(("file", "filename")) or key.startswith("filename") or key == "nomf"
-        if _REFERENCE.search(value) or file_field or key in ("pvmodule", "ginverter"):
-            require(_REFERENCE.search(value), "missing or unrecognized native file reference")
+        reference = _REFERENCE.search(value)
+        if reference or _file_field(key):
+            require(reference, "missing or unrecognized native file reference")
             names.add(safe_name(value))
     return names
 
@@ -191,7 +201,7 @@ def write_input(root: Path, item: Dependency, data: bytes) -> None:
         stream.write(data)
 
 
-def inventory(root: Path, plan: NativeExecutionPlan, *, completed: bool) -> dict[str, bytes]:
+def inventory(root: Path, plan: NativeExecutionPlan, *, completed: bool, expect_pdf: bool = False) -> dict[str, bytes]:
     guard_path(root)
     expected = {relative(item) for item in plan.dependencies}
     if completed:
@@ -213,6 +223,10 @@ def inventory(root: Path, plan: NativeExecutionPlan, *, completed: bool) -> dict
                     name = path.relative_to(root).as_posix()
                     if not (completed and name in _EMPTY_FAVORITES and info.st_size == 0):
                         actual.add(name)
+    if completed and expect_pdf:
+        expected.add(PDF_REPORT)
+        require(PDF_REPORT in actual and read_regular(root / PDF_REPORT, within=root).startswith(b"%PDF-"),
+                "invalid or missing official PDF report")
     require(actual == expected, "missing, stale or unbound workspace files")
     inputs = {item.name: read_regular(root / relative(item), within=root) for item in plan.dependencies}
     check_inventory(plan, inputs)

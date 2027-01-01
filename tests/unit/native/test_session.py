@@ -11,6 +11,8 @@ from pvsyst_auto import domain
 from pvsyst_auto.domain import (ACLossTarget, Dependency, Inverter, NativeComponentSnapshot, NativeField,
                                 OutputContract, StringAssignment, Topology)
 from pvsyst_auto.modeling.effects import _ac_power, _equivalent_cable, _stc_power
+from pvsyst_auto.native import materialize
+from pvsyst_auto.native.cli import Simulation
 from pvsyst_auto.native.materialize import guard_path, materialization_digest, read_regular, relative
 from pvsyst_auto.native.effects import main_fields, project_albedo, verify_effects, wrap_transformers
 from pvsyst_auto.native.outputs import emit_sfi, validate_readback
@@ -54,6 +56,39 @@ class ExportContractTests(unittest.TestCase):
         result = self.parse(data, contract=contract, sfi=emit_sfi(contract))
         self.assertIn(b"viEAcOhmL", emit_sfi(contract))
         self.assertEqual(next(item for item in result.series if item.variable == "EACOhmL").samples, (2, 1))
+
+    def test_storage_units(self):
+        contract = replace(self.contract, required_variables=("EBatCh", "SOC_End"), mapped_wind=False, cadence_seconds=900)
+        for unit, a, b in (("frac", 0.29, 0.5), ("%", 29, 50)):
+            data = f"date;EBatCh;SOC_End\n;kW;{unit}\n01/01/25 01:00;8;{a}\n01/01/25 01:15;4;{b}\n".encode()
+            energy, soc = self.parse(data, contract=contract, sfi=emit_sfi(contract)).series
+            self.assertEqual((energy.unit, energy.samples, soc.unit, soc.samples), ("kWh", (2, 1), "frac", (0.29, 0.5)))
+
+    def test_optional_pdf_and_battery_inventory(self):
+        files = (("PRJ", "A.PRJ", b"project"), ("variant", "A.VC0", b"BatteryFile=Cell.BTR"),
+                 ("MET", "A.MET", b"PVObject_=pvMeteo"), ("SFI", "A.SFI", emit_sfi(self.contract)),
+                 ("BTR", "Cell.BTR", b"PVObject_=pvBattery\nProfile=curve"))
+        deps = tuple(Dependency(role, name, sha256(data).hexdigest(), True) for role, name, data in files)
+        plan = SimpleNamespace(output=self.contract, dependencies=deps, materialization_sha256=materialization_digest(deps))
+        self.assertEqual(relative(deps[-1]), "ComposPV/Batteries/Cell.BTR")
+        with TemporaryDirectory() as tmp:
+            sim = Simulation(Path(tmp) / "data", plan)
+            materialize.create_workspace(sim.workspace)
+            for dep, (_, _, data) in zip(deps, files):
+                materialize.write_input(sim.workspace, dep, data)
+            args, path = sim.arguments(), f"-rpf:{sim.pdf_report}"
+            self.assertFalse(any(arg.startswith(("-rl:", "-rp:", "-rpf:")) for arg in args))
+            self.assertEqual(replace(sim, pdf=domain.PdfReportSpec()).arguments(), args + ["-rl:zh", path])
+            spec = domain.PdfReportSpec("en", ("cover", "results"))
+            self.assertEqual(replace(sim, pdf=spec).arguments(), args + ["-rl:en", "-rp:cover,results", path])
+            sim.result.write_bytes(self.csv)
+            for data in (None, b"", b"wrong"):
+                if data is not None:
+                    sim.pdf_report.write_bytes(data)
+                with self.assertRaisesRegex(ValueError, "invalid or missing official PDF report"):
+                    materialize.inventory(sim.workspace, plan, completed=True, expect_pdf=True)
+            sim.pdf_report.write_bytes(b"%PDF-1.4")
+            materialize.inventory(sim.workspace, plan, completed=True, expect_pdf=True)
 
     def test_effects_use_native_fields_per_component_model_and_verify_tolerance(self):
         pan = (NativeComponentSnapshot("PAN", "a" * 64, (NativeField(("p",), "PNom", "400"),), "A"),

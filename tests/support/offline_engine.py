@@ -13,6 +13,7 @@ class OfflineEngine(WindowsEngine):
         self.transport = self
         self.runtime = domain.Runtime("a" * 64, 1)
         self.starts = []
+        self.pdf_specs = []
         self.conversions = 0
         self.offset = 0
         self.grid = 8
@@ -44,7 +45,7 @@ class OfflineEngine(WindowsEngine):
         if self.omit_loss:
             names.remove("IL_Imax")
         units = dict(GlobInc="W/m2", GlobShd="W/m2", GlobSlg="W/m2", GlobBak="W/m2",
-                     GlobHrz="W/m2", WindVel="m/s", PhiAng="deg", PlTilt="deg")
+                     GlobHrz="W/m2", WindVel="m/s", PhiAng="deg", PlTilt="deg", SOC_End="frac")
         rows = ["date;" + ";".join(names), ";" + ";".join(units.get(name, "kWh") for name in names)]
         for i in range(output.interval_count):
             epoch = output.start_utc + i * output.cadence_seconds + self.offset * 60
@@ -53,8 +54,13 @@ class OfflineEngine(WindowsEngine):
             values = dict(E_Grid=grid, EOutInv=8.4, EArray=10, IL_Imax=0, IL_Pmax=0, EGrdLim=0,
                           EACOhmL=0.2, EMVTrfL=0.1, EHVTrfL=0.05, EMVOhmL=0.03, EHVOhmL=0.02,
                           ShdElec=0.1, GlobInc=500, GlobShd=450, GlobSlg=490, SlgLoss=10,
-                          GlobBak=50, GlobHrz=0, PhiAng=0, PlTilt=20)
+                          GlobBak=50, GlobHrz=0, PhiAng=0, PlTilt=20, E_User=0.4, EFrGrid=0, EDirUse=0.4,
+                          EBatCh=0, EBatDis=0, SOC_End=0.5, CL_Chrg=0, CL_InvB=0)
             if output.mapped_wind:
                 values["WindVel"] = self.weather.wind_m_s[i]
             rows.append(stamp + ";" + ";".join(str(values[key]) for key in names))
         simulation.result.write_bytes(("\n".join(rows) + "\n").encode())
+        if simulation.pdf is not None:
+            self.pdf_specs.append(simulation.pdf)
+            spec = f"{simulation.pdf.language} {','.join(simulation.pdf.pages)}"
+            simulation.pdf_report.write_bytes(f"%PDF-1.4\n% {spec}\n%%EOF\n".encode())

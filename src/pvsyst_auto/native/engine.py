@@ -4,17 +4,19 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import cached_property
+from itertools import repeat
 import json
 from pathlib import Path
 
 from .. import domain
-from ..domain import Runtime, fingerprint, require
+from ..domain import NativeReceipt, Runtime, fingerprint, require
 from . import catalog
 from .cli import NativeBackend, PVsystCLI
 from .compiler import Compilation, _component_inputs, compile_field, verify_scene
 from .conversion import convert_station
 from .materialize import (
-    RESULT, check_inventory, digest, guard_path, materialization_digest, many, one, read_regular, relative, safe_name,
+    PDF_REPORT, RESULT, check_inventory, digest, guard_path, materialization_digest, many, one, read_regular,
+    relative, safe_name,
 )
 from .outputs import emit_sfi
 from .readback import intervals
@@ -34,10 +36,15 @@ def _check_power(plan, inputs, observed):
     require(all(limits.get(device.model, 0) > 0 for device in plan.model.inverters), "missing inverter power limit")
     limit = sum(limits[device.model] for device in plan.model.inverters)
     limit *= plan.output.cadence_seconds / 3600
-    production = "EArray" if plan.model.spec.intent.export_limit_kw == 0 else "E_Grid"
-    require(limit > 0 and max(channels[production]) > 0, "inconsistent_results: missing positive production")
-    require(all(grid <= output + 0.001 and output <= limit + 0.001
-                for grid, output in zip(channels["E_Grid"], channels["EOutInv"], strict=True)),
+    grid = channels["E_Grid"]
+    output = channels["EOutInv"]
+    production = max(channels["EArray"]) if plan.model.spec.intent.export_limit_kw == 0 else max(grid)
+    if ("EBatCh" in channels or "E_User" in channels) and max(grid) == 0:
+        production = max(max(channels["EArray"]), max(output))
+    require(limit > 0 and production > 0, "inconsistent_results: missing positive production")
+    discharge = channels.get("EBatDis", repeat(0, len(grid)))
+    require(all(export <= ac + dis + 0.001 and ac <= limit + 0.001
+                for export, ac, dis in zip(grid, output, discharge, strict=True)),
             "inconsistent_results: AC excess")
 
 
@@ -354,8 +361,8 @@ class NativeFiles:
 
     @staticmethod
     def create_component(kind, nameplate):
-        build = {"PAN": catalog.build_pan_text, "OND": catalog.build_ond_text}[kind]
-        return build(**nameplate).encode("utf-8")
+        builder = {"PAN": "build_pan_text", "OND": "build_ond_text", "BTR": "build_btr_text"}[kind]
+        return getattr(catalog, builder)(**nameplate).encode("utf-8")
 
     @staticmethod
     def station_file(root, reference, extension):
@@ -435,7 +442,17 @@ class WindowsEngine:
         return NativeBackend(inputs=inputs, workspace=self.workspace / ("replay" if replay else "runs"),
                              transport=self.transport, case_sha256=case_id, budget=budget)
 
-    def results(self, receipt, *, replay=False):
+    def _run_root(self, receipt: NativeReceipt, replay: bool) -> Path:
         launch = receipt.attempts[-1].launch_id
-        root = self.workspace / ("replay" if replay else "runs") / launch / "PVsyst8.1_Data"
-        return read_regular(root / RESULT, within=self.workspace)
+        return self.workspace / ("replay" if replay else "runs") / launch / "PVsyst8.1_Data"
+
+    def results(self, receipt: NativeReceipt, *, replay: bool = False) -> bytes:
+        return read_regular(self._run_root(receipt, replay) / RESULT, within=self.workspace)
+
+    def pdf_report(self, receipt: NativeReceipt, *, replay: bool = False) -> bytes | None:
+        path = self._run_root(receipt, replay) / PDF_REPORT
+        if not path.exists():
+            return None
+        data = read_regular(path, within=self.workspace)
+        require(data.startswith(b"%PDF-"), "invalid or missing official PDF report")
+        return data

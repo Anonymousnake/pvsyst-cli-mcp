@@ -7,9 +7,10 @@ from pathlib import Path
 import re
 from typing import Protocol
 
-from ..domain import NativeExecutionPlan, NativeReceipt, Runtime, require
+from ..domain import NativeExecutionPlan, NativeReceipt, PdfReportSpec, Runtime, require
 from .materialize import (
-    RESULT, check_inventory, create_workspace, digest, guard_path, inventory, one, read_regular, relative, write_input,
+    PDF_REPORT, RESULT, check_inventory, create_workspace, digest, guard_path, inventory, one, read_regular,
+    relative, write_input,
 )
 from .outputs import emit_sfi
 from .readback import observe
@@ -22,19 +23,30 @@ from .windows import check_build, profile_ini, profile_queue, protect_profile, r
 class Simulation:
     workspace: Path
     plan: NativeExecutionPlan
+    pdf: PdfReportSpec | None = None
 
     @property
     def result(self) -> Path:
         return self.workspace / RESULT
+
+    @property
+    def pdf_report(self) -> Path:
+        return self.workspace / PDF_REPORT
 
     def path(self, role: str) -> Path:
         return self.workspace / relative(one(self.plan, role))
 
     def arguments(self) -> list[str]:
         step = "hour" if self.plan.output.cadence_seconds == 3600 else "subhour"
-        return ["run-simulation", f"-w:{self.workspace}", f"-p:{self.path('PRJ').name}",
+        args = ["run-simulation", f"-w:{self.workspace}", f"-p:{self.path('PRJ').name}",
                 f"-v:{self.path('variant').suffix[1:].upper()}", f"-isf:{self.path('SFI')}",
                 f"-imf:{self.path('MET')}", f"-ts:{step}", "-rst:1", f"-ocf:{self.result}"]
+        if self.pdf is not None:
+            args.append(f"-rl:{self.pdf.language}")
+            if self.pdf.pages:
+                args.append(f"-rp:{','.join(self.pdf.pages)}")
+            args.append(f"-rpf:{self.pdf_report}")
+        return args
 
 
 class Transport(Protocol):
@@ -106,14 +118,15 @@ class NativeBackend:
 
     @contextmanager
     def request(self, plan: NativeExecutionPlan, *, request_id: str, original_request_sha256: str,
-                effective_request_sha256: str):
+                effective_request_sha256: str, pdf: PdfReportSpec | None = None):
+        require(pdf is None or type(pdf) is PdfReportSpec, "invalid PDF report specification")
         with self._locked() as (profile, database):
             launch = Launch(database, self.case_sha256, self.budget, request_id, plan,
                             original_request_sha256, effective_request_sha256)
             try:
                 root = self.workspace / launch.launch_id / "PVsyst8.1_Data"
                 guard_path(root, within=self.workspace)
-                run = WorkspaceRun(Simulation(root, plan), launch, profile, self.transport, self.inputs)
+                run = WorkspaceRun(Simulation(root, plan, pdf=pdf), launch, profile, self.transport, self.inputs)
                 if launch.run_id is not None:
                     run.replay()
                 yield run
@@ -126,6 +139,7 @@ class NativeBackend:
 class WorkspaceRun:
     def __init__(self, simulation, launch, profile, transport, inputs):
         self.simulation = simulation
+        self.expect_pdf = simulation.pdf is not None
         self.launch = launch
         self.profile = profile
         self.transport = transport
@@ -144,7 +158,8 @@ class WorkspaceRun:
     def replay(self) -> None:
         require(self.launch.run_id is not None, "missing sealed run ID")
         self._inputs()
-        self.replayed = self.launch.seal(observe(self.simulation.workspace, self.simulation.plan))
+        observations = observe(self.simulation.workspace, self.simulation.plan, expect_pdf=self.expect_pdf)
+        self.replayed = self.launch.seal(observations)
         self.phase = "sealed"
 
     def materialize_inputs(self) -> None:
@@ -184,12 +199,12 @@ class WorkspaceRun:
 
     def readback_and_verify(self) -> None:
         require(self.phase == "completed", "missing completed native process")
-        self.observations = observe(self.simulation.workspace, self.simulation.plan)
+        self.observations = observe(self.simulation.workspace, self.simulation.plan, expect_pdf=self.expect_pdf)
         self.phase = "verified"
 
     def seal_receipt(self) -> NativeReceipt:
         require(self.phase == "verified", "mandatory_readback")
-        inventory(self.simulation.workspace, self.simulation.plan, completed=True)
+        inventory(self.simulation.workspace, self.simulation.plan, completed=True, expect_pdf=self.expect_pdf)
         data = read_regular(self.simulation.result, within=self.simulation.workspace)
         require(digest(data) == self.observations[2], "result changed before sealing")
         receipt = self.launch.seal(self.observations)

@@ -185,6 +185,9 @@ def _timestamp(token, offset, calendar):
 
 
 def _interval_scale(series, unit, cadence):
+    if series.variable == "SOC_End":
+        require(series.unit == "frac" and unit in ("", "frac", "ratio", "-", "%"), "inconsistent native units")
+        return 0.01 if unit == "%" else 1
     if unit == "kW" and series.unit == "kWh" and domain.VARIABLE_UNITS.get(series.variable) == "kWh":
         return cadence / 3600
     aliases = {"\u00b0C": "degC", "W/m\u00b2": "W/m2", "\u00b0": "deg"}
@@ -192,11 +195,13 @@ def _interval_scale(series, unit, cadence):
     return 1
 
 
-def _interval_sample(token, scale):
+def _interval_sample(token, scale, variable):
     token = token.strip()
     require(re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", token),
             "invalid native interval sample")
-    value = float(token) * scale
+    # Match native division exactly. Multiplying by 0.01 can round to a different float.
+    value = float(token)
+    value = value / 100.0 if variable == "SOC_End" and scale == 0.01 else value * scale
     require(isfinite(value), "non-finite native interval sample")
     if value == 0:
         require(not re.search(r"[1-9]", token.lower().partition("e")[0]), "native interval underflow")
@@ -254,7 +259,8 @@ def _check_intervals(data, receipt, offset):
         require(_timestamp(row[0].strip(), offset, output.calendar) == output.start_utc + count * output.cadence_seconds,
                 "inconsistent interval timestamp")
         for (channel, scale), token in zip(columns, row[1:], strict=True):
-            require(_interval_sample(token, scale) == channel.samples[count], "inconsistent interval sample")
+            require(_interval_sample(token, scale, channel.variable) == channel.samples[count],
+                    "inconsistent interval sample")
         count += 1
     require(count == output.interval_count, "incomplete interval coverage")
 
@@ -300,6 +306,8 @@ def _asset_index(artifact, read):
         if asset.role == "native":
             identifier = asset.name.split("/", 2)[1]
             native.setdefault(identifier, {})[asset.sha256] = asset.name
+        elif asset.role == "report" and asset.name.lower().endswith(".pdf"):
+            require(read(asset.name).startswith(b"%PDF-"), "invalid PDF report")
         elif asset.role == "evidence":
             sources[asset.name] = asset.sha256
         elif asset.role == "settlement":
