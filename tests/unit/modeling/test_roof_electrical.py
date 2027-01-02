@@ -7,9 +7,10 @@ from unittest.mock import Mock, patch
 
 from pvsyst_auto import domain
 from pvsyst_auto.modeling import expand_wiring, solve, validate_electrical
+from pvsyst_auto.modeling.project import Field, _local_tables
 from pvsyst_auto.modeling.roof import RoofOptions, cluster_roof_orientations, plan_roof_layout
 from pvsyst_auto.native.codecs import decode_component
-from tests.support.electrical import KernelCase, known_kernel
+from tests.support.electrical import KernelCase, known_kernel, roof_grid
 from tests.support.plant import inverter_sample, panel_sample
 
 
@@ -119,6 +120,14 @@ class LayoutTests(KernelCase):
             self.assertAlmostEqual(second[0][1] - first[0][1], pitch)
             self.assertAlmostEqual(second[0][2], elevation)
             self.assertAlmostEqual(second[2][2], elevation + 1)
+
+    def test_flush_exact_depth_keeps_horizontal_clearance(self):
+        if hasattr(self, "fixture"):
+            self.fixture.pack_roof_grid_rs = roof_grid
+        g = domain.GeometrySpec("deck", 2, 4, table_columns=1)
+        field = Field("ci_roof", 0, 0, 2, 4, 8, 2, 1, 2, 1, 1, 0, 0)
+        plane = replace(DECK, tilt_deg=0, module_capacity=2)
+        self.assertEqual(_local_tables(plane, field, g), ((0, 0, 8), (0, 2, 8)))
 
     def test_cutout_crossing_a_boundary_and_clearance(self):
         plane = replace(DECK, tilt_deg=0)

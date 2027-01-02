@@ -14,7 +14,7 @@ from .electrical import validate_electrical
 from .ground import GroundFitError, GroundOptions, plan_ground_layout
 from .reconcile import reconcile
 from .roof import RoofFitError, RoofOptions, plan_roof_layout
-from .scene import panel_dimensions, rack_sizes, resolve_scene, table_columns
+from .scene import _MIN_TABLE_GAP_M, _row_capacity, panel_dimensions, rack_sizes, resolve_scene, table_columns
 from .wiring import (
     array_circuits, check_capacity, checked_circuits, component_pool, physical_inverters, study_components,
 )
@@ -105,8 +105,7 @@ def _fixed_grid(design, geometry, quantity, size, width, depth):
         columns = 1
         if not geometry.boundary and not geometry.exclusions:
             margin = 2 * geometry.setback_m
-            available = math.floor((width - margin + 1e-7) / across)
-            columns = table_columns(quantity // rows, available, depth - margin, projected, pitch)
+            columns = table_columns(quantity // rows, width - margin, across, depth - margin, projected, pitch)
     require(quantity % (columns * rows) == 0,
             f"{quantity} modules cannot fill complete {columns} x {rows} tables on {geometry.plane_id}")
     return columns, rows, pitch
@@ -474,9 +473,6 @@ def _geometry(ledger, plane, field):
     return geometry
 
 
-_MIN_TABLE_GAP_M = 0.02
-
-
 def _roof_tables(plane, field, geometry, boundary, count):
     length = field.rows * field.module_length_m
     projected = length * math.cos(math.radians(plane.tilt_deg))
@@ -486,19 +482,20 @@ def _roof_tables(plane, field, geometry, boundary, count):
     mounting = "raised" if raised else "flush"
     local = replace(plane, azimuth_deg=0, module_capacity=count)
 
-    def pack(col_gap, row_gap):
+    def pack(row_gap):
+        col_gap = _MIN_TABLE_GAP_M if count > 1 else 0
         options = RoofOptions(field.columns * field.module_width_m, length, col_gap, row_gap,
                               geometry.setback_m, geometry.clearance_m, field.elevation_m, mounting)
         return plan_roof_layout(boundary, geometry.exclusions, plane=local, options=options)
 
-    if count > 1:
+    if count > 1 and not raised:
         try:
-            tables = pack(_MIN_TABLE_GAP_M, max(0, gap) if raised else _MIN_TABLE_GAP_M)
+            tables = pack(_MIN_TABLE_GAP_M)
             if len(tables) >= count:
                 return tuple(table[0] for table in tables[:count])
         except RoofFitError:
             pass
-    tables = pack(0, max(0, gap) if raised else 0)
+    tables = pack(gap if raised else 0)
     return tuple(table[0] for table in tables[:count])
 
 
@@ -508,18 +505,24 @@ def _ground_tables(plane, field, geometry, boundary, count):
         from pvsyst_auto.native.kernel import offset_polygon_2d_rs
 
         cutouts = tuple(tuple(map(tuple, offset_polygon_2d_rs(ring, geometry.clearance_m))) for ring in cutouts)
+    rectangle = not geometry.boundary and not cutouts
     options = GroundOptions(plane.tilt_deg, 0, field.pitch_m, field.module_width_m, field.module_length_m,
                             field.rows, field.elevation_m, setback_m=geometry.setback_m,
-                            max_table_columns=geometry.table_columns)
+                            max_table_columns=None if rectangle else geometry.table_columns)
     tables = plan_ground_layout(boundary, cutouts, options=options)
     width = field.columns * field.module_width_m
+    step = width + _MIN_TABLE_GAP_M
     points = []
     for table in tables:
         left = min(p[0] for p in table)
-        span = max(p[0] for p in table) - left
+        # The kernel rounds strips down to whole modules. Only a clear rectangle has a known free remainder.
+        right = field.width_m - geometry.setback_m if rectangle else max(p[0] for p in table)
         front = -max(p[1] for p in table)
-        for index in range(math.floor((span + 1e-7) / width)):
-            points.append((left + index * width, front, field.elevation_m))
+        if points and abs(points[-1][1] - front) <= 1e-7:
+            left = max(left, points[-1][0] + step)
+        fit = _row_capacity(right - left, width, _MIN_TABLE_GAP_M)
+        for index in range(fit):
+            points.append((left + index * step, front, field.elevation_m))
             if len(points) == count:
                 return tuple(points)
     return tuple(points)

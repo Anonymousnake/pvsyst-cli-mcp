@@ -8,7 +8,12 @@ from unittest.mock import Mock, patch
 
 from pvsyst_auto import domain
 from pvsyst_auto.modeling.ground import GroundOptions, plan_ground_layout
+from pvsyst_auto.modeling.project import _field, _local_tables
+from pvsyst_auto.modeling.scene import _positions, rack_sizes
 from pvsyst_auto.modeling.shading import annual_shading, directional_shading
+from pvsyst_auto.modeling.wiring import Circuit
+from tests.support.electrical import SurveyCase
+from tests.support.plant import panel_sample
 
 
 class GroundLayoutTests(unittest.TestCase):
@@ -118,6 +123,43 @@ class GroundLayoutTests(unittest.TestCase):
                 kernel.plan_ground_polygon_layout_rs.return_value = [row]
                 with self.subTest(row=row), self.assertRaises(ValueError):
                     plan_ground_layout(self.parcel, (), options=options)
+
+
+class TablePlacementTests(SurveyCase):
+    def test_split_rows_reserve_only_internal_gaps(self):
+        panel = panel_sample("Mono", "0.992", "1.956").snapshot
+
+        def place(width, series=13, columns=None):
+            g = domain.GeometrySpec("yard", width, 15, 30, pitch_m=6, table_columns=columns)
+            design = domain.DirectDesignSpec("site", "fixed_ground", geometry=(g,))
+            strings = tuple(domain.StringAssignment(str(i), "yard", "Mono", series, "inv", i + 1) for i in range(4))
+            circuit = Circuit("array", "yard", panel, None, strings)
+            field = _field(design, g, (circuit,), None)
+            self.assertEqual(field.columns, 4)
+            return _local_tables(domain.Plane("yard", 30, 0, circuit.module_count, "survey"), field, g)
+
+        for width, per_row in ((25, 6), (23.908, 6), (23.85, 5)):
+            points = place(width)
+            first = [x for x, y, _ in points if y == points[0][1]]
+            self.assertEqual((len(points), len(first)), (13, per_row))
+            for left, right in zip(first, first[1:]):
+                self.assertAlmostEqual(right - left - 3.968, 0.02)
+        with self.assertRaisesRegex(ValueError, "maximum 60 modules, target 64 modules"):
+            place(23.85, series=16, columns=4)
+
+    def test_detailed_zero_gap_requires_one_bay_per_row(self):
+        g = domain.GeometrySpec("yard", 6, 5, pitch_m=3)
+        mount = domain.PlaneMount("yard", "portrait", 0, 0, "fixed")
+        strings = (domain.StringAssignment("s", "yard", "Mono", 9, "inv", 1),)
+        circuit = Circuit("array", "yard", panel_sample("Mono").snapshot, None, strings)
+        (rack,), _ = rack_sizes(g, mount, (circuit,), 6, 5, "fixed_ground")
+        self.assertEqual(rack.columns, 1)  # Two 3-column tables would touch.
+        bays = [((rack, 1),)] * 2
+        narrow = replace(g, width_m=2, depth_m=2)
+        with self.assertRaisesRegex(ValueError, "insufficient space"):
+            _positions(narrow, mount, narrow, bays)
+        blocked = replace(narrow, depth_m=5, exclusions=(((0, 0), (1, 0), (1, 5), (0, 5)),))
+        self.assertEqual([(x, y) for _, x, y, *_ in _positions(blocked, mount, blocked, bays)], [(1, 0), (1, 3)])
 
 
 class ShadingTests(unittest.TestCase):

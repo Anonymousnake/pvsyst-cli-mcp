@@ -45,10 +45,12 @@ def _check_power(plan, inputs, observed):
     production = max(channels["EArray"]) if plan.model.spec.intent.export_limit_kw == 0 else max(grid)
     if ("EBatCh" in channels or "E_User" in channels) and max(grid) <= 0:
         production = max(max(channels["EArray"]), max(output))
-    require(limit > 0 and production > 0, "inconsistent_results: missing positive production")
+    require(production > 0, "inconsistent_results: missing positive production")
     discharge = channels.get("EBatDis", repeat(0, len(grid)))
-    require(all(export <= max(0.0, ac) + dis + 0.001 and ac <= limit + 0.001
-                for export, ac, dis in zip(grid, output, discharge, strict=True)),
+    # PVsyst can slightly exceed PMaxOUT at the clipping knee. Keep the export balance tight.
+    ceiling = limit + max(0.001, 0.005 * limit)
+    require(limit > 0 and all(export <= max(0.0, ac) + dis + 0.001 and ac <= ceiling
+                              for export, ac, dis in zip(grid, output, discharge, strict=True)),
             "inconsistent_results: AC excess")
 
 

@@ -213,6 +213,11 @@ class _Rack:
 _MIN_TABLE_GAP_M = 0.02
 
 
+def _row_capacity(span, width, gap):
+    """Allow a gap between adjacent items, with no gap at either end."""
+    return math.floor((span + gap + 1e-7) / (width + gap))
+
+
 def rack_sizes(g, mount, circuits, width, depth, family):
     """Keep module dimensions on the PAN. All orientation and gaps are applied per table."""
     rows = g.module_rows or 1
@@ -236,15 +241,14 @@ def rack_sizes(g, mount, circuits, width, depth, family):
         require(not remainder, f"{c.id}: incomplete module rows or Dome pair")
         columns = g.table_columns
         if columns is None:
-            available = math.floor((span + mount.spacing_x_m + 1e-7) / (cell + mount.spacing_x_m))
-            columns = 1 if g.exclusions or g.boundary else table_columns(units, available, run, footprint, pitch)
+            columns = 1 if g.exclusions or g.boundary else table_columns(
+                units, span, cell, run, footprint, pitch, mount.spacing_x_m)
         count, remainder = divmod(units, columns)
         require(not remainder, f"{c.id}: incomplete {columns} x {rows} table")
         across = columns * cell + (columns - 1) * mount.spacing_x_m
         if (mount.mounting == "flush" and g.pitch_m is None and mount.spacing_y_m == 0
                 and count > 1):
-            step_x = _MIN_TABLE_GAP_M if mount.spacing_x_m == 0 else mount.spacing_x_m
-            per_row = max(1, math.floor((span + step_x + 1e-7) / (across + step_x)))
+            per_row = max(1, _row_capacity(span, across, mount.spacing_x_m or _MIN_TABLE_GAP_M))
             band_count = math.ceil(count / per_row)
             spaced = footprint + _MIN_TABLE_GAP_M * math.cos(math.radians(g.tilt_deg))
             if band_count <= 1 or footprint + (band_count - 1) * spaced <= run + 1e-7:
@@ -253,20 +257,27 @@ def rack_sizes(g, mount, circuits, width, depth, family):
     return tuple(racks), pitch
 
 
-def table_columns(units, available, depth, projected, pitch):
-    """Choose the widest complete table that fits, including side-by-side tables."""
+def table_columns(units, span, cell, depth, projected, pitch, spacing_x_m=0.0):
+    """Choose the widest complete table that fits, including side-by-side clearance."""
+    available = _row_capacity(span, cell, spacing_x_m)
     bands = 1 + math.floor((depth - projected + 1e-7) / max(projected, pitch))
     if available <= 0 or bands <= 0:
         return 1
-    best = 1
+    best = (False, False, 1)
     for divisor in range(1, min(available, math.isqrt(units)) + 1):
         if units % divisor:
             continue
         for columns in (units // divisor, divisor):
-            if best < columns <= available and units // columns <= bands * (available // columns):
-                best = columns
-    # The existing placement check reports exact capacity for an infeasible site.
-    return best
+            if columns > available:
+                continue
+            width = columns * cell + (columns - 1) * spacing_x_m
+            per_row = _row_capacity(span, width, spacing_x_m or _MIN_TABLE_GAP_M)
+            count = units // columns
+            # Keep the nominal grouping for capacity diagnostics if no spaced layout fits.
+            fits = count <= bands * per_row
+            nominal = count <= bands * (available // columns)
+            best = max(best, (fits, nominal, columns))
+    return best[2]
 
 
 def _bindings(racks, mount, field, features, arrays, bifacial):
@@ -362,7 +373,11 @@ def _positions(g, mount, field, bays):
         try:
             return tuple(_pack_positions(g, mount, field, items, _MIN_TABLE_GAP_M))
         except ValueError:
-            pass
+            # A cutout may require the original grid, but no two bays may share a row on it.
+            positions = tuple(_pack_positions(g, mount, field, items, 0.0))
+            if len({y for _, _, y, *_ in positions}) != len(positions):
+                raise
+            return positions
     return tuple(_pack_positions(g, mount, field, items, mount.spacing_x_m))
 
 

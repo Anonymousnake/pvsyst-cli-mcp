@@ -15,6 +15,7 @@ from pvsyst_auto.native.compiler import compile_field, verify_scene
 from pvsyst_auto.native.conversion import _label_site, _validate_site
 from pvsyst_auto.native.engine import NativeFiles
 from pvsyst_auto.native.materialize import check_inventory
+from pvsyst_auto.native.scene import _module_name
 from pvsyst_auto.native.session import NativeWorkspaceSession, compile_native_plan
 from pvsyst_auto.native.variant import _check_system, blocks, lines, number, own_fields, saved_model, single, site_identifier, value
 from tests.support.electrical import SurveyCase
@@ -139,8 +140,14 @@ class FieldCompilationTests(SurveyCase):
                 self.assertEqual(value(array, "RSCablageCh"), f"{expected:.3f}")
             self.assertIsNotNone(result.observed)
 
+    def test_invalid_scene_component_names(self):
+        for name in ("", " PAN", "PAN ", "A\tB", "A;B"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "invalid scene component name"):
+                _module_name(name, 0.992, 1.956)
+
     def test_routed_subarray_and_inverter_wiring(self):
-        raw = dict(module="Larch-36", inverter="DeltaPort",
+        self.panel = panel_sample("GCL-P6/72-330", "0.992", "1.956")
+        raw = dict(module=self.panel.snapshot.model, inverter="DeltaPort",
                    subarrays=[dict(id=key, plane_id="Yard", wiring=dict(modules_per_string=12, string_count=2))
                               for key in ("A", "B")],
                    losses=dict(dc_wiring_mohm=[
@@ -160,6 +167,7 @@ class FieldCompilationTests(SurveyCase):
         compiled = compile_field(model, fields, (), self.station, self.weather, self.met, self.sit,
                                  self.panel.data, self.inverter.data)
         result = self.roundtrip(model, (), compiled)
+        self.assertIn(b"PanneauPVName=GCL-P6/72-330;0.992;1.956", result.inputs["Field.SHD"])
         rows = lines(result.variant)
         self.assertEqual([value(a, "RSCablageCh") for a in blocks(rows, "pvSubArray")], ["72.125", "83.250"])
         self.assertEqual([r for r in single(rows, "pvCircuit") if r.startswith(("Length=", "StdCrossSect="))],
@@ -178,6 +186,7 @@ class FieldCompilationTests(SurveyCase):
             saved_model(result.plan, {**result.inputs, "Field.VC0": changed})
 
     def test_zero_dc_wiring_resistance_roundtrips(self):
+        self.panel = panel_sample("JAM72S30-550/MR (+)")
         result = self.compile(wiring_loss=0.0)
         self.assertTrue(all(value(array, "RSCablageCh") == "0.000"
                             for array in blocks(lines(result.variant), "pvSubArray")))
@@ -255,6 +264,7 @@ class FieldCompilationTests(SurveyCase):
             self.assertEqual(NativeFiles.capacity(imported, dict(inventory.inputs), inventory.dependencies),
                              NativeFiles.ratings(model, components=components))
         for old, new in ((b"CollectorWidth=4.230", b"CollectorWidth=6.700"), (b"Faces=-1,0,1,2", b"Faces=-1,0,2,1"),
+                         (b"PanneauPVName=Wide;", b"PanneauPVName= Wide;"),
                          (b"Point_3=0.0,8.0", b"Point_3=0.0,9.0")):
             with self.subTest(old=old), self.assertRaises(ValueError):
                 verify_scene(result.variant.replace(old, new), result.inputs["Field.SHD"].replace(old, new), model, ())

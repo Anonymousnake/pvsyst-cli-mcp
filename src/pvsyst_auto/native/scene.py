@@ -5,7 +5,6 @@ from dataclasses import dataclass
 from decimal import Decimal
 import json
 import math
-import re
 
 from .. import domain
 from ..domain import require
@@ -20,7 +19,13 @@ def _point(point):
     return ",".join(f"{value:.6f}" for value in point)
 
 
+def _check_module_name(name):
+    require(isinstance(name, str) and name and name == name.strip() and name.isprintable() and ";" not in name,
+            "invalid scene component name")
+
+
 def _module_name(name, width, length):
+    _check_module_name(name)
     return f"{name};{width:.15g};{length:.15g}"
 
 
@@ -116,7 +121,6 @@ def _partition(table, mount):
 def _table_rows(index, table, field, panel, dimensions, mount, pair=None, main=False):
     width, length = dimensions
     _check_dimensions(table, mount, width, length)
-    require(re.fullmatch(r"[\w. -]+", panel), "invalid scene component name")
     track = mount.tracking
     long_shed, larg_shed = _spans(table, mount)
     kind, flags = "pvShdArrayTable", "$02200024"
@@ -206,8 +210,9 @@ def _fields(rows):
     for row in rows:
         key, sep, value = row.partition("=")
         if sep:
-            require(key.strip() not in fields, "duplicate scene field " + key)
-            fields[key.strip()] = value.strip()
+            key = key.strip()
+            require(key not in fields, "duplicate scene field " + key)
+            fields[key] = value if key == "PanneauPVName" else value.strip()
     return fields
 
 
@@ -262,6 +267,7 @@ def _verify_table(kind, fields, table, plane, pitch, panel, orient, pair):
     mount = orient.mount
     track = mount.tracking
     module, width, length = fields.get("PanneauPVName", "").rsplit(";", 2)
+    _check_module_name(module)
     require(module == panel, "saved table PAN mismatch")
     _check_dimensions(table, mount, float(width), float(length))
     module_orient = ("moLandscape", "moLandScape") if mount.orientation == "landscape" else ("moPortrait",)

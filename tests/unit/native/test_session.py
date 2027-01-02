@@ -74,14 +74,22 @@ class ExportContractTests(unittest.TestCase):
                    b"BatteryFile=Battery.BTR\nFileName=External.csv")
         self.assertEqual(materialize._references(variant, "variant").keys(), {"battery.btr", "external.csv"})
 
-    def test_storage_production_with_only_grid_imports(self):
+    def check_power(self, *, count=1, **channels):
         spec = SimpleNamespace(intent=SimpleNamespace(export_limit_kw=None))
-        model = SimpleNamespace(spec=spec, inverters=(Inverter("inv", "Grid", 1),))
+        model = SimpleNamespace(spec=spec, inverters=tuple(Inverter(str(i), "Grid", 1) for i in range(count)))
         dep = Dependency("OND", "Grid.OND", "a" * 64, True)
         plan = SimpleNamespace(model=model, output=self.contract, dependencies=(dep,))
-        channels = dict(E_Grid=(-0.2, -0.1), EOutInv=(0, 0), EArray=(0, 2), EBatCh=(0, 2))
         series = tuple(domain.IntervalSeries(k, "kWh", (0, 3600), v) for k, v in channels.items())
-        _check_power(plan, {dep.name: b"Model=Grid\nPMaxOUT=5"}, SimpleNamespace(series=series))
+        _check_power(plan, {dep.name: b"Model=Grid\nPMaxOUT=15"}, SimpleNamespace(series=series))
+
+    def test_storage_production_with_only_grid_imports(self):
+        self.check_power(E_Grid=(-0.2, -0.1), EOutInv=(0, 0), EArray=(0, 2), EBatCh=(0, 2))
+
+    def test_inverter_clipping_tolerance_preserves_export_balance(self):
+        self.check_power(E_Grid=(15, 15), EOutInv=(15.027, 15.075))
+        for count, ac, export in ((1, 15.2, 15), (1, 15, 15.002), (0, 0.001, 0.001)):
+            with self.subTest(ac=ac, export=export), self.assertRaisesRegex(ValueError, "inconsistent_results: AC excess"):
+                self.check_power(count=count, E_Grid=(0, export), EOutInv=(0, ac))
 
     def test_optional_pdf_and_battery_inventory(self):
         files = (("PRJ", "A.PRJ", b"project"), ("variant", "A.VC0", b"BatteryFile=Cell.BTR"),
