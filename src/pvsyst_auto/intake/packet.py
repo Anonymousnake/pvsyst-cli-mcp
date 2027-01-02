@@ -403,6 +403,10 @@ def _design_origins(raw, design, site_file, wiring_file):
         if value is not None:
             default = "default_" + key if getattr(raw, key) is None else None
             yield _origin(key, _display(key, value), default=default)
+    if not isinstance(design, domain.DetailedDesignSpec):
+        default_uc = 29 if design.family == "fixed_ground" else 20
+        note = "开敞支架默认热损系数" if design.family == "fixed_ground" else "屋面安装默认热损系数"
+        yield _origin("losses.u_const", f"{default_uc} W/m²K", default="default_u_const", note=note)
 
 
 def _file_origins(decoded):
@@ -487,7 +491,7 @@ def _assemble(design, decoded, station, site_file, snapshots, intervals, native=
     resolved = _resolved_design(design, station, decoded, wiring)
     if isinstance(resolved, domain.DetailedDesignSpec):
         if not resolved.provenance:
-            resolved = replace(resolved, provenance=tuple(feature_origins(resolved.features)))
+            resolved = replace(resolved, provenance=tuple(feature_origins(resolved.features, family=resolved.family)))
         resolved = claims.roof_mounts(resolved, components)
     origins = list(_design_origins(design, resolved, site_file, wiring_file))
     origins.extend(equipment)

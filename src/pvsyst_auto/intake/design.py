@@ -83,6 +83,8 @@ def _obstacle(value, index):
 def _horizon(value):
     if isinstance(value, dict) and value.get("provider") == "pvgis":
         raise ValueError("resolve online horizon provider before parse_features")
+    if isinstance(value, dict) and value.get("provider") == "dem":
+        raise ValueError('use horizon={"dem": {...}} for DEM terrain profiles or horizon={"provider": "pvgis"}')
     raw = _object(value, "horizon", {"enabled", "points_deg", "dem", "name"})
     if "enabled" in raw:
         require(len(raw) == 1 and raw["enabled"] is False, "horizon.enabled must be false and used alone")
@@ -155,7 +157,7 @@ def _ac_wiring(value):
     return _record(domain.CableSpec, cable, path, material="copper")
 
 
-def _losses(raw):
+def _losses(raw, family="fixed_ground"):
     params = {k: v for k, v in raw.items() if k not in DC_KEYS}
     if "dc_wiring_mohm" in params:
         path = "losses.dc_wiring_mohm"
@@ -168,7 +170,8 @@ def _losses(raw):
         path = "losses.transformers"
         stages = _object(params["transformers"], path, {"mv", "hv"})
         params["transformers"] = _record(domain.Transformers, {k: _transformer(v, k) for k, v in stages.items()}, path)
-    return _record(domain.PhysicalLossSpec, params, "losses")
+    default_uc = 29.0 if family == "fixed_ground" else 20.0
+    return _record(domain.PhysicalLossSpec, params, "losses", u_const=default_uc)
 
 
 def component_reference(value, kind, path, *, source_id=None):
@@ -303,14 +306,16 @@ def parse_features(data: dict[str, object], *, geometry: tuple[domain.GeometrySp
     for ref in references:
         key = ref.kind, ref.source_id
         refs[key] = _with_limits(refs[key], ref, ref.source_id) if key in refs else ref
-    mounts = tuple(_mount(plane, raw, data.get("family", "fixed_ground"))
+    family = data.get("family", "fixed_ground")
+    mounts = tuple(_mount(plane, raw, family)
                    for plane, raw in zip(geometry, planes, strict=True))
     obstacles = tuple(_obstacle(v, i) for i, v in enumerate(_array(data.get("obstacles", []), "obstacles")))
     horizon = _horizon(data["horizon"]) if "horizon" in data else None
     bifacial = _bifacial(data["bifacial"], "bifacial") if "bifacial" in data else None
     arrays = tuple(_subarray(v, i, data, refs) for i, v in enumerate(_array(data.get("subarrays", []), "subarrays")))
     storage = _storage(data["storage"], refs) if "storage" in data else None
-    features = domain.DesignFeatures(mounts, obstacles, horizon, bifacial, arrays, _losses(losses), storage=storage)
+    features = domain.DesignFeatures(mounts, obstacles, horizon, bifacial, arrays, _losses(losses, family),
+                                     storage=storage)
     _check_bifacial_inputs(features)
     return features
 
@@ -342,8 +347,9 @@ def _origin(path, value, supplied, source=None):
     return domain.InputProvenance(path, text, "system_default", source or "default_" + path.rsplit(".", 1)[-1])
 
 
-def _properties(record, path, raw):
+def _properties(record, path, raw, *, default_overrides=None):
     identifiers = ("id", "plane_id") if isinstance(record, domain.PlaneMount) else ("id",)
+    overrides = default_overrides or {}
     for member in fields(record):
         key = member.name
         value = getattr(record, key)
@@ -360,7 +366,8 @@ def _properties(record, path, raw):
             child = raw.get(key, {}) if raw is not None else None
             yield from _properties(value, name, child)
         elif value is not None:
-            supplied = key in raw if raw is not None else value != member.default
+            default_value = overrides.get(key, member.default)
+            supplied = key in raw if raw is not None else value != default_value
             yield _origin(name, value, supplied)
         elif isinstance(record, domain.PhysicalLossSpec):
             yield _origin(name, "off", False)
@@ -370,10 +377,12 @@ def _properties(record, path, raw):
             yield _origin(name, "inherited", False, source)
 
 
-def feature_origins(features, data=None):
+def feature_origins(features, data=None, *, family=None):
     """Use key presence for JSON inputs and declared defaults for typed inputs."""
-    planes = _planes(data, features.mounts) if data is not None else [None] * len(features.mounts)
+    has_data = data is not None
+    planes = _planes(data, features.mounts) if has_data else [None] * len(features.mounts)
     data = data or {}
+    eff_family = family or data.get("family", "fixed_ground")
     for mount, raw in zip(features.mounts, planes, strict=True):
         yield from _properties(mount, "geometry." + mount.plane_id, raw)
     for i, obstacle in enumerate(features.obstacles):
@@ -403,4 +412,6 @@ def feature_origins(features, data=None):
         battery = features.storage.battery
         yield _origin("storage.battery", battery.source_id if battery else "auto-LFP", battery is not None)
         yield from _properties(features.storage, "storage", raw)
-    yield from _properties(features.losses, "losses", data.get("losses"))
+    raw_losses = data.get("losses", {}) if has_data else None
+    default_uc = 29.0 if eff_family == "fixed_ground" else 20.0
+    yield from _properties(features.losses, "losses", raw_losses, default_overrides={"u_const": default_uc})

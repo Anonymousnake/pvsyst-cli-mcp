@@ -608,7 +608,8 @@ def hourly_year(year):
 
 def clamp_dhi(ghi, dhi):
     """Allow only rounding and low-light discrepancies in imported hourly data."""
-    require(dhi - ghi <= (15 if ghi < 30 else 2), "DHI exceeds GHI beyond twilight or rounding tolerance")
+    limit = 15.0 if ghi < 30 else (max(5.0, 0.08 * ghi) if ghi < 100 else max(2.0, 0.02 * ghi))
+    require(dhi - ghi <= limit, "DHI exceeds GHI beyond twilight or rounding tolerance")
     return min(ghi, dhi)
 
 

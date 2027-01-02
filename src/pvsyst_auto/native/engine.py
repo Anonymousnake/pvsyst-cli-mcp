@@ -489,6 +489,7 @@ class NativeFiles:
     roots = staticmethod(catalog.discover_pvsyst_roots)
     resolve_component = staticmethod(catalog.resolve_component_path)
     inspect_component = staticmethod(catalog.inspect_component_file)
+    normalize_nameplate = staticmethod(catalog.normalize_nameplate)
     layout = staticmethod(relative)
     compile = staticmethod(compile_field)
     validate = staticmethod(check_observations)
@@ -596,7 +597,8 @@ class NativeFiles:
     @staticmethod
     def create_component(kind, nameplate):
         builder = {"PAN": "build_pan_text", "OND": "build_ond_text", "BTR": "build_btr_text"}[kind]
-        return getattr(catalog, builder)(**nameplate).encode("utf-8")
+        normalized = catalog.normalize_nameplate(kind, nameplate)
+        return getattr(catalog, builder)(**normalized).encode("utf-8")
 
     @staticmethod
     def station_file(root, reference, extension):

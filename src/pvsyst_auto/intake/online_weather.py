@@ -55,14 +55,22 @@ class OnlineHorizonResult:
     warnings: tuple[str, ...]
 
 
-def _allowed(url):
+def _is_allowed(url):
     parts = parse.urlsplit(url)
-    require(parts.scheme == "https" and parts.netloc in _HOSTS, "expected an allowed HTTPS weather host")
+    return parts.scheme == "https" and parts.netloc in _HOSTS
+
+
+def _allowed(url):
+    require(_is_allowed(url), "expected an allowed HTTPS weather host")
 
 
 class _WeatherRedirect(request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        _allowed(newurl)
+        if not _is_allowed(newurl):
+            host = parse.urlsplit(newurl).netloc or "(unknown)"
+            raise ValueError(
+                f"weather provider redirected to external host {host} (HTTP {code}; upstream service may be under maintenance)"
+            )
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -105,7 +113,57 @@ def _start(latitude, longitude, year, offset):
     return start
 
 
-def _local_hours(start, offset, lookup):
+def _solar_elevation_deg(latitude, longitude, stamp):
+    day = stamp.timetuple().tm_yday
+    hour = stamp.hour + stamp.minute / 60.0
+    gamma = 2.0 * math.pi / 365.0 * (day - 1 + (hour - 12.0) / 24.0)
+    eqtime = 229.18 * (0.000075 + 0.001868 * math.cos(gamma) - 0.032077 * math.sin(gamma)
+                       - 0.014615 * math.cos(2 * gamma) - 0.040849 * math.sin(2 * gamma))
+    decl = (0.006918 - 0.399912 * math.cos(gamma) + 0.070257 * math.sin(gamma)
+            - 0.006758 * math.cos(2 * gamma) + 0.000907 * math.sin(2 * gamma)
+            - 0.002697 * math.cos(3 * gamma) + 0.00148 * math.sin(3 * gamma))
+    tst = (hour * 60.0 + eqtime + 4.0 * longitude) % 1440.0
+    angle = math.radians(tst / 4.0 - 180.0)
+    lat = math.radians(latitude)
+    sine = math.sin(lat) * math.sin(decl) + math.cos(lat) * math.cos(decl) * math.cos(angle)
+    return math.degrees(math.asin(max(-1.0, min(1.0, sine))))
+
+
+def _is_dark_hour(latitude, longitude, utc_start):
+    return all(_solar_elevation_deg(latitude, longitude, utc_start + timedelta(minutes=step)) <= 0.0
+               for step in (0, 30, 60))
+
+
+def _interpolate_fractional_hours(samples, start, minutes, latitude, longitude):
+    weight = minutes / 60
+    count = len(samples) - 1
+    ghi_out = [0.0] * count
+    dhi_out = [0.0] * count
+    dark = ([_is_dark_hour(latitude, longitude, start + i * _HOUR + timedelta(minutes=minutes)) for i in range(count)]
+            if latitude is not None and longitude is not None else [False] * count)
+    for k, (ghi, dhi, _, _) in enumerate(samples):
+        prev_dark = k > 0 and dark[k - 1] and samples[k - 1][0] == 0
+        next_dark = k < count and dark[k] and k + 1 < len(samples) and samples[k + 1][0] == 0
+        left_w = 0.0 if prev_dark else (1.0 if next_dark else weight)
+        right_w = 0.0 if next_dark else (1.0 if prev_dark else 1.0 - weight)
+        if k > 0:
+            ghi_out[k - 1] += ghi * left_w
+            dhi_out[k - 1] += dhi * left_w
+        if k < count:
+            ghi_out[k] += ghi * right_w
+            dhi_out[k] += dhi * right_w
+    result = []
+    for i in range(count):
+        left, right = samples[i], samples[i + 1]
+        ghi = round(ghi_out[i], 4)
+        dhi = min(ghi, round(dhi_out[i], 4))
+        temp = round(left[2] * (1 - weight) + right[2] * weight, 4)
+        wind = round(left[3] * (1 - weight) + right[3] * weight, 2)
+        result.append((ghi, dhi, temp, wind))
+    return result
+
+
+def _local_hours(start, offset, lookup, *, latitude=None, longitude=None):
     """Weight adjacent UTC hours by their overlap with each fixed local hour."""
     shift, minutes = divmod(-offset, 60)
     start += shift * _HOUR
@@ -122,9 +180,7 @@ def _local_hours(start, offset, lookup):
         adjusted |= dhi > ghi
         samples.append((ghi, weather.clamp_dhi(ghi, dhi), temp, wind))
     if minutes:
-        weight = minutes / 60
-        samples = [tuple(round(a * (1 - weight) + b * weight, 4) for a, b in zip(left, right))
-                   for left, right in zip(samples, samples[1:])]
+        samples = _interpolate_fractional_hours(samples, start, minutes, latitude, longitude)
     warnings = (_DHI_WARNING,) if adjusted else ()
     return samples, warnings
 
@@ -145,7 +201,7 @@ def fetch_pvgis_tmy(*, latitude, longitude, utc_offset_minutes, year=2021, disab
         row = rows[((stamp - start) // _HOUR) % 8760]
         return row["G(h)"], row["Gd(h)"], row["T2m"], row["WS10m"]
 
-    return _local_hours(start, utc_offset_minutes, lookup)
+    return _local_hours(start, utc_offset_minutes, lookup, latitude=latitude, longitude=longitude)
 
 
 def fetch_nasa_power(*, latitude, longitude, utc_offset_minutes, year=2023, timeout=30.0, opener=None):
@@ -161,7 +217,7 @@ def fetch_nasa_power(*, latitude, longitude, utc_offset_minutes, year=2023, time
         key = stamp.strftime("%Y%m%d%H")
         return (channel[key] for channel in channels)
 
-    return _local_hours(start, utc_offset_minutes, lookup)
+    return _local_hours(start, utc_offset_minutes, lookup, latitude=latitude, longitude=longitude)
 
 
 def fetch_open_meteo(*, latitude, longitude, utc_offset_minutes, year=2023, timeout=30.0, opener=None):
@@ -183,9 +239,9 @@ def fetch_open_meteo(*, latitude, longitude, utc_offset_minutes, year=2023, time
         # Open-Meteo ERA5 irradiance is preceding-hour [T-1h, T]; T2m & wind are instantaneous at T.
         left = rows[stamp.isoformat(timespec="minutes")]
         right = rows[(stamp + _HOUR).isoformat(timespec="minutes")]
-        return right[0], right[1], round((left[2] + right[2]) / 2, 4), round((left[3] + right[3]) / 2, 4)
+        return right[0], right[1], round((left[2] + right[2]) / 2, 4), round((left[3] + right[3]) / 2, 2)
 
-    return _local_hours(start, utc_offset_minutes, lookup)
+    return _local_hours(start, utc_offset_minutes, lookup, latitude=latitude, longitude=longitude)
 
 
 def format_weather_csv(rows, *, site_name, latitude, longitude, elevation_m, utc_offset_minutes, year,

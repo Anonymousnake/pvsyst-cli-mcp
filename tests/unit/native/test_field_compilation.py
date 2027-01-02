@@ -302,7 +302,7 @@ class FieldCompilationTests(SurveyCase):
     def test_multiple_groups_sharing_physical_inverters_and_non_south_roof(self):
         self.roof()
         result = self.compile()
-        self.assertEqual(result.origins, (((12., 5., 7.),), ((40., 13., 8.),)))
+        self.assertEqual(result.origins, (((-12., -5., 7.),), ((-40., -13., 8.),)))
         self.assertEqual(NativeFiles.ratings(result.plan.model, panel=self.panel.data, inverter=self.inverter.data),
                          dict(dc_kwp=36.822, ac_kw=60))
         rows = lines(result.variant)
@@ -336,7 +336,7 @@ class FieldCompilationTests(SurveyCase):
             changed = result.variant.replace(initial, replacement, 1)
             with self.subTest(initial=initial), self.assertRaises(ValueError):
                 saved_model(result.plan, {**result.inputs, "Field.VC0": changed})
-        for initial, replacement in ((b"NModInHeight=5", b"NModInHeight=4"), (b"DOrigine=40", b"DOrigine=41"),
+        for initial, replacement in ((b"NModInHeight=5", b"NModInHeight=4"), (b"DOrigine=-40", b"DOrigine=-41"),
                                      (b"NoOrient=2", b"NoOrient=1"), (b"Objects=2,3,", b"Objects=2,2,")):
             scene = result.inputs["Field.SHD"]
             changed = scene.replace(initial, replacement)

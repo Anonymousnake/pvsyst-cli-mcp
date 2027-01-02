@@ -474,16 +474,31 @@ def _geometry(ledger, plane, field):
     return geometry
 
 
+_MIN_TABLE_GAP_M = 0.02
+
+
 def _roof_tables(plane, field, geometry, boundary, count):
     length = field.rows * field.module_length_m
     projected = length * math.cos(math.radians(plane.tilt_deg))
     gap = field.pitch_m - projected if field.pitch_m else 0
     require(gap >= -1e-9 or count == 1, "roof pitch below projected table depth")
-    options = RoofOptions(field.columns * field.module_width_m, length, 0, max(0, gap),
-                          geometry.setback_m, geometry.clearance_m, field.elevation_m,
-                          "raised" if gap > 1e-9 else "flush")
+    raised = geometry.pitch_m is not None and gap > 1e-9
+    mounting = "raised" if raised else "flush"
     local = replace(plane, azimuth_deg=0, module_capacity=count)
-    tables = plan_roof_layout(boundary, geometry.exclusions, plane=local, options=options)
+
+    def pack(col_gap, row_gap):
+        options = RoofOptions(field.columns * field.module_width_m, length, col_gap, row_gap,
+                              geometry.setback_m, geometry.clearance_m, field.elevation_m, mounting)
+        return plan_roof_layout(boundary, geometry.exclusions, plane=local, options=options)
+
+    if count > 1:
+        try:
+            tables = pack(_MIN_TABLE_GAP_M, max(0, gap) if raised else _MIN_TABLE_GAP_M)
+            if len(tables) >= count:
+                return tuple(table[0] for table in tables[:count])
+        except RoofFitError:
+            pass
+    tables = pack(0, max(0, gap) if raised else 0)
     return tuple(table[0] for table in tables[:count])
 
 
@@ -549,9 +564,12 @@ def placement(model, field):
         angle = math.radians(plane.azimuth_deg)
         cosine, sine = math.cos(angle), math.sin(angle)
         points = _local_tables(plane, survey, geometry)
-        groups.append(tuple((origin[0] + across * cosine + uphill * sine,
-                             origin[1] - across * sine + uphill * cosine, height)
-                            for across, uphill, height in points))
+        world = ((origin[0] + across * cosine + uphill * sine,
+                  origin[1] - across * sine + uphill * cosine, height)
+                 for across, uphill, height in points)
+        if survey.family == "ci_roof":
+            world = ((-east + 0.0, -north + 0.0, height + 0.0) for east, north, height in world)
+        groups.append(tuple(world))
     require(solved or len({point for group in groups for point in group}) == sum(map(len, groups)),
             "overlapping table origins: check survey coordinates")
     return groups[0] if len(groups) == 1 else tuple(groups)

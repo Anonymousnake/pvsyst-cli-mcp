@@ -210,6 +210,9 @@ class _Rack:
     copies: int
 
 
+_MIN_TABLE_GAP_M = 0.02
+
+
 def rack_sizes(g, mount, circuits, width, depth, family):
     """Keep module dimensions on the PAN. All orientation and gaps are applied per table."""
     rows = g.module_rows or 1
@@ -238,6 +241,14 @@ def rack_sizes(g, mount, circuits, width, depth, family):
         count, remainder = divmod(units, columns)
         require(not remainder, f"{c.id}: incomplete {columns} x {rows} table")
         across = columns * cell + (columns - 1) * mount.spacing_x_m
+        if (mount.mounting == "flush" and g.pitch_m is None and mount.spacing_y_m == 0
+                and count > 1):
+            step_x = _MIN_TABLE_GAP_M if mount.spacing_x_m == 0 else mount.spacing_x_m
+            per_row = max(1, math.floor((span + step_x + 1e-7) / (across + step_x)))
+            band_count = math.ceil(count / per_row)
+            spaced = footprint + _MIN_TABLE_GAP_M * math.cos(math.radians(g.tilt_deg))
+            if band_count <= 1 or footprint + (band_count - 1) * spaced <= run + 1e-7:
+                pitch = max(pitch or 0, spaced)
         racks.append(_Rack(c, rows, columns, across, chord, footprint, count))
     return tuple(racks), pitch
 
@@ -312,8 +323,7 @@ def _fits_site(bounds, boundary, cutouts, g):
         _fits(bounds, ring, inside=False, setback=g.clearance_m) for ring in cutouts)
 
 
-def _positions(g, mount, field, bays):
-    """Pack complete bays on one local grid, reserving the full two-face or swept footprint."""
+def _pack_positions(g, mount, field, bays, table_gap_x):
     rings = (_boundary(g, field), *map(_ring, g.exclusions))
     for ring in rings:
         _check_edges(ring)
@@ -339,10 +349,21 @@ def _positions(g, mount, field, bays):
             bounds = ((x, x + width), (y, y + depth))
             if _fits_site(bounds, boundary, holes, g):
                 break
-            x += width + mount.spacing_x_m
+            x += width + table_gap_x
         yield bay, x, y, width, depth, min(ys)
-        x += width + mount.spacing_x_m
+        x += width + table_gap_x
         occupied = max(occupied, depth)
+
+
+def _positions(g, mount, field, bays):
+    """Pack complete bays on one local grid, reserving the full two-face or swept footprint."""
+    items = tuple(bays)
+    if mount.spacing_x_m == 0 and len(items) > 1:
+        try:
+            return tuple(_pack_positions(g, mount, field, items, _MIN_TABLE_GAP_M))
+        except ValueError:
+            pass
+    return tuple(_pack_positions(g, mount, field, items, mount.spacing_x_m))
 
 
 def _rectangle(frame, x, y, width, depth, low, high):

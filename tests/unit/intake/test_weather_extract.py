@@ -89,6 +89,21 @@ class WeatherExtractionTests(unittest.TestCase):
         payload = json.dumps({"properties": {"parameter": {k: {"2023010100": -999} for k in fields}}})
         with self.assertRaisesRegex(ValueError, "-999"):
             online_weather.fetch_nasa_power(**args, opener=lambda req, timeout: BytesIO(payload.encode()))
+        # Redirect to an external host must preserve host allowlist while explaining maintenance/redirect.
+        with self.assertRaisesRegex(ValueError, "redirected to external host.*maintenance"):
+            online_weather._WeatherRedirect().redirect_request(
+                None, None, 302, "Found", {}, "https://maintenance.example.org/notice")
+        # Low-angle sunrise DHI>GHI tolerance passes; large excess still rejected.
+        from pvsyst_auto.intake.weather import clamp_dhi
+        self.assertEqual(clamp_dhi(48.28, 50.71), 48.28)
+        with self.assertRaisesRegex(ValueError, "twilight"):
+            clamp_dhi(50.0, 80.0)
+        # Half-hour timezone interpolation keeps astronomical night dark and conserves sunrise GHI.
+        base = datetime(2023, 5, 5, 14, 0)
+        samples = [(0.0, 0.0, 10.0, 3.095)] * 7 + [(11.0, 9.0, 12.0, 3.095), (80.0, 30.0, 14.0, 4.115)]
+        interp = online_weather._interpolate_fractional_hours(samples, base, 30, -23.7618, 133.8749)
+        self.assertEqual((interp[6][0], interp[6][1], interp[6][3]), (0.0, 0.0, 3.1))
+        self.assertAlmostEqual(sum(r[0] for r in interp), sum(r[0] for r in samples[:-1]) + 0.5 * samples[-1][0], places=3)
 
     def test_sentence_legends_and_ambiguous_mapping_rows_are_rejected(self):
         text = (b"station_id,utc_offset_minutes,column,role,unit\n"

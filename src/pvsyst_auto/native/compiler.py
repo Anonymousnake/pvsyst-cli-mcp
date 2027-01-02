@@ -226,7 +226,8 @@ def _compile_context(model, field, origins, station, weather, met, sit, panel, i
         require(canonical_bytes(survey).decode() == citation.normalized, "survey changed after solving")
     intent = model.spec.intent
     plant = intent.plant if isinstance(intent, domain.DetailedIntent) else None
-    effects = plant.effects if plant is not None else domain.ResolvedEffects()
+    default_uc = 29.0 if model.spec.family == "fixed_ground" else 20.0
+    effects = plant.effects if plant is not None else domain.ResolvedEffects(domain.PhysicalLossSpec(u_const=default_uc))
     by_plane = {p.plane_id: f for p, f in zip(model.spec.planes, fields, strict=True)}
     return site, components, output, by_plane, groups, plant, effects
 

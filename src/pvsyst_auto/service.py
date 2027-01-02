@@ -67,6 +67,12 @@ def _component_ledger(details, nameplate):
             glass = "AR 镀膜玻璃" if mode == "FresnelAR" else "普通未镀膜玻璃"
             origins.append(domain.InputProvenance("iam_profile", mode, "system_default", "PVsyst 8.1", glass))
             estimate += f"，入射角修正曲线（IAM）采用{glass}默认曲线"
+        if "cells_in_series" not in nameplate:
+            origins.append(domain.InputProvenance("cells_in_series", "72", "system_default", "default_cells_in_series"))
+        if "technology" not in nameplate:
+            origins.append(domain.InputProvenance("technology", "Si-mono", "system_default", "default_technology"))
+        if "pnom_tol_low_pct" not in nameplate and "pnom_tol_up_pct" not in nameplate:
+            origins.append(domain.InputProvenance("pnom_tol_pct", "0.0/+0.0%", "system_default", "default_pnom_tol"))
     elif kind == "OND":
         if nameplate.get("three_voltage_curves") is not None:
             origins.append(domain.InputProvenance("efficiency_curve", "三电压曲线", "user_assumption", "nameplate",
@@ -79,6 +85,9 @@ def _component_ledger(details, nameplate):
         else:
             origins.append(domain.InputProvenance("efficiency_curve", "默认估算", "system_default", "estimated_efficiency"))
             estimate = "效率曲线为默认估算"
+        if "terminals_per_mppt" not in nameplate and details.get("terminals_per_mppt") is not None:
+            origins.append(domain.InputProvenance("terminals_per_mppt", str(details["terminals_per_mppt"]),
+                                                  "system_default", "default_terminals_per_mppt"))
     else:
         source = f"{nameplate.get('chemistry', 'LFP')}_default"
         origins.append(domain.InputProvenance("battery_model", "化学体系默认参数估算", "system_default", source))
@@ -660,8 +669,24 @@ def _form(files, root, data, retained, inherited=()):
     return prepared, documents, spec, {**resolved, "site": site}
 
 
+def _explicit_plane_keys(data):
+    raw = data.get("geometry")
+    planes = [raw] if isinstance(raw, dict) else (raw if isinstance(raw, (list, tuple)) else ())
+    explicit = set()
+    for index, plane in enumerate(planes, 1):
+        if not isinstance(plane, dict):
+            continue
+        pid = plane.get("plane_id", f"plane-{index}")
+        prefix = "geometry." if len(planes) == 1 else f"geometry.{pid}."
+        for key in ("azimuth_deg", "tilt_deg"):
+            if key in plane and plane[key] is not None:
+                explicit.add(prefix + key)
+    return explicit
+
+
 def _source_origins(packet, path, site, data, inherited):
     prior = {(p.parameter, p.value): p for p in inherited}
+    explicit = _explicit_plane_keys(data)
     for item in packet.provenance:
         if item.parameter.startswith("site."):
             if path and item.parameter[5:] in site:
@@ -670,6 +695,8 @@ def _source_origins(packet, path, site, data, inherited):
                 item = prior.get((item.parameter, item.value), item)
         if item.parameter == "family" and not data.get("family"):
             item = replace(item, kind="system_default", source="default_family")
+        if item.parameter in explicit and item.kind == "system_default":
+            item = replace(item, kind="user_assumption", source="user_input")
         yield item
 
 
@@ -1085,18 +1112,19 @@ class StudyService:
                     "unknown component library")
         else:
             require(action == "create" and nameplate, "supply a component nameplate")
-            data = self.files.create_component(kind, nameplate)
-            path = _path(workspace_root, destination or f"{_name(nameplate['model'])}.{kind}")
+            normalized = self.files.normalize_nameplate(kind, nameplate)
+            data = self.files.create_component(kind, normalized)
+            path = _path(workspace_root, destination or f"{_name(normalized['model'])}.{kind}")
             require(not re.search("[0-9a-fA-F]{64}", str(path.relative_to(workspace_root))), "use a readable name")
             require(path.suffix.upper() == "." + kind, "wrong component extension")
             _publish(path, data)
             require(path.read_bytes() == data, "component changed after creation")
         details = self.files.inspect_component(path)
         if action == "create":
-            require(details["model"] == nameplate["model"] and details["kind"] == kind, "component readback mismatch")
+            require(details["model"] == normalized["model"] and details["kind"] == kind, "component readback mismatch")
         if path.is_relative_to(workspace_root):
             details["path"] = path.relative_to(workspace_root).as_posix()
-        ledger = _component_ledger(details, nameplate if action == "create" else None)
+        ledger = _component_ledger(details, normalized if action == "create" else None)
         return dict(status="ok", component=details, **details, **ledger)
 
     @_operation
@@ -1456,24 +1484,31 @@ class StudyService:
         terms = _pricing(workspace_root, pricing) if pricing is not None else None
         runs, state = _select_study(workspace_root, study_id, run_id)
         require(runs, "no completed runs in this study")
+        is_study_comp = study_id is not None and _is_comparison_study(runs, state)
+        if study_id is not None and not is_study_comp:
+            require(objective is None, "objective requires a multi-candidate study")
+        if is_study_comp:
+            state = _apply_reprice_objective(runs, state, objective, reference)
         for run in runs:
             if terms is not None:
                 _reprice(self.files, run, terms)
             spec = bess if bess is not None else run.metadata.get("bess_spec")
             if spec is not None:
                 _apply_bess(self._bess_extension(spec), self.files, run, spec)
+            if is_study_comp and state and state.get("objective"):
+                run.metadata["objective"] = state["objective"]
+                if "reference" in state:
+                    run.metadata["reference"] = state["reference"]
         rows = [_save(workspace_root, run, update=True) for run in runs]
         if run_id is not None:
             return _reprice_single_reply(workspace_root, runs[0], rows[0], self.extensions.get("routing"))
-        is_study_comp = _is_comparison_study(runs, state)
         if not is_study_comp:
-            require(objective is None, "objective requires a multi-candidate study")
             return rows[0]
-        state = _apply_reprice_objective(runs, state, objective, reference)
         comp, routing_comp, cost_model = _study_comparison(runs, state, self.extensions.get("routing"))
         _refresh_study_state(workspace_root, study_id, runs, state, comp, cost_model)
-        payload = _attach_comparison_payload(dict(study_id=study_id, runs=rows, **_combined(rows)),
-                                             comp, routing_comp, state)
+        run_warnings = list(dict.fromkeys(w for row in rows for w in row.get("warnings") or ()))
+        payload = _attach_comparison_payload(dict(study_id=study_id, runs=rows, warnings=run_warnings,
+                                                  **_combined(rows)), comp, routing_comp, state)
         if len(rows) == 1:
             return {**rows[0], "run_status": "ok", **payload}
         return payload
@@ -1672,11 +1707,11 @@ def _empty_study_results(study_id, view, state, comp):
 
 
 def _study_results_payload(study_id, view, rows, state, comp, routing_comp):
-    base = dict(study_id=study_id, view=view, runs=rows, **_combined(rows))
+    run_warnings = list(dict.fromkeys(w for row in rows for w in row.get("warnings") or ()))
+    base = dict(study_id=study_id, view=view, runs=rows, warnings=run_warnings, **_combined(rows))
     if view != "summary":
         base.update(_partial_meta(comp, state))
-        base["warnings"] = list(dict.fromkeys((*(comp.get("warnings") or ()),
-                                               *(w for row in rows for w in row.get("warnings", ())))))
+        base["warnings"] = list(dict.fromkeys((*(comp.get("warnings") or ()), *run_warnings)))
         return base
     if state and state.get("candidates"):
         by_run = {row["run_id"]: row for row in rows if row.get("run_id")}
@@ -1730,8 +1765,10 @@ def _finalize_comparison(root, study, evaluated, preview, objective, objective_s
                                                       objective=objective)
     candidates = [dict(row, run_status="ok") if row["status"] == "ok" else row for row in evaluated]
     state_meta = dict(errors=errors, missing_inputs=missing)
+    cand_warnings = list(dict.fromkeys(w for row in evaluated for w in row.get("warnings") or ()))
     response = _attach_comparison_payload(
-        dict(study_id=study, candidates=candidates, **_combined(evaluated)), comp, routing_comp, state_meta)
+        dict(study_id=study, candidates=candidates, warnings=cand_warnings, **_combined(evaluated)),
+        comp, routing_comp, state_meta)
     if not preview:
         saved = dict(schema_version=1, study_id=study,
                      run_ids=[row["run_id"] for row in rows if row.get("run_id")],

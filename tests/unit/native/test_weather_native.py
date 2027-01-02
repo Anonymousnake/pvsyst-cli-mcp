@@ -147,6 +147,10 @@ class WindReadbackTests(unittest.TestCase):
             weather.verify_wind(source, readback)
 
     def test_changed_shifted_or_truncated_wind_fails(self):
+        # PVsyst exports 5 significant digits (e.g. 10.1775 -> 10.177).
+        hi_src = replace(self.source, wind_m_s=(0.0, 10.1775))
+        hi_obs = replace(self.wind, samples=(0.0, 10.177))
+        self.assertIsNone(weather.verify_wind(hi_src, replace(self.readback, series=(self.grid, hi_obs))))
         for wind in (replace(self.wind, timestamps_utc=(3600, 7200)),
                      replace(self.wind, timestamps_utc=(0,), samples=(0,)),
                      replace(self.wind, samples=(1.25, 0)), replace(self.wind, samples=(0, 1.2501)),

@@ -192,7 +192,14 @@ class ProjectOptionsTests(SurveyCase):
         self.assertFalse(model.holds.holds)
         self.assertTrue(any("structural" in f.detail for f in model.findings if f.status == "review"))
         self.assertEqual(model.losses[0].fraction, 0)
-        self.assertAlmostEqual(placement(model, fields)[1][0], 28)
+        self.assertAlmostEqual(placement(model, fields)[1][0], -28)
+        # Flush ci_roof rows move uphill into native -Y with 0.02 m gap and rising Z (coplanar, no sawtooth).
+        flush_plane = replace(self.plane, width_m=15, depth_m=20, tilt_deg=10, azimuth_deg=0, pitch_m=None)
+        f_model, f_fields = self.plan(replace(self.design, family="ci_roof", geometry=(flush_plane,)))
+        pts = placement(f_model, f_fields)
+        self.assertLess(pts[1][1], pts[0][1])
+        self.assertAlmostEqual(pts[0][1] - pts[1][1], (1.8 + 0.02) * math.cos(math.radians(10)), places=4)
+        self.assertAlmostEqual(pts[1][2] - pts[0][2], (1.8 + 0.02) * math.sin(math.radians(10)), places=4)
 
     def test_dxf_rings_are_local_to_the_referenced_file(self):
         def drawing(name, width):
@@ -237,6 +244,16 @@ class ProjectOptionsTests(SurveyCase):
         table = plant.tables[0]
         self.assertEqual((table.width_m, table.depth_m, len(plant.obstacles)), (10.9, 2.05, 4))
         self.assertEqual(placement(model, fields)[0], (-3, -4, 8))
+        # Side-by-side multi-table spacing_x_m=0 adds 0.02 m inter-table clearance to prevent PVsyst penetration.
+        g2 = replace(self.plane, width_m=20, depth_m=10, module_rows=2, table_columns=6, tilt_deg=10)
+        m2 = domain.PlaneMount(g2.plane_id, "portrait", 0, 0, "flush")
+        d2 = domain.DetailedDesignSpec("site", "ci_roof", geometry=(g2,), wiring=self.design.wiring,
+                                       features=domain.DesignFeatures((m2,), (), None, None, (), domain.PhysicalLossSpec()))
+        r2 = self.prepare(replace(self.design, family="ci_roof", geometry=(g2,))).ledger
+        mod2, fld2 = solve(d2, ledger=r2, components=(self.panel.snapshot, self.inverter.snapshot),
+                           topology=self.expand(d2)[0], weather_digest="d" * 64, mapped_wind=False)
+        pts2 = placement(mod2, fld2)
+        self.assertAlmostEqual(abs(pts2[1][0] - pts2[0][0]), 6 * 1.0 + 0.02, places=4)
         self.assertAlmostEqual(max(z for o in plant.obstacles for _, _, z in o.vertices_m),
                                8.8 + 14 * math.tan(math.radians(15)))
 

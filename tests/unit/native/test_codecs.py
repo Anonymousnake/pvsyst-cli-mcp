@@ -349,3 +349,23 @@ class CatalogTests(unittest.TestCase):
             self.assertRaises(ValueError, catalog.resolve_component_path, work, "../b.OND", "OND", extra_roots=[])
             with self.assertRaisesRegex(ValueError, "Pmax"):
                 catalog.build_pan_text("X", "Y", 650, 51.5, 14.1, 43.3, 13.4, 2.278, 1.134)
+            # Inspect-aligned aliases, technology/depth/tolerance fields, central inverter NbInputs, clean errors.
+            norm_pan = catalog.normalize_nameplate("PAN", dict(
+                model="Poly275", manufacturer="Q", pmax_w=275, voc_v=38.7, isc_a=9.3, vmp_v=31.4, imp_a=8.76,
+                length_m=1.67, width_m=1.0, cells_series=60, thickness_m=0.032, technology="Si-poly",
+                pnom_tol_low_pct=0.0, pnom_tol_up_pct=3.0))
+            poly_file = work / "poly.PAN"
+            poly_file.write_text(catalog.build_pan_text(**norm_pan), encoding="utf-8")
+            poly = SimpleNamespace(**catalog.inspect_component_file(poly_file))
+            self.assertEqual((poly.technology, poly.cells_series, poly.depth_m,
+                              poly.pnom_tol_low_pct, poly.pnom_tol_up_pct, poly.warnings),
+                             ("Si-poly", 60, 0.032, 0.0, 3.0, []))
+            norm_ond = catalog.normalize_nameplate("OND", dict(
+                model="Central250", manufacturer="SMA", pnom_kw=250, vmin_mppt_v=330, vmax_mppt_v=600,
+                vmax_abs_v=600, imax_total_a=800, mppt_count=1))
+            central = catalog.build_ond_text(**norm_ond)
+            self.assertIn("NbInputs=160\n", central)
+            with self.assertRaisesRegex(ValueError, "unknown PAN nameplate"):
+                catalog.normalize_nameplate("PAN", dict(norm_pan, bogus_key=1))
+            with self.assertRaisesRegex(ValueError, "missing required OND nameplate"):
+                catalog.normalize_nameplate("OND", dict(model="OnlyModel"))

@@ -239,5 +239,5 @@ def _compare_wind(series, wind):
         raise ValueError("incompatible_units: WindVel requires m/s")
     if wind.timestamps_utc != series.timestamps_utc:
         raise ValueError("unaligned timestamps: WindVel must cover the source intervals exactly")
-    if not all(math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-9) for a, b in zip(wind.samples, series.wind_m_s, strict=True)):
+    if not all(math.isclose(a, b, rel_tol=5e-5, abs_tol=1e-6) for a, b in zip(wind.samples, series.wind_m_s, strict=True)):
         raise ValueError("inconsistent_results: WindVel differs from the mapped source in m/s")

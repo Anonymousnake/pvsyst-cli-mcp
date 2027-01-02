@@ -64,7 +64,8 @@ class OfflineServiceTests(unittest.TestCase):
         panel = service.component(root, action="create", kind="PAN", nameplate=plate)
         self.assertIn("显式输入", panel["unverified_items"][0])
         self.assertIn("iam_profile", {p["parameter"] for p in panel["provenance"]["assumptions"]})
-        self.assertEqual([p["parameter"] for p in panel["provenance"]["defaults"]], ["single_diode"])
+        self.assertEqual([p["parameter"] for p in panel["provenance"]["defaults"]],
+                         ["single_diode", "cells_in_series", "technology", "pnom_tol_pct"])
         low = service.component(root, action="create", kind="PAN",
                                 nameplate=dict(plate, model="Calibrated", rel_eff_200_pct=-2.5))
         assumptions = {p["parameter"]: p["value"] for p in low["provenance"]["assumptions"]}
@@ -317,6 +318,7 @@ class ServiceVerificationTests(unittest.TestCase):
             rp_npv = fresh.reprice(root, study_id="rp-route", objective="npv")
             self.assertEqual((rp_npv["objective"], rp_npv["objective_source"], rp_npv["winner"]),
                              ("npv", "explicit", "Roof"))
+            self.assertEqual([r["objective"] for r in rp_npv["runs"]], ["npv", "npv"])
             exp_npv = fresh.export(root, study_id="rp-route", format="zip", destination="exports/rp-npv.zip")
             self.assertEqual(fresh.verify(root, artifact=exp_npv["path"], mode="recompute")["status"], "ok")
             # 4) Single-run reprice on a partial study preserves study_status="partial".
@@ -424,8 +426,8 @@ class ServiceVerificationTests(unittest.TestCase):
             self.assertEqual(service.design(root, design=conflict)["status"], "error")
             opener.assert_not_called()
             hours = (datetime(2021, 1, 1) + timedelta(hours=i) for i in range(8760))
-            rows = [{"time(UTC)": h.strftime("%Y%m%d:%H00"), "G(h)": 200, "Gd(h)": 50,
-                     "T2m": 15, "WS10m": 2} for h in hours]
+            rows = [{"time(UTC)": h.strftime("%Y%m%d:%H00"), "G(h)": 200, "Gd(h)": 201 if i == 0 else 50,
+                     "T2m": 15, "WS10m": 2} for i, h in enumerate(hours)]
             horizon = [dict(A=a, H_hor=5) for a in range(-180, 180, 45)]
             fetch = opener.return_value.open
             fetch.side_effect = [BytesIO(json.dumps(dict(outputs=out)).encode()) for out in
@@ -435,6 +437,11 @@ class ServiceVerificationTests(unittest.TestCase):
             self.assertEqual(fetch.call_count, 2)
             self.assertIn("usehorizon=0", fetch.call_args_list[0].args[0].full_url)
             fetch.side_effect = AssertionError("unexpected network request after preview")
+            comp_warn = service.compare(root, study_id="warn-roll", preview_only=True, base=design, candidates=(
+                dict(name="a", design={"geometry": {"tilt_deg": 10}}),
+                dict(name="b", design={"geometry": {"tilt_deg": 15}}),
+            ))
+            self.assertTrue(any("Clamped DHI" in w for w in comp_warn["warnings"]))
             result = service.design(root, design=design)
             self.assertEqual(result["status"], "ok", result.get("errors"))
             key = result["run_id"]
@@ -470,11 +477,18 @@ class ServiceVerificationTests(unittest.TestCase):
             (root / "Grid.OND").write_bytes(plant.INVERTER.replace(b"  IscMax=48.0", b""))
             design = dict(family="ci_roof", site="Station.json", weather="Weather.csv", module="Mono361",
                           inverter=dict(path="Grid.OND", imax_mppt_a=40, isc_max_mppt_a=48),
-                          geometry=dict(width_m=40, depth_m=30, tilt_deg=10),
+                          geometry=dict(width_m=40, depth_m=30, tilt_deg=10, azimuth_deg=0.0),
                           wiring=dict(modules_per_string=18, string_count=3))
             preview = service.design(root, design=design, preview_only=True)
             self.assertEqual(preview["status"], "preview", preview.get("errors"))
             self.assertTrue(all(preview["provenance"].values()))
+            self.assertIn("geometry.azimuth_deg", {p["parameter"] for p in preview["provenance"]["assumptions"]})
+            self.assertNotIn("geometry.azimuth_deg", {p["parameter"] for p in preview["provenance"]["defaults"]})
+            self.assertEqual(next(p["value"] for p in preview["provenance"]["defaults"]
+                                  if p["parameter"] == "losses.u_const"), "20 W/m²K")
+            gnd_pre = service.design(root, design=dict(design, family="fixed_ground"), preview_only=True)
+            self.assertEqual(next(p["value"] for p in gnd_pre["provenance"]["defaults"]
+                                  if p["parameter"] == "losses.u_const"), "29 W/m²K")
             self.assertTrue({"inverter.imax_mppt_a", "inverter.isc_max_mppt_a"} <=
                             {p["parameter"] for p in preview["provenance"]["assumptions"]})
             self.assertTrue(any("MPPT" in item for item in preview["unverified_items"]))
