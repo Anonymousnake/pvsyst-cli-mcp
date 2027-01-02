@@ -71,6 +71,23 @@ class OfflineServiceTests(unittest.TestCase):
         assumptions = {p["parameter"]: p["value"] for p in low["provenance"]["assumptions"]}
         self.assertIn("低照度", assumptions["single_diode"])
         self.assertEqual(assumptions["rel_eff_200_pct"], "-2.5")
+        slash = service.component(root, action="create", kind="PAN",
+                                  nameplate=dict(plate, model="GCL-P6/72-330"))
+        self.assertEqual(slash["path"], "GCL-P6-72-330.PAN")
+        self.assertIn("Model=GCL-P6/72-330", (root / slash["path"]).read_text())
+        ond = service.component(root, action="create", kind="OND",
+                                nameplate=dict(request["nameplate"], model="Grid20Defaults"))
+        self.assertEqual({p["parameter"] for p in ond["provenance"]["defaults"][:4]},
+                         {"efficiency_curve", "p_seuil_w", "effic_euro_pct", "night_loss_w"})
+        original_inspect = service.files.inspect_component
+        with patch.object(service.files, "inspect_component", side_effect=lambda path: dict(
+                original_inspect(path), data_source="Nameplate, estimated silicon diode parameters")):
+            inspected = service.component(root, action="inspect", kind="PAN", source=slash["path"])
+        self.assertIn("铭牌参数自建", inspected["unverified_items"][0])
+        for objective, source in ((None, "fallback_default"), ("energy", "explicit")):
+            compared = service.compare(root, preview_only=True, objective=objective,
+                                       candidates=(dict(name="a", design={}), dict(name="b", design={})))
+            self.assertEqual((compared["objective"], compared["objective_source"]), ("energy", source))
         decoded = decode_component((root / panel["path"]).read_bytes(), kind="PAN")
         fields = {f.key: f.raw for f in decoded.fields}
         self.assertEqual((fields["IAMMode"], fields["NPtsEff"], fields["Point_2"]), ("UserProfile", "3", "65,0.91"))
@@ -445,6 +462,15 @@ class ServiceVerificationTests(unittest.TestCase):
             result = service.design(root, design=design)
             self.assertEqual(result["status"], "ok", result.get("errors"))
             key = result["run_id"]
+            compared = service.compare(root, study_id="warn-run", base=design, candidates=(
+                dict(name="warn-a", design={"geometry": {"tilt_deg": 10}}),
+                dict(name="warn-b", design={"geometry": {"tilt_deg": 15}})))
+            self.assertEqual(compared["status"], "ok", compared.get("errors"))
+            archive = service.export(root, study_id="warn-run", format="zip")["path"]
+            with ZipFile(root / archive) as saved:
+                comparison = json.loads(saved.read("comparison.json"))
+            self.assertTrue(any("Clamped DHI" in warning for warning in comparison["warnings"]))
+            self.assertEqual(service.verify(root, artifact=archive, mode="recompute")["status"], "ok")
             self.assertEqual(service.export(root, run_id=key, format="pdf")["status"], "error")
             pricing = dict(export_rate=0.5, cost_per_w=2)
             size = dict(energy_kwh=20, power_kw=5)
@@ -465,7 +491,7 @@ class ServiceVerificationTests(unittest.TestCase):
             for failure in (bare.design(root, design=design, bess=size), bare.run_native(root, run_id=key, bess=size),
                             bare.reprice(root, run_id=key, bess=size), bare.results(root, run_id=key, view="bom")):
                 self.assertEqual(failure["errors"][0]["code"], "capability_unavailable")
-            self.assertEqual(len(engine.starts), 1)
+            self.assertEqual(len(engine.starts), 3)
 
     def test_design_snapshot_comparison_and_handover(self):
         with TemporaryDirectory() as temporary, patch.dict(os.environ, {}, clear=True):

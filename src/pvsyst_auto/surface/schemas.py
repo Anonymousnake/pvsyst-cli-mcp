@@ -192,7 +192,7 @@ Objective = Literal["energy", "year1_revenue", "npv", "incremental_npv", "routin
 class Compare(Simulation):
     candidates: list[Candidate] = Field(min_length=2)
     base: DesignInput | None = None
-    objective: Objective = "energy"
+    objective: Objective | None = None
     reference: Text | None = None
 
 

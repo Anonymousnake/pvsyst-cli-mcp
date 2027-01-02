@@ -11,6 +11,7 @@ from mcp import Client
 
 from pvsyst_auto.surface import REGISTRY, StudyOperations, invoke
 from pvsyst_auto.surface.mcp_server import SERVER_INSTRUCTIONS, create_server
+from pvsyst_auto.service import _failure
 from scripts import arch_report
 
 
@@ -76,7 +77,7 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
              {"design": roof, "pdf": True, "bess": {"energy_kwh": 100}, "routing": {"mode": "centralized"}},
              {"preview_only": False}),
             ("pv_compare", self.service.compare, dict(base=roof, candidates=options),
-             dict(objective="energy", preview_only=False)),
+             dict(preview_only=False)),
             ("pv_catalog", self.service.catalog, dict(kind="batteries", query="BTR"),
              dict(source="all", limit=50, offset=0)),
             ("pv_component", self.service.component, dict(action="create", kind="BTR",
@@ -124,6 +125,11 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
             missing = await client.call_tool("pv_inspect", {"paths": ["input"]})
             item, = missing.structured_content["errors"]
             self.assertEqual((item["message"], item["retryable"]), ("Missing file at [path]", False))
+            self.service.status.side_effect = None
+            self.service.status.return_value = _failure(ConnectionError("HTTP 302 maintenance"), "design")
+            upstream = await client.call_tool("pv_status", {})
+            self.assertEqual(upstream.structured_content["errors"][0]["retryable"], True)
+            self.assertEqual(upstream.structured_content["errors"][0]["code"], "upstream_unavailable")
 
     def test_invalid_targets_and_ambiguous_candidates_never_dispatch(self):
         for name, args in (

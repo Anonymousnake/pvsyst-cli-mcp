@@ -37,13 +37,40 @@ def _ledger(origins=(), unverified=()):
         groups[_ORIGINS[item.kind]].append(asdict(item))
     return dict(provenance=groups, unverified_items=list(unverified))
 
+def _ond_component_origins(details, nameplate, origins):
+    if nameplate.get("three_voltage_curves") is not None:
+        origins.append(domain.InputProvenance("efficiency_curve", "三电压曲线", "user_assumption", "nameplate",
+                                              "三电压曲线用户假设"))
+        estimate = "效率曲线采用三电压曲线用户假设"
+    elif any(key.startswith("three_voltage_") for key in nameplate):
+        origins.append(domain.InputProvenance("efficiency_curve", "三电压曲线", "system_default", "estimated_efficiency",
+                                              "三电压曲线默认估算"))
+        estimate = "效率曲线为三电压曲线默认估算"
+    else:
+        origins.append(domain.InputProvenance("efficiency_curve", "默认估算", "system_default", "estimated_efficiency"))
+        estimate = "效率曲线为默认估算"
+    for key, source in (("p_seuil_w", "default_p_seuil_w"),
+                        ("effic_euro_pct", "default_effic_euro_pct"),
+                        ("night_loss_w", "default_night_loss_w")):
+        if key not in nameplate and details.get(key) is not None:
+            note = "默认启动阈值功率（0.475% Pnom）" if key == "p_seuil_w" else None
+            origins.append(domain.InputProvenance(key, str(details[key]), "system_default", source, note))
+    if "terminals_per_mppt" not in nameplate and details.get("terminals_per_mppt") is not None:
+        origins.append(domain.InputProvenance("terminals_per_mppt", str(details["terminals_per_mppt"]),
+                                              "system_default", "default_terminals_per_mppt"))
+    return estimate
+
+
 def _component_ledger(details, nameplate):
     kind = details["kind"]
     note = f"由铭牌参数自建的 .{kind}" if nameplate else None
     model = details["model"] or Path(details["filename"]).stem
     origins = [domain.InputProvenance("model", model, "document_fact", details["filename"], note)]
     if not nameplate:
-        return _ledger(origins)
+        source = str(details.get("data_source") or "")
+        warning = (f"该 .{kind} 由铭牌参数自建（{source}），正式设计建议核实厂家官方 .{kind} 文件。"
+                   if source.startswith("Nameplate,") else None)
+        return _ledger(origins, (warning,) if warning else ())
     custom = nameplate.get("iam_profile") is not None
     for key, value in nameplate.items():
         if value is not None and key != "model" and not (custom and key == "iam_mode"):
@@ -74,20 +101,7 @@ def _component_ledger(details, nameplate):
         if "pnom_tol_low_pct" not in nameplate and "pnom_tol_up_pct" not in nameplate:
             origins.append(domain.InputProvenance("pnom_tol_pct", "0.0/+0.0%", "system_default", "default_pnom_tol"))
     elif kind == "OND":
-        if nameplate.get("three_voltage_curves") is not None:
-            origins.append(domain.InputProvenance("efficiency_curve", "三电压曲线", "user_assumption", "nameplate",
-                                                  "三电压曲线用户假设"))
-            estimate = "效率曲线采用三电压曲线用户假设"
-        elif any(key.startswith("three_voltage_") for key in nameplate):
-            origins.append(domain.InputProvenance("efficiency_curve", "三电压曲线", "system_default", "estimated_efficiency",
-                                                  "三电压曲线默认估算"))
-            estimate = "效率曲线为三电压曲线默认估算"
-        else:
-            origins.append(domain.InputProvenance("efficiency_curve", "默认估算", "system_default", "estimated_efficiency"))
-            estimate = "效率曲线为默认估算"
-        if "terminals_per_mppt" not in nameplate and details.get("terminals_per_mppt") is not None:
-            origins.append(domain.InputProvenance("terminals_per_mppt", str(details["terminals_per_mppt"]),
-                                                  "system_default", "default_terminals_per_mppt"))
+        estimate = _ond_component_origins(details, nameplate, origins)
     else:
         source = f"{nameplate.get('chemistry', 'LFP')}_default"
         origins.append(domain.InputProvenance("battery_model", "化学体系默认参数估算", "system_default", source))
@@ -107,8 +121,11 @@ def _pdf_spec(pdf):
         return domain.PdfReportSpec(language=pdf.get("language", "zh"), pages=tuple(pdf.get("pages") or ()))
     raise ValueError("pdf must be true, false, or an object")
 
-def _error(message, stage, field, code="invalid_input", actual=None, limit=None, unit=None):
-    return dict(code=code, stage=stage, field=field, message=message, actual=actual, limit=limit, unit=unit)
+def _error(message, stage, field, code="invalid_input", actual=None, limit=None, unit=None, *, retryable=None):
+    error = dict(code=code, stage=stage, field=field, message=message, actual=actual, limit=limit, unit=unit)
+    if retryable is not None:
+        error["retryable"] = retryable
+    return error
 
 class _Missing(ValueError):
     def __init__(self, field):
@@ -119,6 +136,9 @@ class _Missing(ValueError):
 def _failure(exc, stage, field="request"):
     if isinstance(exc, _Missing):
         return dict(status="needs_input", missing_inputs=[exc.field], **_ledger())
+    if isinstance(exc, (ConnectionError, TimeoutError)):
+        return dict(status="error", errors=[_error(str(exc), stage, field, "upstream_unavailable", retryable=True)],
+                    **_ledger())
     code = "file_not_found" if isinstance(exc, FileNotFoundError) else "invalid_input"
     if isinstance(exc, ImportError):
         code = "capability_unavailable"
@@ -145,6 +165,17 @@ def _name(value):
             and not value.endswith(".") and not PureWindowsPath(value).is_reserved()
             and all(c.isprintable() and c not in '/\\:*?"<>|' for c in value), "invalid short name")
     return value
+
+
+def _component_stem(model: str) -> str:
+    chars = []
+    for char in model:
+        char = "-" if char in '/\\:*?"<>|' else char
+        if char == "-" and chars and chars[-1] == "-":
+            continue
+        chars.append(char)
+    stem = "".join(chars).strip().rstrip(". ")
+    return _name(stem)
 
 
 def _path(root, name, *, internal=False):
@@ -1114,7 +1145,8 @@ class StudyService:
             require(action == "create" and nameplate, "supply a component nameplate")
             normalized = self.files.normalize_nameplate(kind, nameplate)
             data = self.files.create_component(kind, normalized)
-            path = _path(workspace_root, destination or f"{_name(normalized['model'])}.{kind}")
+            filename = destination if destination is not None else f"{_component_stem(normalized['model'])}.{kind}"
+            path = _path(workspace_root, filename)
             require(not re.search("[0-9a-fA-F]{64}", str(path.relative_to(workspace_root))), "use a readable name")
             require(path.suffix.upper() == "." + kind, "wrong component extension")
             _publish(path, data)
@@ -1243,7 +1275,7 @@ class StudyService:
 
     @_operation
     def compare(self, workspace_root: Path, *, candidates: tuple[dict[str, object], ...],
-                base: dict[str, object] | None = None, study_id: str | None = None, objective: str = "energy",
+                base: dict[str, object] | None = None, study_id: str | None = None, objective: str | None = None,
                 reference: str | None = None, pricing: dict[str, object] | None = None, preview_only: bool = False,
                 request_id: str | None = None, pdf: bool | dict[str, object] | None = None,
                 bess: dict[str, object] | None = None,
@@ -1253,8 +1285,9 @@ class StudyService:
         study = _name(study_id or "comparison")
         names = [c.get("name", f"option-{i}") for i, c in enumerate(candidates, 1)]
         require(names and len(set(names)) == len(names), "expected distinct candidate names")
-        require(objective in verify.OBJECTIVES, "unknown objective")
-        require(objective != "incremental_npv" or reference in names, "select a reference candidate")
+        has_routing = bool(routing or any(isinstance(c, dict) and c.get("routing") for c in candidates))
+        eff_objective, obj_source = verify.resolve_objective(objective, has_routing=has_routing, fallback="energy")
+        require(eff_objective != "incremental_npv" or reference in names, "select a reference candidate")
         terms = _pricing(workspace_root, pricing)
         evaluated = []
         for name, candidate in zip(names, candidates, strict=True):
@@ -1262,7 +1295,7 @@ class StudyService:
             try:
                 if candidate.get("run_id"):
                     result = self._reuse(workspace_root, candidate["run_id"], study, name, terms, preview_only,
-                                         request, objective, reference, pdf=pdf, bess=bess)
+                                         request, eff_objective, reference, pdf=pdf, bess=bess)
                 else:
                     changes = {k: v for k, v in candidate.get("design", candidate).items()
                                if k not in ("name", "routing")}
@@ -1271,12 +1304,12 @@ class StudyService:
                         self._routing_extension(candidate["routing"])
                         cand_routing = _merge(routing or {}, candidate["routing"])
                     result = self._design(workspace_root, _merge(base or {}, changes), study, None, terms,
-                                          preview_only, request, candidate=name, objective=objective,
+                                          preview_only, request, candidate=name, objective=eff_objective,
                                           reference=reference, pdf=pdf, bess=bess, routing=cand_routing)
             except _ERRORS as exc:
                 result = _failure(exc, "comparison", name)
             evaluated.append({**result, "name": name})
-        return _finalize_comparison(workspace_root, study, evaluated, preview_only, objective, "explicit",
+        return _finalize_comparison(workspace_root, study, evaluated, preview_only, eff_objective, obj_source,
                                     reference, self.extensions.get("routing"), (routing or {}).get("cost_model"))
 
     def _reuse(self, root, key, study, name, pricing, preview, request, objective, reference, *, pdf=None,

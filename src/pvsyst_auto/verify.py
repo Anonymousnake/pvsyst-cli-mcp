@@ -492,6 +492,7 @@ def build_comparison(rows, *, objective, objective_source, reference=None, faile
                      total_candidates=None, routing_comparison=None, preview=False):
     failed = [dict(item) for item in failed_details]
     failed_names = [item.get("name") for item in failed]
+    run_warnings = tuple(w for row in rows for w in (row.get("warnings") or ()))
     succeeded = len(rows)
     total = total_candidates if total_candidates is not None else succeeded + len(failed)
     complete = bool(rows) and not failed and succeeded == total
@@ -504,7 +505,7 @@ def build_comparison(rows, *, objective, objective_source, reference=None, faile
         objective=objective, objective_source=objective_source, reference=reference,
         tie_break_rule=tie_break_rule(objective), total_candidates=total,
         succeeded_count=succeeded, failed_count=len(failed),
-        failed_candidates=failed_names, failed_details=failed, warnings=[],
+        failed_candidates=failed_names, failed_details=failed, warnings=list(dict.fromkeys(run_warnings)),
     )
     if failed:
         names = "、".join(map(str, failed_names))
@@ -526,7 +527,7 @@ def build_comparison(rows, *, objective, objective_source, reference=None, faile
     unit = _objective_unit(objective, rows, routing_comparison)
     margin = ranked.get("margin") if ranked.get("margin") is not None else (
         scores[0]["value"] - scores[1]["value"] if len(scores) > 1 else None)
-    result["warnings"].extend(ranked.get("warnings") or ())
+    result["warnings"] = list(dict.fromkeys((*result["warnings"], *(ranked.get("warnings") or ()))))
     if not complete:
         provisional = [dict(item, rank=i) for i, item in enumerate(scores, 1)]
         result["provisional_ranking"] = provisional
