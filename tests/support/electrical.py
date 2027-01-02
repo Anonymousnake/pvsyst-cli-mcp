@@ -63,9 +63,11 @@ def table_corners(specs):
 
 def roof_grid(parcel, exclusions, setback, width, depth, spacing, pitch, rotated, grouping, capacity):
     x, y = zip(*parcel)
-    columns = math.floor((max(x) - min(x) - 2 * setback + 1e-7) / width)
+    step = width + spacing
+    span = max(x) - min(x) - 2 * setback
+    columns = 1 + math.floor((span - width + 1e-7) / step) if span + 1e-7 >= width else 0
     rows = 1 + math.floor((max(y) - min(y) - 2 * setback - depth + 1e-7) / pitch)
-    return [(min(x) + setback + col * width, min(y) + setback + row * pitch, 1, 1, 1)
+    return [(min(x) + setback + col * step, min(y) + setback + row * pitch, 1, 1, 1)
             for row in range(rows) for col in range(columns)][:capacity]
 
 
