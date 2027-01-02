@@ -225,19 +225,40 @@ def _panel_parameters(root, commercial):
     return values
 
 
-def _port_current(fields, *bases, fallback=None):
-    """Only uniform, explicit port limits can describe an arbitrary tracker."""
-    limits = set()
+def _port_current(fields, trackers, fallback, *bases):
+    main, secondary = set(), set()
     for base in bases:
-        main, secondary = base + "main", base + "sec"
-        if secondary in fields and main not in fields:
-            return None
-        for key in (main, secondary):
-            if key in fields:
-                limits.add(_number(fields[key]))
-    if not limits:
-        return fallback
-    return limits.pop() if len(limits) == 1 else None
+        if base + "main" in fields:
+            main.add(_number(fields[base + "main"]))
+        if base + "sec" in fields:
+            if base + "main" not in fields:
+                return None, None
+            secondary.add(_number(fields[base + "sec"]))
+    if not main:
+        return fallback, None
+    if len(main) != 1 or len(secondary) > 1 or None in main | secondary:
+        return None, None
+    if trackers == 2 and secondary:
+        return main.pop(), secondary.pop()
+    return (main.pop(), None) if not secondary or main == secondary else (None, None)
+
+
+def _inverter_inputs(root, trackers):
+    total = _number(root.get("nbinputs"), count=True)
+    main = _number(root.get("nbinputsmain"), count=True)
+    secondary = _number(root.get("nbinputssec"), count=True)
+    values = {"total_terminals": total} if total is not None else {}
+    if trackers == 2 and "nbinputssec" in root:
+        if main and secondary and ("nbinputs" not in root or total == main + secondary):
+            values.update(terminals_per_mppt=main, terminals_secondary=secondary)
+        else:
+            values["terminals_per_mppt"] = None
+    else:
+        terminals = total // trackers if trackers and total and not total % trackers else None
+        if main not in (None, terminals) or secondary not in (None, main):
+            terminals = None
+        values["terminals_per_mppt"] = terminals
+    return values
 
 
 def _inverter_parameters(root, converter):
@@ -245,19 +266,16 @@ def _inverter_parameters(root, converter):
     values = {target: _number(fields.get(key)) for key, target in _OND_FIELDS.items()}
     trackers = _number(root.get("nbmppt"), count=True)
     values["mppt_count"] = trackers
-    total = _number(root.get("nbinputs"), count=True)
-    main = _number(root.get("nbinputsmain"), count=True)
-    secondary = _number(root.get("nbinputssec"), count=True)
-    terminals = total // trackers if trackers and total and not total % trackers else None
-    if main not in (None, terminals) or secondary not in (None, main):
-        terminals = None
-    values["terminals_per_mppt"] = terminals
+    values.update(_inverter_inputs(root, trackers))
     # IDCMax is a device limit. Multiple trackers need their own declared rating.
     device = _number(fields.get("idcmax")) or _number(fields.get("imaxdc") or fields.get("i_mp"))
-    values["imax_mppt_a"] = _port_current(fields, "imax", "imaxdc", "idcmax",
-                                          fallback=device if trackers == 1 else None)
     short = _number(fields.get("iscmax") or fields.get("i_sc"))
-    values["isc_max_mppt_a"] = _port_current(fields, "iscmax", fallback=short)
+    for key, fallback, bases in (("imax_mppt", device if trackers == 1 else None, ("imax", "imaxdc", "idcmax")),
+                                 ("isc_max_mppt", short, ("iscmax",))):
+        main, secondary = _port_current(fields, trackers, fallback, *bases)
+        values[key + "_a"] = main
+        if secondary is not None:
+            values[key + "_secondary_a"] = secondary
     if device is not None:
         values["imax_total_a"] = device
     for key, name in (("pseuil", "p_seuil_w"), ("efficeuro", "effic_euro_pct")):
@@ -315,6 +333,9 @@ def _component_values(text: str, kind: str, warnings: list[str]) -> dict:
         "manufacturer": (commercial.get("manufacturer") or commercial.get("manufact")
                          or root.get("manufacturer") or root.get("manufact")),
     }
+    data_source = commercial.get("datasource") or root.get("datasource")
+    if data_source:
+        values["data_source"] = data_source
     if kind == "PAN":
         values.update(_panel_parameters(root, commercial))
     elif kind == "OND":
@@ -523,6 +544,8 @@ def _header(root: str, flags: str, model: str, manufacturer: str, source: str) -
         if (type(label) is not str or not label.strip() or label != label.strip()
                 or not label.isprintable() or "\ufffd" in label or label in ("TConverter", "TCubicProfile")):
             raise ValueError("supply a printable single-line model and manufacturer")
+    if ";" in model:
+        raise ValueError("model cannot contain ';' (PVsyst component name delimiter)")
     bom = "" if model.isascii() and manufacturer.isascii() else "\ufeff"
     return f"""{bom}PVObject_={root}
   Comment={manufacturer} {model}
@@ -1009,10 +1032,39 @@ def _converter_limits(flags, pnom, pmax, nominal, maximum, first, power, absolut
     return flag_text, "\n".join(rows)
 
 
+def _ond_inputs(trackers, terminals, operating, short, sec_terms, sec_imax, sec_isc):
+    if sec_terms is None and sec_imax is None and sec_isc is None:
+        total = terminals * trackers
+        _positive(total_inputs=total)
+        return operating * trackers, f"""  NbInputs={total}
+  NbMPPT={trackers}
+  IMaxMain={operating:.12g}
+  IscMax={short:.12g}"""
+    if trackers != 2:
+        raise ValueError("secondary MPPT ratings require mppt_count == 2")
+    sec_terms = terminals if sec_terms is None else sec_terms
+    sec_imax = operating if sec_imax is None else sec_imax
+    sec_isc = sec_imax if sec_isc is None else sec_isc
+    if type(sec_terms) is not int or sec_terms < 1:
+        raise ValueError("terminals_secondary must be a positive integer")
+    _positive(total_inputs=terminals + sec_terms, imax_mppt_secondary_a=sec_imax, isc_max_mppt_secondary_a=sec_isc)
+    if sec_isc < sec_imax:
+        raise ValueError("isc_max_mppt_secondary_a must cover imax_mppt_secondary_a")
+    return operating + sec_imax, f"""  NbInputs={terminals + sec_terms}
+  NbMPPT=2
+  NbInputsMain={terminals}
+  NbInputsSec={sec_terms}
+  IMaxMain={operating:.12g}
+  IMaxSec={sec_imax:.12g}
+  IscMaxMain={short:.12g}
+  IscMaxSec={sec_isc:.12g}"""
+
+
 def build_ond_text(model: str, manufacturer: str, pnom_kw: float, *, pmax_kw: float | None = None,
                    vmin_mppt_v: float, vmax_mppt_v: float, vmax_abs_v: float, imax_mppt_a: float,
                    isc_max_mppt_a: float | None = None, mppt_count: int = 1,
-                   terminals_per_mppt: int | None = None,
+                   terminals_per_mppt: int | None = None, imax_mppt_secondary_a: float | None = None,
+                   isc_max_mppt_secondary_a: float | None = None, terminals_secondary: int | None = None,
                    vac_v: float = 400.0, efficiency_pct: float = 98.5, phases: int = 3,
                    effic_euro_pct: float | None = None, p_seuil_w: float | None = None, night_loss_w: float = 3.0,
                    tan_phi_min: float | None = None, tan_phi_max: float | None = None,
@@ -1022,7 +1074,7 @@ def build_ond_text(model: str, manufacturer: str, pnom_kw: float, *, pmax_kw: fl
                    tp_nom_c: float = 50.0, tp_max_c: float = 60.0, tp_lim1_c: float | None = None,
                    p_lim1_kw: float | None = None, tp_lim_abs_c: float | None = None,
                    p_lim_abs_kw: float | None = None) -> str:
-    """Generate an MPPT OND with uniform ports and one or three efficiency curves.
+    """Generate an OND with uniform MPPTs or a main and secondary tracker.
 
     Without a separate short-circuit limit, conservatively cap it at the operating limit.
     """
@@ -1044,8 +1096,9 @@ def build_ond_text(model: str, manufacturer: str, pnom_kw: float, *, pmax_kw: fl
     if maximum < pnom_kw or short < imax_mppt_a or efficiency_pct > 100:
         raise ValueError("invalid inverter power, current or efficiency")
     night_loss_w = _bounded("night_loss_w", night_loss_w, 0, float_info.max)
-    _positive(mppt_count=mppt_count, total_inputs=terminals_per_mppt * mppt_count)
-    dc_limit = imax_mppt_a * mppt_count
+    _positive(mppt_count=mppt_count)
+    dc_limit, inputs = _ond_inputs(mppt_count, terminals_per_mppt, imax_mppt_a, short,
+                                   terminals_secondary, imax_mppt_secondary_a, isc_max_mppt_secondary_a)
     ac_current = pnom_kw * 1000 / (sqrt(phases) * vac_v)
     _positive(dc_limit=dc_limit, ac_current=ac_current)
     flags, source, profile = _efficiency_profile(
@@ -1078,10 +1131,7 @@ def build_ond_text(model: str, manufacturer: str, pnom_kw: float, *, pmax_kw: fl
 {limits}
 {profile}
   End of TConverter
-  NbInputs={terminals_per_mppt * mppt_count}
-  NbMPPT={mppt_count}
-  IMaxMain={imax_mppt_a:.12g}
-  IscMax={short:.12g}
+{inputs}
   MasterSlave=No_M_S
   Night_Loss={night_loss_w}
 End of PVObject pvGInverter
@@ -1258,6 +1308,28 @@ _ALIASES = {
 }
 
 
+def _normalize_ond_total(plate):
+    total = plate.pop("imax_total_a")
+    mppt = plate.get("mppt_count", 1)
+    if type(mppt) is not int or mppt < 1:
+        raise ValueError("mppt_count must be a positive integer")
+    _positive(imax_total_a=total)
+    secondary = plate.get("imax_mppt_secondary_a")
+    if secondary is not None:
+        if mppt != 2:
+            raise ValueError("secondary MPPT ratings require mppt_count == 2")
+        _positive(imax_mppt_secondary_a=secondary)
+        main = plate.setdefault("imax_mppt_a", total - secondary)
+        _positive(imax_mppt_a=main)
+        if not isclose(total, main + secondary, rel_tol=1e-6, abs_tol=1e-6):
+            raise ValueError("conflicting OND nameplate fields: imax_total_a must equal the sum of MPPT currents")
+    else:
+        main = plate.setdefault("imax_mppt_a", total / mppt)
+        _positive(imax_mppt_a=main)
+        if not isclose(main, total / mppt, rel_tol=1e-6, abs_tol=1e-6):
+            raise ValueError("conflicting OND nameplate fields: imax_total_a and imax_mppt_a")
+
+
 def normalize_nameplate(kind: str, nameplate: dict[str, object]) -> dict[str, object]:
     """Map inspect-aligned aliases and reject unknown or missing fields before builder dispatch."""
     if not isinstance(nameplate, dict):
@@ -1278,18 +1350,7 @@ def normalize_nameplate(kind: str, nameplate: dict[str, object]) -> dict[str, ob
             raise ValueError(f"conflicting {kind} nameplate fields: {key} and {target}")
         normalized[target] = value
     if kind == "OND" and "imax_total_a" in normalized:
-        total = normalized.pop("imax_total_a")
-        mppt = normalized.get("mppt_count", 1)
-        if type(mppt) is not int or mppt < 1:
-            raise ValueError("mppt_count must be a positive integer")
-        _positive(imax_total_a=total)
-        per_mppt = total / mppt
-        if "imax_mppt_a" in normalized:
-            _positive(imax_mppt_a=normalized["imax_mppt_a"])
-            if not isclose(normalized["imax_mppt_a"], per_mppt, rel_tol=1e-6, abs_tol=1e-6):
-                raise ValueError("conflicting OND nameplate fields: imax_total_a and imax_mppt_a")
-        else:
-            normalized["imax_mppt_a"] = per_mppt
+        _normalize_ond_total(normalized)
     sig = inspect.signature(builder)
     allowed = set(sig.parameters)
     unknown = sorted(set(normalized) - allowed)

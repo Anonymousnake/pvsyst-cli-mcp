@@ -8,7 +8,7 @@ import math
 from .. import domain
 from ..domain import require
 from .electrical import (
-    _fields, _limits, _module, _number, _thermal_violations, ac_rating, port_orientation,
+    _fields, _limits, _limits_for_mppt, _module, _number, _thermal_violations, ac_rating, port_orientation,
 )
 
 
@@ -29,12 +29,15 @@ def _series_window(panel, limits):
 def _capacity(panel, limits, ports, requested):
     operating = max([panel.imp] + [row[2] for _, row in panel.extremes])
     short = max([panel.isc] + [row[4] for _, row in panel.extremes])
-    parallel = min(limits.terminals, math.floor(limits.operating / operating),
-                   math.floor(limits.short_circuit / short))
+    ratings = (_limits_for_mppt(limits, port) for port in range(1, ports + 1))
+    parallel = tuple(min(r.terminals, math.floor(r.operating / operating),
+                         math.floor(r.short_circuit / short)) for r in ratings)
     if requested is not None:
-        require(requested <= parallel, f"strings_per_mppt {requested} exceeds terminal or current limit {parallel}")
-        parallel = requested
-    capacity = parallel * ports
+        uniform = min(parallel)
+        require(requested <= uniform,
+                f"strings_per_mppt {requested} exceeds terminal or current limit {uniform} (per MPPT: {parallel})")
+        parallel = (requested,) * ports
+    capacity = sum(parallel)
     if limits.total_operating is not None:
         capacity = min(capacity, math.floor(limits.total_operating / operating))
     require(capacity > 0, "no string meets MPPT and converter current limits")
@@ -90,35 +93,42 @@ def _split(count, slots):
     return [size + (i < remainder) for i in range(slots)]
 
 
-def _loads(count, devices, ports, parallel, capacity):
-    """Use all available independent trackers before paralleling strings."""
+def _loads(count, devices, parallel, capacity):
+    """Balance strings, leaving any remainder to trackers with the most headroom."""
     require(count <= devices * capacity, "converter current limit exceeded")
+    order = sorted(range(len(parallel)), key=lambda i: (parallel[i], -i))
     for index, size in enumerate(_split(count, devices), 1):
-        for port, number in enumerate(_split(size, min(size, ports)), 1):
-            require(number <= parallel, "MPPT terminal or current limit exceeded")
-            yield index, port, number
+        loads = [0] * len(parallel)
+        for position, port in enumerate(order):
+            loads[port] = min(parallel[port], size // (len(parallel) - position))
+            size -= loads[port]
+        for port, number in enumerate(loads, 1):
+            if number:
+                yield index, port, number
 
 
-def _device_options(ports, parallel, capacity, low, high, max_loss):
+def _device_options(parallel, capacity, low, high, max_loss):
     """One representative per (string count, module count) on one inverter."""
     options = {(0, 0): ()}
-    for remaining in reversed(range(min(ports, capacity))):
+    remaining = sum(parallel)
+    for port, cap in enumerate(parallel, 1):
+        remaining -= cap
         following = dict(options)
         for (strings, modules), groups in options.items():
-            for size in range(min(parallel, capacity - strings), 0, -1):
+            for size in range(min(cap, capacity - strings), 0, -1):
                 count = strings + size
-                unused = max(0, capacity - count - remaining * parallel)
+                unused = max(0, capacity - count - remaining)
                 for length in range(high, low - 1, -1):
                     total = modules + size * length
                     if (unused + count) * high - total > max_loss:
                         break
-                    following.setdefault((count, total), groups + ((size, length),))
+                    following.setdefault((count, total), groups + ((port, size, length),))
         options = following
     options.pop((0, 0), None)
     return options
 
 
-def _better_layout(inventory, ports, parallel, capacity, gap, fixed_count):
+def _better_layout(inventory, parallel, capacity, gap, fixed_count):
     """Find a closer feasible total by reducing a fully loaded array.
 
     A state records how many modules (and, for a fixed register, strings)
@@ -129,7 +139,7 @@ def _better_layout(inventory, ports, parallel, capacity, gap, fixed_count):
     deficit = devices * capacity * high - target
     max_loss = deficit + gap - 1
     missing = devices * capacity - count if fixed_count else 0
-    options = _device_options(ports, parallel, capacity, low, high, max_loss)
+    options = _device_options(parallel, capacity, low, high, max_loss)
     full = options.pop((capacity, capacity * high))
     steps = {}
     for (strings, modules), groups in options.items():
@@ -165,12 +175,12 @@ def _better_layout(inventory, ports, parallel, capacity, gap, fixed_count):
         layouts.append(groups)
     layouts.extend([full] * (devices - len(layouts)))
     return [(device, port, series) for device, layout in enumerate(layouts, 1)
-            for port, (size, series) in enumerate(layout, 1) for _ in range(size)]
+            for port, size, series in layout for _ in range(size)]
 
 
-def _size_strings(inventory, ports, parallel, capacity, max_devices, fixed_count):
+def _size_strings(inventory, parallel, capacity, max_devices, fixed_count):
     count, devices, quantity, _, _ = inventory
-    loads = list(_loads(count, devices, ports, parallel, capacity))
+    loads = list(_loads(count, devices, parallel, capacity))
     base, extra = divmod(quantity, count)
     lengths = [base] * len(loads)
     for index in sorted(range(len(loads)), key=lambda i: -loads[i][2]):
@@ -179,7 +189,7 @@ def _size_strings(inventory, ports, parallel, capacity, max_devices, fixed_count
             lengths[index] += 1
             extra -= size
     if extra:
-        better = _better_layout(inventory, ports, parallel, capacity, extra, fixed_count)
+        better = _better_layout(inventory, parallel, capacity, extra, fixed_count)
         if better and (sum(series for _, _, series in better) == quantity or devices == max_devices):
             return better
         if max_devices is None or devices < max_devices:
@@ -191,7 +201,7 @@ def _size_strings(inventory, ports, parallel, capacity, max_devices, fixed_count
             for n, series in ((count - longer, base), (longer, base + 1)):
                 units = (n + capacity - 1) // capacity
                 runs.extend((device + offset, port, series)
-                            for device, port, size in _loads(n, units, ports, parallel, capacity)
+                            for device, port, size in _loads(n, units, parallel, capacity)
                             for _ in range(size))
                 offset += units
             return runs
@@ -205,7 +215,7 @@ def _temperatures(design):
             "max_cell_c": high if high is not None else max(70, low or 0)}
 
 
-def _dome_runs(inventory, wiring, ports, parallel, capacity, max_devices, mode):
+def _dome_runs(inventory, wiring, parallel, capacity, max_devices, mode):
     """Mirror string lengths. Dual faces may share a converter but never a port."""
     count, _, quantity, low, high = inventory
     if count % 2:
@@ -223,8 +233,9 @@ def _dome_runs(inventory, wiring, ports, parallel, capacity, max_devices, mode):
         for face in ((0, 1) if mode == "dual_mppt" else (None,)):
             size = number if face is not None else 2 * number
             groups.append((length, face, size))
-    minimum = sum(math.ceil(size / parallel) for _, _, size in groups)
-    devices = max(wiring.inverter_count or 1, math.ceil(minimum / ports), math.ceil(count / capacity))
+    ports = sorted((i for i, cap in enumerate(parallel, 1) if cap), key=lambda i: -parallel[i - 1])
+    minimum = sum(math.ceil(size / max(parallel)) for _, _, size in groups)
+    devices = max(wiring.inverter_count or 1, math.ceil(minimum / len(ports)), math.ceil(count / capacity))
     while devices <= count and (max_devices is None or devices <= max_devices):
         runs = _face_loads(groups, devices, ports, parallel, capacity)
         if runs:
@@ -242,17 +253,18 @@ def _face_loads(groups, devices, ports, parallel, capacity):
     for length, face, size in sorted(groups, key=lambda item: -item[2]):
         for index in range(size):
             if index == 0 or remaining == 0:
-                available = [i for i in range(devices) if used[i] < ports and loads[i] < capacity]
+                available = [i for i in range(devices) if used[i] < len(ports) and loads[i] < capacity]
                 if not available:
                     return None
                 unit = min(available, key=lambda i: (loads[i], used[i]))
                 if not used[unit]:
                     free -= 1
+                port = ports[used[unit]]
                 used[unit] += 1
                 # Leave one string for each requested inverter that has yet to be connected.
-                remaining = min(parallel, capacity - loads[unit], unassigned - free)
+                remaining = min(parallel[port - 1], capacity - loads[unit], unassigned - free)
             side = face if face is not None else index % 2
-            faces[side].append((unit + 1, used[unit], length))
+            faces[side].append((unit + 1, port, length))
             remaining -= 1
             unassigned -= 1
             loads[unit] += 1
@@ -276,9 +288,9 @@ def _automatic(design, module, inverter, dome=None):
     inventory = _inventory(wiring, ports, capacity, _series_window(panel, limits),
                            _target(design, module), max_devices)
     if dome is None:
-        runs = _size_strings(inventory, ports, parallel, capacity, max_devices, wiring.string_count is not None)
+        runs = _size_strings(inventory, parallel, capacity, max_devices, wiring.string_count is not None)
     else:
-        runs = _dome_runs(inventory, wiring, ports, parallel, capacity, max_devices, dome.wiring)
+        runs = _dome_runs(inventory, wiring, parallel, capacity, max_devices, dome.wiring)
     strings = tuple(domain.StringAssignment(f"S{i}", plane, module.model, length, f"INV{device}", port)
                     for i, (device, port, length) in enumerate(runs, 1))
     return domain.Topology("auto", strings), parallel, Decimal(str(operating))
@@ -568,7 +580,7 @@ def check_capacity(devices, components, approved):
 class _Batch:
     """Strings from one array, one series length and one compatible orientation."""
     strings: tuple[domain.StringAssignment, ...]
-    parallel: int
+    parallel: tuple[int, ...]
     amps: Decimal
     watts: Decimal
 
@@ -609,38 +621,41 @@ def _member(design, array, pool, plane, mount):
 
 def _port_options(loads, batch, remaining, limits):
     """Try a full tracker first, then smaller groups if another device needs the headroom."""
-    ports, current, power = limits
+    ports, current, power, asymmetric = limits
     seen = set()
     for index in sorted(range(len(loads)), key=loads.__getitem__):
         load = loads[index]
-        if load in seen or load[0] == ports:
+        if load in seen or len(load[0]) == ports:
             continue
         seen.add(load)
         used, amps, watts = load
-        count = min(batch.parallel, remaining)
+        count = remaining
         if current is not None:
             count = min(count, int((current - amps) // batch.amps))
         if power is not None:
             count = min(count, int((power - watts) // batch.watts))
-        for size in range(count, 0, -1):
-            yield index, (used + 1, amps + size * batch.amps, watts + size * batch.watts), size
+        available = (p for p in range(ports) if p not in used) if asymmetric else (len(used),)
+        for port in available:
+            for size in range(min(count, batch.parallel[port]), 0, -1):
+                load_after = (*used, port), amps + size * batch.amps, watts + size * batch.watts
+                yield index, port, size, load_after
 
 
 def _pack(batches, devices, limits):
     """Backtrack over independent ports, treating equally loaded inverters as interchangeable."""
-    loads = [(0, 0, 0)] * devices
+    loads = [((), 0, 0)] * devices
     slots = []
     choices = []
     pos = offset = 0
     # Suffix lower bounds rule out splits that leave too few ports for later arrays.
     minimum = [0] * (len(batches) + 1)
     for i in reversed(range(len(batches))):
-        minimum[i] = minimum[i + 1] + math.ceil(len(batches[i].strings) / batches[i].parallel)
+        minimum[i] = minimum[i + 1] + math.ceil(len(batches[i].strings) / max(batches[i].parallel))
     while pos < len(batches):
         batch = batches[pos]
         if len(choices) == len(slots):
             remaining = len(batch.strings) - offset
-            needed = math.ceil(remaining / batch.parallel) + minimum[pos + 1]
+            needed = math.ceil(remaining / max(batch.parallel)) + minimum[pos + 1]
             if len(slots) + needed > devices * limits[0]:
                 choices.append(iter(()))
             else:
@@ -650,30 +665,31 @@ def _pack(batches, devices, limits):
             choices.pop()
             if not slots:
                 return None
-            pos, offset, index, previous, _ = slots.pop()
+            pos, offset, index, previous, _, _ = slots.pop()
             loads[index] = previous
             continue
-        index, new_load, size = option
-        slots.append((pos, offset, index, loads[index], size))
+        index, port, size, new_load = option
+        slots.append((pos, offset, index, loads[index], port, size))
         loads[index] = new_load
         offset += size
         if offset == len(batch.strings):
             pos += 1
             offset = 0
-    layout = [[] for _ in range(devices)]
-    for pos, start, index, _, size in slots:
-        layout[index].append(batches[pos].strings[start:start + size])
+    layout = [{} for _ in range(devices)]
+    for pos, start, index, _, port, size in slots:
+        batch = batches[pos]
+        layout[index][port] = replace(batch, strings=batch.strings[start:start + size])
     return layout
 
 
 def _spread(layout, extra):
-    """Split a feasible assignment to connect an explicit number of identical inverters."""
+    """Split a feasible assignment onto the same port of another identical inverter."""
     for groups in layout.copy():
-        while extra and (len(groups) > 1 or len(groups[0]) > 1):
-            strings = groups.pop()
-            if len(strings) > 1:
-                groups.append(strings[1:])
-            layout.append([strings[:1]])
+        while extra and (len(groups) > 1 or len(next(iter(groups.values())).strings) > 1):
+            port, batch = groups.popitem()
+            if len(batch.strings) > 1:
+                groups[port] = replace(batch, strings=batch.strings[1:])
+            layout.append({port: replace(batch, strings=batch.strings[:1])})
             extra -= 1
     return extra
 
@@ -681,29 +697,36 @@ def _spread(layout, extra):
 def _assign_ports(group, layout, ports):
     # Once the inverter count is fixed, use spare independent trackers before paralleling.
     for index, groups in enumerate(layout, 1):
-        while len(groups) < ports:
-            largest = max(groups, key=len)
-            if len(largest) == 1:
+        for spare in range(ports):
+            if spare in groups:
+                continue
+            port, batch = max(groups.items(), key=lambda item: len(item[1].strings))
+            if len(batch.strings) == 1:
                 break
-            groups.remove(largest)
-            split = len(largest) // 2
-            groups.extend((largest[:split], largest[split:]))
-        for port, strings in enumerate(groups, 1):
-            for string in strings:
-                yield string.string_id, replace(string, inverter_id=f"{group}:INV{index}", mppt=port)
+            take = min(batch.parallel[spare], (len(batch.strings) + 1) // 2)
+            if take:
+                groups[port] = replace(batch, strings=batch.strings[:-take])
+                groups[spare] = replace(batch, strings=batch.strings[-take:])
+        for port, batch in groups.items():
+            for string in batch.strings:
+                yield string.string_id, replace(string, inverter_id=f"{group}:INV{index}", mppt=port + 1)
 
 
 def _shared_layout(group, ond, batches, requested, approved):
     ports = ond.mppt_count
-    total = _limits(ond, {}).total_operating
+    ratings = _limits(ond, {})
+    total = ratings.total_operating
     current = Decimal(str(total)) if total else None
     converter = _fields(ond, converter=True)
     # Only a declared DC input ceiling constrains array watts. PMaxOUT limits AC capacity.
     dc_kw = _number(converter, "PMaxDC", "PMaxIN", optional=True)
     require(dc_kw is None or dc_kw >= 0, "invalid converter DC power limit")
     power = Decimal(str(dc_kw)) * 1000 if dc_kw else None
-    minimum = math.ceil(sum(math.ceil(len(b.strings) / b.parallel) for b in batches) / ports)
+    minimum = math.ceil(sum(math.ceil(len(b.strings) / max(b.parallel)) for b in batches) / ports)
     count = sum(len(b.strings) for b in batches)
+    if ratings.per_mppt:
+        capacity = sum(max(caps) for caps in zip(*(b.parallel for b in batches), strict=True))
+        minimum = max(minimum, math.ceil(count / capacity))
     for attr, limit in (("amps", current), ("watts", power)):
         if limit is not None:
             sizes = [getattr(b, attr) for b in batches]
@@ -716,7 +739,7 @@ def _shared_layout(group, ond, batches, requested, approved):
         require(requested <= maximum, f"{group}: inverter_count exceeds string count or approved_capacity_kw")
         maximum = requested
     for devices in range(minimum, maximum + 1):
-        layout = _pack(batches, devices, (ports, current, power))
+        layout = _pack(batches, devices, (ports, current, power, bool(ratings.per_mppt)))
         if layout is not None:
             if requested is not None:
                 require(_spread(layout, requested - devices) == 0,

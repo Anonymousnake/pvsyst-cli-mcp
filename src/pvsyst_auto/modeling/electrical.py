@@ -1,7 +1,7 @@
 """Digest-bound silicon module qualification and physical DC input allocation."""
 
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 import math
 import re
@@ -252,6 +252,14 @@ class _Limits:
     total_operating: float | None
     terminal_current: float | None
     terminal_short: float | None
+    per_mppt: tuple[tuple[int, float, float], ...] = ()
+
+
+def _limits_for_mppt(limits, mppt):
+    if not limits.per_mppt:
+        return limits
+    terminals, operating, short = limits.per_mppt[mppt - 1]
+    return replace(limits, terminals=terminals, operating=operating, short_circuit=short, per_mppt=())
 
 
 def _uniform_rating(fields, prefix):
@@ -278,12 +286,41 @@ def _terminals(ond, root):
     return ond.terminals_per_mppt
 
 
+def _check_pair(fields, expected, *names, fallback=None):
+    main = _number(fields, *(key + "Main" for key in names), optional=True)
+    secondary = _number(fields, *(key + "Sec" for key in names), optional=True)
+    if main is None:
+        require(secondary is None, f"unpaired OND {names[0]}Sec")
+        main = fallback
+    require(expected == (main, main if secondary is None else secondary),
+            f"contradictory OND {names[0]} main or secondary rating")
+
+
+def _paired_ratings(ond, fields):
+    require(ond.mppt_count == 2, "main and secondary ratings require two MPPTs")
+    terminals, operating, short = zip(*ond.mppt_limits, strict=True)
+    total = _number(fields, "NbInputs", optional=True)
+    require(total is None or total == sum(terminals), "OND NbInputs disagrees with main and secondary counts")
+    uniform = terminals[0] if terminals[0] == terminals[1] else None
+    require(ond.terminals_per_mppt == uniform, "contradictory OND NbInputs summary")
+    _check_pair(fields, terminals, "NbInputs", fallback=total / 2 if total else None)
+    _check_pair(fields, operating, "IMax", "IMaxDC", "IDCMax")
+    _check_pair(fields, short, "IscMax", fallback=_number(fields, "IscMax", "I_sc", optional=True))
+    for key in ("NbMPPT", "PNom", "PMax"):
+        _uniform_rating(fields, key)
+    require(ond.operating_current_a <= min(operating) and ond.short_circuit_current_a <= min(short),
+            "OND summary exceeds MPPT ratings")
+    return min(terminals), ond.operating_current_a, ond.short_circuit_current_a, ond.mppt_limits
+
+
 def _port_ratings(ond, converter):
     require(ond.mppt_count is not None, "missing OND MPPT count")
     root = _fields(ond)
-    declared_terminals = _terminals(ond, root)
+    declared_terminals = None if ond.mppt_limits else _terminals(ond, root)
     require(ond.operating_current_a is not None and ond.operating_current_a > 0,
             "provide a positive per-MPPT operating current limit in A")
+    if ond.short_circuit_current_a is None and ("iscmaxsec" in root or "iscmaxsec" in converter):
+        raise ValueError("provide per-MPPT operating currents (IMaxMain/IMaxSec) for asymmetric short-circuit ratings")
     require(ond.short_circuit_current_a is not None and ond.short_circuit_current_a > 0,
             "provide a positive per-MPPT short-circuit current limit in A")
     require(ond.short_circuit_current_a >= ond.operating_current_a,
@@ -293,6 +330,8 @@ def _port_ratings(ond, converter):
     has_total = "nbinputs" in root
     for key, tokens in converter.items():
         root[key].extend(tokens)
+    if ond.mppt_limits:
+        return _paired_ratings(ond, root)
     ratings = {key: _uniform_rating(root, key) for key in (
         "NbInputs", "NbMPPT", "IscMax", "IMax", "IMaxDC", "IDCMax", "PNom", "PMax",
     )}
@@ -302,12 +341,25 @@ def _port_ratings(ond, converter):
     operating = min([ond.operating_current_a] + [ratings[key] for key in ("IMax", "IMaxDC", "IDCMax") if ratings[key]])
     short = min(ond.short_circuit_current_a, ratings["IscMax"] or ond.short_circuit_current_a)
     require(short >= operating, "inconsistent OND per-MPPT current limits")
-    return terminals, operating, short
+    return terminals, operating, short, ()
+
+
+def _certified_ports(ports, operating, short, certificate):
+    # Summaries are the smaller native ratings unless a study supplied tighter limits.
+    op_cap = certificate.get("operating_current", math.inf)
+    sc_cap = certificate.get("short_circuit_current", math.inf)
+    if operating < min(op for _, op, _ in ports):
+        op_cap = min(op_cap, operating)
+    if short < min(sc for _, _, sc in ports):
+        sc_cap = min(sc_cap, short)
+    result = tuple((n, min(op, op_cap), min(sc, sc_cap)) for n, op, sc in ports)
+    require(all(sc >= op for _, op, sc in result), "merged short-circuit rating must cover the operating rating")
+    return result
 
 
 def _limits(ond, certificate):
     fields = _fields(ond, converter=True)
-    terminals, operating, short = _port_ratings(ond, fields)
+    terminals, operating, short, ports = _port_ratings(ond, fields)
     require("modeoper" not in fields or fields["modeoper"] == ["MPPT"], "require an MPPT converter")
     minimum = _number(fields, "VMppMin")
     maximum = _number(fields, "VMPPMax")
@@ -318,13 +370,17 @@ def _limits(ond, certificate):
     require(total is None or total >= 0, "provide a valid converter operating current rating")
     require(alternate is None or alternate > 0, "provide a valid IMaxDC rating")
     require(not total or alternate is None or total == alternate, "contradictory converter current ratings")
-    counts = {"mppt_count": ond.mppt_count, "terminal_count": terminals, "total_terminals": terminals * ond.mppt_count}
+    total_terminals = sum(n for n, _, _ in ports) if ports else terminals * ond.mppt_count
+    counts = {"mppt_count": ond.mppt_count, "terminal_count": ond.terminals_per_mppt if ports else terminals,
+              "total_terminals": total_terminals}
     for field, count in counts.items():
         require(certificate.get(field, count) == count, f"certificate {field} contradicts OND {ond.model}")
     minimum = max(minimum, certificate.get("mppt_min_voltage", minimum))
     maximum = min(maximum, certificate.get("mppt_max_voltage", maximum))
     absolute = min(absolute, certificate.get("absolute_voltage", absolute))
     require(minimum < min(maximum, absolute), "no common certified voltage window")
+    if ports:
+        ports = _certified_ports(ports, operating, short, certificate)
     operating = min(operating, certificate.get("operating_current", operating))
     short = min(short, certificate.get("short_circuit_current", short))
     require(short >= operating, "merged short-circuit rating must cover the operating rating")
@@ -332,7 +388,7 @@ def _limits(ond, certificate):
         require(certificate["terminal_short_circuit"] >= certificate["terminal_current"],
                 "terminal short-circuit rating must cover the operating rating")
     return _Limits(terminals, operating, short, minimum, maximum, absolute, total or alternate,
-                   certificate.get("terminal_current"), certificate.get("terminal_short_circuit"))
+                   certificate.get("terminal_current"), certificate.get("terminal_short_circuit"), ports)
 
 
 def _bind(spec, components):
@@ -568,8 +624,9 @@ def validate_electrical(
             refs.update(proof["PAN", item.module_model])
         refs.update(planes[item.plane_id].geometry_fact_id for item in strings)
         evidence[inverter_id].update(refs)
+        port = _limits_for_mppt(limits[model], mppt)
         results, operating = _tracker_findings(f"{inverter_id}:MPPT:{mppt}", strings, modules,
-                                               planes, limits[model], tuple(sorted(refs)))
+                                               planes, port, tuple(sorted(refs)))
         totals[inverter_id].append(operating)
         findings.extend(results)
     for inverter_id, currents in totals.items():

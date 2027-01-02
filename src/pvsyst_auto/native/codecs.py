@@ -106,17 +106,19 @@ def _count(root: _Fields, key: str) -> int | None:
     return _unique(counts, key)
 
 
-def _terminals_per_mppt(root: _Fields, trackers: int | None) -> int | None:
-    """NbInputs is the inverter total; retain the raw declaration even when not uniform."""
+def _inverter_inputs(root: _Fields, trackers: int | None):
+    """Retain physical port order only for a declared main/secondary pair."""
     total = _count(root, "NbInputs")
     main = _count(root, "NbInputsMain")
     secondary = _count(root, "NbInputsSec")
+    if trackers == 2 and main and secondary and total in (None, main + secondary):
+        return (main if main == secondary else None), (main, secondary)
     if total is None or trackers is None or total % trackers:
-        return None
+        return None, ()
     terminals = total // trackers
     if main not in (None, terminals) or secondary not in (None, main):
-        return None
-    return terminals
+        return None, ()
+    return terminals, (terminals, terminals) if trackers == 2 else ()
 
 
 def _amps(raw: str, key: str) -> Decimal:
@@ -140,19 +142,36 @@ def _current(owners: tuple[_Fields, ...], *keys: str) -> float | None:
     return float(value)
 
 
-def _inverter_currents(root: _Fields, converter: _Fields) -> tuple[float | None, float | None]:
+def _inverter_currents(root: _Fields, converter: _Fields, inputs: tuple[int, ...]):
     """Keep explicit port limits separate from converter ratings; never apportion by count."""
     owners = (root, converter)
     declared = root.keys() | converter.keys()
     for base in ("IMax", "IMaxDC", "IDCMax", "IscMax"):
         if base + "Sec" in declared and base + "Main" not in declared:
             raise ValueError(f"unpaired_current: supply {base}Main alongside {base}Sec")
-    port = _current(owners, "IMaxMain", "IMaxSec", "IMaxDCMain", "IMaxDCSec", "IDCMaxMain", "IDCMaxSec")
     rating = _current(owners, "IMaxDC", "I_mp")
     clipping = _current(owners, "IDCMax")
+    main = ("IMaxMain", "IMaxDCMain", "IDCMaxMain")
+    secondary = ("IMaxSec", "IMaxDCSec", "IDCMaxSec")
+    paired_current = declared.intersection((*secondary, "IscMaxSec"))
+    if inputs and (paired_current or ("NbInputs" in root and inputs[0] != inputs[1])):
+        operating = _current(owners, *main)
+        short = _current(owners, "IscMax", "IscMaxMain", "I_sc")
+        sec_op = _current(owners, *secondary)
+        sec_sc = _current(owners, "IscMaxSec")
+        sec_op = operating if sec_op is None else sec_op
+        sec_sc = short if sec_sc is None else sec_sc
+        pair = ((inputs[0], operating, short), (inputs[1], sec_op, sec_sc))
+        if pair[0] != pair[1]:
+            if operating is None or short is None:
+                # Some ONDs declare only converter current and unequal short-circuit ratings.
+                device = rating if rating is not None else clipping
+                return device, short if short == sec_sc else None, ()
+            return min(operating, sec_op), min(short, sec_sc), pair
+    port = _current(owners, *main, *secondary)
     operating = next((value for value in (port, rating, clipping) if value is not None), None)
     short = _current(owners, "IscMax", "IscMaxMain", "IscMaxSec", "I_sc")
-    return operating, short
+    return operating, short, ()
 
 
 def decode_component(data: bytes, *, kind: str) -> NativeComponentSnapshot:
@@ -177,11 +196,12 @@ def decode_component(data: bytes, *, kind: str) -> NativeComponentSnapshot:
         )
 
     converter = _direct_fields(blocks, "Converter", "TConverter")
-    operating, short = _inverter_currents(root, converter)
     mppt_count = _count(root, "NbMPPT")
+    terminals, inputs = _inverter_inputs(root, mppt_count)
+    operating, short, limits = _inverter_currents(root, converter, inputs)
     return NativeComponentSnapshot(
         kind, digest, fields, model=model, mppt_count=mppt_count,
-        terminals_per_mppt=_terminals_per_mppt(root, mppt_count),
+        terminals_per_mppt=terminals, mppt_limits=limits,
         operating_current_a=operating, short_circuit_current_a=short,
     )
 

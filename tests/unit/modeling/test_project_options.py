@@ -61,6 +61,21 @@ class ProjectOptionsTests(SurveyCase):
         with self.assertRaisesRegex(ValueError, "converter"):
             self.expand(replace(design, features=replace(features, subarrays=arrays + (third,))))
 
+        # The smaller array must leave the stronger tracker for the three-string array.
+        ond = self.inverter.snapshot
+        ratings = dict(NbMPPT=2, NbInputs=6, IMaxMain=33, IMaxSec=20, IscMax=48)
+        fields = tuple(replace(f, raw="53") if f.key == "IDCMax" else f for f in ond.fields if len(f.path) == 2)
+        fields += tuple(domain.NativeField(("pvGInverter",), k, str(v)) for k, v in ratings.items())
+        inverter = replace(ond, fields=fields, mppt_count=2, terminals_per_mppt=3, operating_current_a=20,
+                           mppt_limits=((3, 33, 48), (3, 20, 48)))
+        arrays = tuple(replace(a, wiring=domain.WiringSpec(12, string_count=n)) for n, a in enumerate(arrays, 2))
+        design = replace(design, features=replace(features, subarrays=arrays))
+        topology, _ = expand_wiring(design, module=self.panel.snapshot, inverter=inverter)
+        self.assertEqual([s.mppt for s in topology.strings], [2, 2, 1, 1, 1])
+        uniform = replace(self.design, wiring=domain.WiringSpec(12, strings_per_mppt=3, inverter_count=1))
+        with self.assertRaisesRegex(ValueError, "strings_per_mppt 3 exceeds .*limit 2"):
+            expand_wiring(uniform, module=self.panel.snapshot, inverter=inverter)
+
     def test_storage_sizing_limits_and_dispatch(self):
         fields = dict(VNomCell="3.2", NCellSerie="16", NBlockParall="2", CapaRef="100",
                       IMaxCharge="25", IMaxDischarge="100")

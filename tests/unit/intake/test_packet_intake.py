@@ -5,7 +5,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from pvsyst_auto import domain
+from pvsyst_auto import domain, verify
 from pvsyst_auto.intake import Document, feature_origins, inspect_documents, parse_features, prepare_design
 from pvsyst_auto.intake.claims import scalar
 from tests.support import plant
@@ -78,6 +78,30 @@ class PacketTests(unittest.TestCase):
         raw["losses"]["ac_wiring"]["loss_fraction"] = 0.02
         with self.assertRaisesRegex(ValueError, "losses.ac_wiring"):
             parse_features(raw, geometry=geometry, references=())
+        with self.assertRaisesRegex(ValueError, r"losses.a is unknown \(unknown fields: a, z\); allowed: .*lid_loss"):
+            parse_features({"losses": {"z": 1, "a": 2}}, geometry=geometry, references=())
+        for key in ("lid_loss", "module_quality_loss"):
+            with self.assertRaisesRegex(ValueError, f"invalid module loss: {key} must be a decimal fraction"):
+                domain.PhysicalLossSpec(**{key: 2})
+
+    def test_pan_tolerance_default_and_explicit_zero_survive_recomputation(self):
+        pan = self.inputs["module_snapshot"]
+        fields = (domain.NativeField(("pvModule",), "PNomTolLow", "-2"), domain.NativeField(("pvModule",), "PNomTolUp", "-1"))
+        self.inputs["module_snapshot"] = replace(pan, fields=pan.fields + fields)
+        origin = domain.InputProvenance("losses.module_quality_loss", "0.0075", "system_default", "PAN_PNomTol",
+                                        "由 PAN 功率公差（-2%..-1%）推导的 PVsyst 默认值")
+        for losses, expected in (({"u_wind": 2}, 0.0075), ({"module_quality_loss": 0}, 0)):
+            raw = dict(family="ci_roof", losses=losses)
+            features = parse_features(raw, geometry=self.design.geometry, references=())
+            spec = domain.DetailedDesignSpec("Mesa", "ci_roof", site=self.design.site, geometry=self.design.geometry,
+                                             features=features, provenance=tuple(feature_origins(features, raw)))
+            packet = prepare_design(spec, **self.inputs)
+            self.assertEqual(packet.design.features.losses.module_quality_loss, expected)
+            self.assertEqual(origin in packet.provenance, expected != 0)
+            self.assertEqual(any("PNomTolLow/PNomTolUp" in s for s in packet.unverified_items), expected == 0)
+            replay = prepare_design(packet.design, **self.inputs)
+            self.assertEqual(replay.design, packet.design)
+            self.assertEqual(verify.direct_input(replay), verify.direct_input(packet))
 
     def test_direct_inputs_keep_zero_distinct_from_missing(self):
         wiring = domain.WiringSpec(modules_per_string=18, string_count=3)
@@ -125,6 +149,9 @@ class PacketTests(unittest.TestCase):
         for key, name in (("module", "Panel.PAN"), ("inverter", "Grid.OND"), ("weather", "weather.csv"),
                           ("geometry.boundary", "Roof.dxf"), ("site.name", "station.json"), ("load", "load.csv")):
             self.assertEqual((origins[key].kind, origins[key].source), ("document_fact", name))
+        terminals = origins["ratings.Grid20.terminal_count"]
+        self.assertEqual(terminals.value, "3 per MPPT")
+        self.assertIn("整机共 3 个", terminals.note)
         self.assertEqual(origins["geometry.tilt_deg"].kind, "user_assumption")
         self.assertEqual(origins["mismatch"].kind, "system_default")
         self.assertEqual(result.ledger, domain.decode_record(domain.encode_record(result.ledger)))

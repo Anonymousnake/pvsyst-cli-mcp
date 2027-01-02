@@ -10,6 +10,8 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import Mock
+from urllib.error import HTTPError
 
 # Direct isolated unittest discovery otherwise finds a system wheel before this checkout.
 if not __package__ and sys.flags.isolated and os.environ.get('PVSYST_TEST_INSTALLED') != '1':
@@ -61,8 +63,10 @@ class WeatherExtractionTests(unittest.TestCase):
 
         with TemporaryDirectory() as cache:
             args = dict(site=site, external_horizon_active=False, cache_dir=cache)
-            with self.assertRaisesRegex(ValueError, "weather.horizon_provider is unknown"):
+            with self.assertRaisesRegex(ValueError, "weather.horizon_provider is unknown; allowed: horizon, provider, year"):
                 acquire_online_weather(dict(spec, horizon_provider="pvgis"), opener=opener, **args)
+            with self.assertRaisesRegex(ValueError, "unknown fields: a, z.*allowed: horizon, provider, year"):
+                acquire_online_weather(dict(spec, z=1, a=2), **args)
             result = acquire_online_weather(dict(spec, year=None), opener=opener, **args)
             data = result.csv_bytes.replace(b"#Latitude,-33.0", b"#Latitude,-33")
             data = data.replace(b"#Longitude,90.0", b"#Longitude,90").replace(b"#Altitude,20.0", b"#Altitude,20")
@@ -81,6 +85,23 @@ class WeatherExtractionTests(unittest.TestCase):
         series = extract_weather(cached.csv_bytes, utc_offset_minutes=330, cadence_seconds=3600)
         self.assertEqual((series.temperature_c[0], series.dhi_w_m2[0]), (18.5, 2))
 
+    def test_retryable_weather_failures(self):
+        url = online_weather.PVGIS_TMY_URL
+
+        def redirect(req, timeout):
+            online_weather._WeatherRedirect().redirect_request(
+                req, None, 302, "Found", {}, "https://maintenance.example.org/notice")
+
+        for opener, message in ((redirect, "redirected to external host.*maintenance"),
+                                (Mock(side_effect=HTTPError(url, 503, "", {}, None)), "HTTP 503"),
+                                (Mock(side_effect=TimeoutError()), "timed out")):
+            with self.assertRaisesRegex(ValueError, message) as caught:
+                online_weather._http_get_json(url, {}, opener=opener)
+            self.assertIsInstance(caught.exception, ConnectionError)
+        with self.assertRaisesRegex(ValueError, "HTTP 400") as caught:
+            online_weather._http_get_json(url, {}, opener=Mock(side_effect=HTTPError(url, 400, "", {}, None)))
+        self.assertNotIsInstance(caught.exception, ConnectionError)
+
     def test_archive_clock_and_missing_observation(self):
         args = dict(latitude=1, longitude=2, utc_offset_minutes=0)
         with self.assertRaisesRegex(ValueError, "GMT"):
@@ -89,10 +110,6 @@ class WeatherExtractionTests(unittest.TestCase):
         payload = json.dumps({"properties": {"parameter": {k: {"2023010100": -999} for k in fields}}})
         with self.assertRaisesRegex(ValueError, "-999"):
             online_weather.fetch_nasa_power(**args, opener=lambda req, timeout: BytesIO(payload.encode()))
-        # Redirect to an external host must preserve host allowlist while explaining maintenance/redirect.
-        with self.assertRaisesRegex(ValueError, "redirected to external host.*maintenance"):
-            online_weather._WeatherRedirect().redirect_request(
-                None, None, 302, "Found", {}, "https://maintenance.example.org/notice")
         # Low-angle sunrise DHI>GHI tolerance passes; large excess still rejected.
         from pvsyst_auto.intake.weather import clamp_dhi
         self.assertEqual(clamp_dhi(48.28, 50.71), 48.28)
