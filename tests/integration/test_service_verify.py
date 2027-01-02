@@ -79,10 +79,7 @@ class OfflineServiceTests(unittest.TestCase):
                                 nameplate=dict(request["nameplate"], model="Grid20Defaults"))
         self.assertEqual({p["parameter"] for p in ond["provenance"]["defaults"][:4]},
                          {"efficiency_curve", "p_seuil_w", "effic_euro_pct", "night_loss_w"})
-        original_inspect = service.files.inspect_component
-        with patch.object(service.files, "inspect_component", side_effect=lambda path: dict(
-                original_inspect(path), data_source="Nameplate, estimated silicon diode parameters")):
-            inspected = service.component(root, action="inspect", kind="PAN", source=slash["path"])
+        inspected = service.component(root, action="inspect", kind="PAN", source=slash["path"])
         self.assertIn("铭牌参数自建", inspected["unverified_items"][0])
         for objective, source in ((None, "fallback_default"), ("energy", "explicit")):
             compared = service.compare(root, preview_only=True, objective=objective,

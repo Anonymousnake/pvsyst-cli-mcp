@@ -47,7 +47,7 @@ SERVER_INSTRUCTIONS = (
     "wiring 用 modules_per_string/string_count/inverter_count 或 target_kwp；"
     "远景地平线用 horizon={\"provider\":\"pvgis\"}、{\"points_deg\":...} 或 {\"dem\":...}；"
     "pv_component(action=\"create\") PAN 支持 cells_in_series(或 cells_series)/technology(Si-mono|Si-poly)/depth_m/pnom_tol_low_pct/pnom_tol_up_pct，"
-    "OND 支持 imax_mppt_a(或 imax_total_a)/mppt_count/terminals_per_mppt。"
+    "OND 支持 imax_mppt_a(或 imax_total_a)/mppt_count/terminals_per_mppt，非对称双 MPPT 可配 imax_mppt_secondary_a/isc_max_mppt_secondary_a/terminals_secondary。"
     "只补问计算仍缺少的物理参数。可采用明确的工程假设，直接调用 pv_design 或 pv_compare。"
     "必须向用户分清 provenance 中的资料事实 facts、工程假设 assumptions、系统默认 defaults，"
     "并单独说明 unverified_items 中的待核实风险。"

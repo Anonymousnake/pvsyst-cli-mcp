@@ -47,7 +47,7 @@ class ProductCliTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.service.compare.assert_called_once_with(
             self.root, candidates=tuple(candidates), pricing={"export_rate": 0.45},
-            objective="energy", preview_only=True)
+            preview_only=True)
 
     def test_pdf_bess_bom_and_pdf_export_flags(self):
         self.service.design.return_value = {"status": "ok"}
