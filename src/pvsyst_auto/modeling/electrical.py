@@ -319,6 +319,8 @@ def _port_ratings(ond, converter):
     declared_terminals = None if ond.mppt_limits else _terminals(ond, root)
     require(ond.operating_current_a is not None and ond.operating_current_a > 0,
             "provide a positive per-MPPT operating current limit in A")
+    if ond.short_circuit_current_a is None and ("iscmaxsec" in root or "iscmaxsec" in converter):
+        raise ValueError("provide per-MPPT operating currents (IMaxMain/IMaxSec) for asymmetric short-circuit ratings")
     require(ond.short_circuit_current_a is not None and ond.short_circuit_current_a > 0,
             "provide a positive per-MPPT short-circuit current limit in A")
     require(ond.short_circuit_current_a >= ond.operating_current_a,

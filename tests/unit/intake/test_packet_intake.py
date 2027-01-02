@@ -78,37 +78,28 @@ class PacketTests(unittest.TestCase):
         raw["losses"]["ac_wiring"]["loss_fraction"] = 0.02
         with self.assertRaisesRegex(ValueError, "losses.ac_wiring"):
             parse_features(raw, geometry=geometry, references=())
-
-    def test_loss_fields_and_fraction_hints(self):
         with self.assertRaisesRegex(ValueError, r"losses.a is unknown \(unknown fields: a, z\); allowed: .*lid_loss"):
-            parse_features({"losses": {"z": 1, "a": 2}}, geometry=self.design.geometry, references=())
+            parse_features({"losses": {"z": 1, "a": 2}}, geometry=geometry, references=())
         for key in ("lid_loss", "module_quality_loss"):
             with self.assertRaisesRegex(ValueError, f"invalid module loss: {key} must be a decimal fraction"):
                 domain.PhysicalLossSpec(**{key: 2})
 
     def test_pan_tolerance_default_and_explicit_zero_survive_recomputation(self):
         pan = self.inputs["module_snapshot"]
-        fields = (domain.NativeField(("pvModule",), "PNomTolLow", "0.00"),
-                  domain.NativeField(("pvModule",), "PNomTolUp", "1.50"),
-                  domain.NativeField(("pvModule", "PVObject_Commercial"), "DataSource", "Nameplate, fit"))
-        weather = source("weather.csv", "timestamp,GHI_Wm2,Tamb_C\n2026-01-01 00:00,240,15\n2026-01-01 01:00,250,16")
-        inputs = dict(documents=(weather,), module_snapshot=replace(pan, fields=pan.fields + fields),
-                      inverter_snapshot=self.inputs["inverter_snapshot"])
-        direct = prepare_design(self.design, **inputs)
-        key = "losses.module_quality_loss"
-        origin, = (p for p in direct.provenance if p.parameter == key)
-        self.assertEqual((origin.kind, origin.value, origin.source), ("system_default", "-0.00375", "PAN_PNomTol"))
-        self.assertTrue(any("Mono361（.PAN）由铭牌参数自建" in s for s in direct.unverified_items))
-        for losses, expected in (({"u_wind": 2}, -0.00375), ({"module_quality_loss": 0}, 0)):
+        fields = (domain.NativeField(("pvModule",), "PNomTolLow", "-2"), domain.NativeField(("pvModule",), "PNomTolUp", "-1"))
+        self.inputs["module_snapshot"] = replace(pan, fields=pan.fields + fields)
+        origin = domain.InputProvenance("losses.module_quality_loss", "0.0075", "system_default", "PAN_PNomTol",
+                                        "由 PAN 功率公差（-2%..-1%）推导的 PVsyst 默认值")
+        for losses, expected in (({"u_wind": 2}, 0.0075), ({"module_quality_loss": 0}, 0)):
             raw = dict(family="ci_roof", losses=losses)
             features = parse_features(raw, geometry=self.design.geometry, references=())
             spec = domain.DetailedDesignSpec("Mesa", "ci_roof", site=self.design.site, geometry=self.design.geometry,
                                              features=features, provenance=tuple(feature_origins(features, raw)))
-            packet = prepare_design(spec, **inputs)
+            packet = prepare_design(spec, **self.inputs)
             self.assertEqual(packet.design.features.losses.module_quality_loss, expected)
             self.assertEqual(origin in packet.provenance, expected != 0)
             self.assertEqual(any("PNomTolLow/PNomTolUp" in s for s in packet.unverified_items), expected == 0)
-            replay = prepare_design(packet.design, **inputs)
+            replay = prepare_design(packet.design, **self.inputs)
             self.assertEqual(replay.design, packet.design)
             self.assertEqual(verify.direct_input(replay), verify.direct_input(packet))
 

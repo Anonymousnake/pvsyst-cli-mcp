@@ -33,9 +33,10 @@ def _capacity(panel, limits, ports, requested):
     parallel = tuple(min(r.terminals, math.floor(r.operating / operating),
                          math.floor(r.short_circuit / short)) for r in ratings)
     if requested is not None:
-        require(requested <= max(parallel),
-                f"strings_per_mppt {requested} exceeds terminal or current limit {max(parallel)}")
-        parallel = tuple(min(requested, cap) for cap in parallel)
+        uniform = min(parallel)
+        require(requested <= uniform,
+                f"strings_per_mppt {requested} exceeds terminal or current limit {uniform} (per MPPT: {parallel})")
+        parallel = (requested,) * ports
     capacity = sum(parallel)
     if limits.total_operating is not None:
         capacity = min(capacity, math.floor(limits.total_operating / operating))

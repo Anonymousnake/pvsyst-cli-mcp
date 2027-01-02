@@ -6,29 +6,28 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from pvsyst_auto import domain
+from pvsyst_auto import domain, verify
+from pvsyst_auto.intake import Document, prepare_design
 from pvsyst_auto.domain import NativeField
 from pvsyst_auto.modeling.electrical import validate_electrical
 from pvsyst_auto.modeling.wiring import expand_wiring
-from pvsyst_auto.native.catalog import (
-    build_btr_text, build_ond_text, build_pan_text, inspect_component_file, normalize_nameplate,
-)
+from pvsyst_auto.native import catalog
 from pvsyst_auto.native.codecs import decode_component, decode_sfi_csv
 from pvsyst_auto.native.pvobject import parse_pvobjects
-from tests.support.plant import INVERTER, PANEL, inverter_sample, panel_sample
+from tests.support.plant import INVERTER, PANEL, design, inverter_sample, panel_sample
 
 
 class ComponentKernelTests(unittest.TestCase):
     def test_calibrated_pan_and_battery_profiles(self):
         plate = ("Panel", "Lab", 580, 51.5, 14.1, 43.3, 13.4, 2.278, 1.134)
         matrix = ((1000, 25, 580.22), (200, 25, 113.1), (1000, 50, 536.5))
-        low = build_pan_text(*plate, rel_eff_200_pct=-2.5)
-        iec = build_pan_text(*plate, iec61853_matrix=matrix)
+        low = catalog.build_pan_text(*plate, rel_eff_200_pct=-2.5)
+        iec = catalog.build_pan_text(*plate, iec61853_matrix=matrix)
         for text, source, gamma in ((low, "low-light 200 W/m2", 0.9695), (iec, "IEC 61853", 0.8872)):
             fields = {f.key: f.raw for f in decode_component(text.encode(), kind="PAN").fields}
             self.assertIn(source + " calibrated", fields["DataSource"])
             self.assertAlmostEqual(float(fields["Gamma"]), gamma, delta=0.001)
-        battery = decode_component(build_btr_text("Rack", "Lab", capacity_ah=100).encode(), kind="BTR")
+        battery = decode_component(catalog.build_btr_text("Rack", "Lab", capacity_ah=100).encode(), kind="BTR")
         self.assertEqual(battery.model, "Rack")
         self.assertIn(NativeField(("pvBattery", "NbCycleMax"), "Point_4", "80,6000"), battery.fields)
 
@@ -97,6 +96,10 @@ class ComponentKernelTests(unittest.TestCase):
     def test_distinct_device_and_tracker_limits_survive_without_apportionment(self):
         data = (b"PVObject_=pvGInverter\nNbMPPT=12\nNbInputs=24\nConverter=TConverter\n"
                 b"IMaxDC=288\nIDCMax=300\nEnd of TConverter\nIscMaxMain=38\nEnd of pvGInverter")
+        partial = (b"PVObject_=pvGInverter\nNbMPPT=2\nNbInputs=2\nNbInputsMain=1\nNbInputsSec=1\n"
+                   b"Converter=TConverter\nIMaxDC=38\nEnd of TConverter\nIscMaxMain=20\nIscMaxSec=10\nEnd of pvGInverter")
+        ond = decode_component(partial, kind="OND")
+        self.assertEqual((ond.operating_current_a, ond.short_circuit_current_a, ond.mppt_limits), (38, None, ()))
         device = decode_component(data, kind="OND")
         self.assertEqual((device.operating_current_a, device.short_circuit_current_a), (288.0, 38.0))
         port = decode_component(data.replace(b"NbInputs=24", b"NbInputs=24\nIMaxMain=26"), kind="OND")
@@ -135,18 +138,28 @@ class ComponentKernelTests(unittest.TestCase):
                      isc_max_mppt_a=49.5, isc_max_mppt_secondary_a=27)
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "Dual.OND"
-            path.write_text(build_ond_text(**normalize_nameplate("OND", plate)), encoding="utf-8")
-            details = inspect_component_file(path)
+            path.write_text(catalog.build_ond_text(**catalog.normalize_nameplate("OND", plate)), encoding="utf-8")
+            details = catalog.inspect_component_file(path)
             self.assertEqual((details["warnings"], details["total_terminals"]), ([], 6))
             self.assertEqual({key: details[key] for key in plate}, plate)
-            ond = decode_component(path.read_bytes(), kind="OND")
+            inverter = Document(path.name, "OND", "A", path.read_bytes())
+        panel = catalog.build_pan_text("P6/72-330", "Lab", 330, 45.8, 9.52, 36.75, 8.98, 1.98, 1, pnom_tol_up_pct=1.5)
+        weather = b"timestamp,GHI_Wm2,Tamb_C\n2026-01-01 00:00,240,15\n2026-01-01 01:00,250,16"
+        docs = (Document("M.PAN", "PAN", "A", panel.encode()), inverter, Document("w.csv", "weather", "A", weather))
+        packet = prepare_design(replace(design(), wiring=domain.WiringSpec(10, string_count=5)), documents=docs)
+        replay = prepare_design(packet.design, documents=docs)
+        self.assertTrue(any("P6/72-330（.PAN）由铭牌参数自建" in s for s in packet.unverified_items))
+        self.assertEqual(next(p.value for p in packet.provenance if p.source == "PAN_PNomTol"), "-0.00375")
+        self.assertEqual(replay.provenance, packet.provenance)
+        self.assertEqual(verify.direct_input(replay), verify.direct_input(packet))
+        limits = domain.InputProvenance("ratings.Dual.mppt_limits", "MPPT1: 4口/33A/49.5A; MPPT2: 2口/18A/27A",
+                                         "document_fact", "Dual.OND", "OND Main/Sec")
+        self.assertIn(limits, packet.provenance)
+        pan, ond = packet.components
         self.assertEqual(ond.mppt_limits, ((4, 33, 49.5), (2, 18, 27)))
         self.assertIsNone(ond.terminals_per_mppt)
         self.assertEqual((ond.operating_current_a, ond.short_circuit_current_a), (18, 27))
-        panel = build_pan_text("P6/72-330", "Lab", 330, 45.8, 9.52, 36.75, 8.98, 1.98, 1)
-        pan = decode_component(panel.encode(), kind="PAN")
-        design = domain.DirectDesignSpec("plant", "fixed_ground", wiring=domain.WiringSpec(10, string_count=5))
-        topology, _ = expand_wiring(design, components=(pan, ond))
+        topology, _ = expand_wiring(packet.design, components=packet.components)
         self.assertEqual([s.mppt for s in topology.strings], [1, 1, 1, 2, 2])
         devices = (domain.Inverter("INV1", ond.model, 2),)
         swapped = replace(topology, strings=tuple(replace(s, mppt=3 - s.mppt) for s in topology.strings))

@@ -303,16 +303,12 @@ class CatalogTests(unittest.TestCase):
                 self.assertEqual(catalog.search_catalog(work, "variants", project="p.prj")[0]["source"], "pvsyst_builtin")
 
     def test_nameplate_model_delimiter_and_secondary_ratings(self):
-        with self.assertRaisesRegex(ValueError, "model.*;"):
-            catalog.build_pan_text("P;1", "Lab", 580, 51.5, 14.1, 43.3, 13.4, 2.278, 1.134)
         plate = dict(model="Dual", manufacturer="Lab", pnom_kw=15, vmin_mppt_v=200, vmax_mppt_v=800,
                      vmax_abs_v=1000, imax_mppt_a=33, imax_mppt_secondary_a=18, mppt_count=2)
-        with self.assertRaisesRegex(ValueError, "model.*;"):
-            catalog.build_ond_text(**dict(plate, model="Dual;1"))
+        self.assertRaisesRegex(ValueError, "model.*;", catalog.build_ond_text, **dict(plate, model="Dual;1"))
         for bad in (dict(mppt_count=3), dict(terminals_secondary=0), dict(isc_max_mppt_secondary_a=17)):
             self.assertRaises(ValueError, catalog.build_ond_text, **dict(plate, **bad))
-        with self.assertRaisesRegex(ValueError, "imax_total_a"):
-            catalog.normalize_nameplate("OND", dict(plate, imax_total_a=66))
+        self.assertRaisesRegex(ValueError, "imax_total_a", catalog.normalize_nameplate, "OND", dict(plate, imax_total_a=66))
 
     def test_nameplates_and_component_references(self):
         with TemporaryDirectory() as tmp, TemporaryDirectory() as other:
@@ -320,6 +316,7 @@ class CatalogTests(unittest.TestCase):
             panel, inverter, copy = work / "ComposPV/PVModules/a.pan", library / "b.OND", library / "copy.PAN"
             panel.parent.mkdir(parents=True)
             plate = ("LR-580", "Longi", 580, 51.5, 14.1, 43.3, 13.4, 2.278, 1.134)
+            self.assertRaisesRegex(ValueError, "model.*;", catalog.build_pan_text, "P;1", *plate[1:])
             pan = catalog.build_pan_text(*plate)
             iam = variant.single(variant.lines(pan.encode()), "pvIAM")
             self.assertIn("IAMMode=FresnelAR", iam)

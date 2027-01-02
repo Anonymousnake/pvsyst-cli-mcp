@@ -398,7 +398,7 @@ def _quality_default(components):
     effective, low, up = tolerances[0]
     if not effective or any(value != effective for value, _, _ in tolerances):
         return None, None
-    note = f"由 PAN 功率公差（{low:g}%..+{up:g}%）推导的 PVsyst 默认值"
+    note = f"由 PAN 功率公差（{low:g}%..{up:+g}%）推导的 PVsyst 默认值"
     return effective, _origin(_QUALITY, str(effective), default="PAN_PNomTol", note=note)
 
 
@@ -441,6 +441,11 @@ def _design_origins(raw, design, site_file, wiring_file, quality):
 
 def _file_origins(decoded):
     for item in decoded:
+        snap = item.component
+        if snap and snap.kind == "OND" and snap.mppt_limits:
+            limits = "; ".join(f"MPPT{i}: {terminals}口/{op:g}A/{sc:g}A"
+                               for i, (terminals, op, sc) in enumerate(snap.mppt_limits, 1))
+            yield _origin(f"ratings.{snap.model}.mppt_limits", limits, document=item.document.name, note="OND Main/Sec")
         counts = {f.applicability: f.normalized for f in item.facts if f.field == "mppt_count"}
         for fact in item.facts:
             if fact.field in domain.COMPONENT_RATING_FIELDS and fact.field != "equipment":

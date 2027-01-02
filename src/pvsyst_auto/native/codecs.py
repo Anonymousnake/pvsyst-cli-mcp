@@ -164,7 +164,9 @@ def _inverter_currents(root: _Fields, converter: _Fields, inputs: tuple[int, ...
         pair = ((inputs[0], operating, short), (inputs[1], sec_op, sec_sc))
         if pair[0] != pair[1]:
             if operating is None or short is None:
-                raise ValueError("missing operating or short-circuit current for asymmetric MPPTs")
+                # Some ONDs declare only converter current and unequal short-circuit ratings.
+                device = rating if rating is not None else clipping
+                return device, short if short == sec_sc else None, ()
             return min(operating, sec_op), min(short, sec_sc), pair
     port = _current(owners, *main, *secondary)
     operating = next((value for value in (port, rating, clipping) if value is not None), None)
