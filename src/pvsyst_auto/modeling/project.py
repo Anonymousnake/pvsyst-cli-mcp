@@ -14,7 +14,9 @@ from .electrical import validate_electrical
 from .ground import GroundFitError, GroundOptions, plan_ground_layout
 from .reconcile import reconcile
 from .roof import RoofFitError, RoofOptions, plan_roof_layout
-from .scene import _MIN_TABLE_GAP_M, _row_capacity, panel_dimensions, rack_sizes, resolve_scene, table_columns
+from .scene import (
+    _MIN_TABLE_GAP_M, _flush_pitch, _row_capacity, panel_dimensions, rack_sizes, resolve_scene, table_columns,
+)
 from .wiring import (
     array_circuits, check_capacity, checked_circuits, component_pool, physical_inverters, study_components,
 )
@@ -99,7 +101,7 @@ def _fixed_grid(design, geometry, quantity, size, width, depth):
     projected = rows * length * math.cos(math.radians(geometry.tilt_deg))
     pitch = geometry.pitch_m
     if pitch is None:
-        pitch = projected + (0.5 if design.family == "fixed_ground" else 0)
+        pitch = projected + 0.5 if design.family == "fixed_ground" else _flush_pitch(projected, geometry.tilt_deg)
     columns = geometry.table_columns
     if columns is None:
         columns = 1
@@ -481,21 +483,11 @@ def _roof_tables(plane, field, geometry, boundary, count):
     raised = geometry.pitch_m is not None and gap > 1e-9
     mounting = "raised" if raised else "flush"
     local = replace(plane, azimuth_deg=0, module_capacity=count)
-
-    def pack(row_gap):
-        col_gap = _MIN_TABLE_GAP_M if count > 1 else 0
-        options = RoofOptions(field.columns * field.module_width_m, length, col_gap, row_gap,
-                              geometry.setback_m, geometry.clearance_m, field.elevation_m, mounting)
-        return plan_roof_layout(boundary, geometry.exclusions, plane=local, options=options)
-
-    if count > 1 and not raised:
-        try:
-            tables = pack(_MIN_TABLE_GAP_M)
-            if len(tables) >= count:
-                return tuple(table[0] for table in tables[:count])
-        except RoofFitError:
-            pass
-    tables = pack(gap if raised else 0)
+    col_gap = _MIN_TABLE_GAP_M if count > 1 else 0
+    row_gap = gap if raised else col_gap
+    options = RoofOptions(field.columns * field.module_width_m, length, col_gap, row_gap,
+                          geometry.setback_m, geometry.clearance_m, field.elevation_m, mounting)
+    tables = plan_roof_layout(boundary, geometry.exclusions, plane=local, options=options)
     return tuple(table[0] for table in tables[:count])
 
 
@@ -520,7 +512,7 @@ def _ground_tables(plane, field, geometry, boundary, count):
         front = -max(p[1] for p in table)
         if points and abs(points[-1][1] - front) <= 1e-7:
             left = max(left, points[-1][0] + step)
-        fit = _row_capacity(right - left, width, _MIN_TABLE_GAP_M)
+        fit = max(0, _row_capacity(right - left, width, _MIN_TABLE_GAP_M))
         for index in range(fit):
             points.append((left + index * step, front, field.elevation_m))
             if len(points) == count:

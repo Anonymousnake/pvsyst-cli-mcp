@@ -213,6 +213,11 @@ class _Rack:
 _MIN_TABLE_GAP_M = 0.02
 
 
+def _flush_pitch(footprint, tilt_deg, spacing_y_m=0.0):
+    """Flush row gaps follow the roof slope. Pitch is measured horizontally."""
+    return footprint + (spacing_y_m or _MIN_TABLE_GAP_M) * math.cos(math.radians(tilt_deg))
+
+
 def _row_capacity(span, width, gap):
     """Allow a gap between adjacent items, with no gap at either end."""
     return math.floor((span + gap + 1e-7) / (width + gap))
@@ -233,7 +238,7 @@ def rack_sizes(g, mount, circuits, width, depth, family):
         chord, footprint = _chord(g, mount, length, rows)
         minimum = footprint + (0.5 if family == "fixed_ground" else 0)
         if mount.mounting == "flush":
-            minimum = footprint + mount.spacing_y_m * math.cos(math.radians(g.tilt_deg))
+            minimum = _flush_pitch(footprint, g.tilt_deg, mount.spacing_y_m)
         if g.pitch_m is None:
             pitch = max(pitch or 0, minimum)
         faces = 2 if mount.dome and c.face is None else 1
@@ -246,13 +251,6 @@ def rack_sizes(g, mount, circuits, width, depth, family):
         count, remainder = divmod(units, columns)
         require(not remainder, f"{c.id}: incomplete {columns} x {rows} table")
         across = columns * cell + (columns - 1) * mount.spacing_x_m
-        if (mount.mounting == "flush" and g.pitch_m is None and mount.spacing_y_m == 0
-                and count > 1):
-            per_row = max(1, _row_capacity(span, across, mount.spacing_x_m or _MIN_TABLE_GAP_M))
-            band_count = math.ceil(count / per_row)
-            spaced = footprint + _MIN_TABLE_GAP_M * math.cos(math.radians(g.tilt_deg))
-            if band_count <= 1 or footprint + (band_count - 1) * spaced <= run + 1e-7:
-                pitch = max(pitch or 0, spaced)
         racks.append(_Rack(c, rows, columns, across, chord, footprint, count))
     return tuple(racks), pitch
 
@@ -355,6 +353,9 @@ def _pack_positions(g, mount, field, bays, table_gap_x):
             if x + width > right + 1e-7:
                 pitch = field.pitch_m if field.pitch_m else depth
                 require(pitch >= occupied - 1e-7, f"{g.plane_id}: pitch below table footprint")
+                if occupied and mount.mounting == "flush":
+                    require(pitch >= _flush_pitch(occupied, g.tilt_deg, mount.spacing_y_m) - 1e-7,
+                            f"{g.plane_id}: insufficient clearance between flush rows")
                 x, y, occupied = left, y + pitch, 0
                 continue
             bounds = ((x, x + width), (y, y + depth))

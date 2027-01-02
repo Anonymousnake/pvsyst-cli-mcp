@@ -186,7 +186,7 @@ class FieldCompilationTests(SurveyCase):
             saved_model(result.plan, {**result.inputs, "Field.VC0": changed})
 
     def test_zero_dc_wiring_resistance_roundtrips(self):
-        self.panel = panel_sample("JAM72S30-550/MR (+)")
+        self.panel = panel_sample("GCL-P6/72-330", "0.992", "1.956")
         result = self.compile(wiring_loss=0.0)
         self.assertTrue(all(value(array, "RSCablageCh") == "0.000"
                             for array in blocks(lines(result.variant), "pvSubArray")))
@@ -331,6 +331,7 @@ class FieldCompilationTests(SurveyCase):
         self.assertEqual([value(item, "NModInHeight") for item in tables], ["5", "3"])
 
     def test_corrupted_circuit_orientation_and_simultaneously_rewritten_scene_fail(self):
+        self.panel = panel_sample("JAM72S30-550/MR (+)")
         self.roof()
         result = self.compile()
         for leader in (b"0", b"999"):
@@ -347,8 +348,8 @@ class FieldCompilationTests(SurveyCase):
             with self.subTest(initial=initial), self.assertRaises(ValueError):
                 saved_model(result.plan, {**result.inputs, "Field.VC0": changed})
         for initial, replacement in ((b"NModInHeight=5", b"NModInHeight=4"), (b"DOrigine=-40", b"DOrigine=-41"),
+                                     (b"PanneauPVName=", b"PanneauPVName= "),
                                      (b"NoOrient=2", b"NoOrient=1"), (b"Objects=2,3,", b"Objects=2,2,")):
-            scene = result.inputs["Field.SHD"]
-            changed = scene.replace(initial, replacement)
+            changed = result.inputs["Field.SHD"].replace(initial, replacement)
             with self.subTest(initial=initial), self.assertRaises(ValueError):
-                verify_scene(result.variant.replace(scene[3:], changed[3:]), changed, result.plan.model, result.origins)
+                verify_scene(result.variant.replace(initial, replacement), changed, result.plan.model, result.origins)

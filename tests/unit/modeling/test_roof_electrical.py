@@ -6,7 +6,7 @@ import sys
 from unittest.mock import Mock, patch
 
 from pvsyst_auto import domain
-from pvsyst_auto.modeling import expand_wiring, solve, validate_electrical
+from pvsyst_auto.modeling import expand_wiring, resolve_fields, solve, validate_electrical
 from pvsyst_auto.modeling.project import Field, _local_tables
 from pvsyst_auto.modeling.roof import RoofOptions, cluster_roof_orientations, plan_roof_layout
 from pvsyst_auto.native.codecs import decode_component
@@ -127,7 +127,16 @@ class LayoutTests(KernelCase):
         g = domain.GeometrySpec("deck", 2, 4, table_columns=1)
         field = Field("ci_roof", 0, 0, 2, 4, 8, 2, 1, 2, 1, 1, 0, 0)
         plane = replace(DECK, tilt_deg=0, module_capacity=2)
-        self.assertEqual(_local_tables(plane, field, g), ((0, 0, 8), (0, 2, 8)))
+        wide = replace(field, width_m=2.02, depth_m=2)
+        self.assertEqual(_local_tables(plane, wide, replace(g, width_m=2.02, depth_m=2)), ((0, 0, 8), (1.02, 0, 8)))
+        with self.assertRaisesRegex(ValueError, "maximum 1 modules, target 2 modules"):
+            _local_tables(plane, field, g)
+        mount = domain.PlaneMount("deck", "portrait", 0, 0, "flush")
+        features = domain.DesignFeatures((mount,), (), None, None, (), domain.PhysicalLossSpec())
+        design = domain.DetailedDesignSpec("site", "ci_roof", geometry=(g,), features=features)
+        (resolved,), _ = resolve_fields(design, module=panel_sample("Module", "1", "2").snapshot,
+                                        topology=topology(count=2, parallel=1))
+        self.assertAlmostEqual(resolved.pitch_m, 2.02)
 
     def test_cutout_crossing_a_boundary_and_clearance(self):
         plane = replace(DECK, tilt_deg=0)
