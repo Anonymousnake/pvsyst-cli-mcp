@@ -23,12 +23,18 @@ class NativeComponentSnapshot(Value):
     terminals_per_mppt: int | None = None
     operating_current_a: float | None = None
     short_circuit_current_a: float | None = None
+    mppt_limits: tuple[tuple[int, float, float], ...] = ()
 
     def _check(self):
         require(self.fields, "empty native component")
         for count in (self.mppt_count, self.terminals_per_mppt):
             if count is not None:
                 require(self.kind == "OND" and count > 0, "invalid tracker or terminal count")
+        if self.mppt_limits:
+            require(self.kind == "OND" and self.mppt_count in (None, len(self.mppt_limits)),
+                    "invalid OND MPPT limit count")
+            for terminals, operating, short in self.mppt_limits:
+                require(terminals > 0 and 0 < operating <= short, "invalid MPPT terminal or current limit")
         for current in (self.operating_current_a, self.short_circuit_current_a):
             if current is not None:
                 require(self.kind in ("PAN", "OND") and current >= 0, "invalid component current")

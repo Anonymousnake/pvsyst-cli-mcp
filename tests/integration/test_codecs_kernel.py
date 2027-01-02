@@ -2,12 +2,17 @@
 
 from dataclasses import replace
 from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 from pvsyst_auto import domain
 from pvsyst_auto.domain import NativeField
 from pvsyst_auto.modeling.electrical import validate_electrical
-from pvsyst_auto.native.catalog import build_btr_text, build_pan_text
+from pvsyst_auto.modeling.wiring import expand_wiring
+from pvsyst_auto.native.catalog import (
+    build_btr_text, build_ond_text, build_pan_text, inspect_component_file, normalize_nameplate,
+)
 from pvsyst_auto.native.codecs import decode_component, decode_sfi_csv
 from pvsyst_auto.native.pvobject import parse_pvobjects
 from tests.support.plant import INVERTER, PANEL, inverter_sample, panel_sample
@@ -111,7 +116,7 @@ class ComponentKernelTests(unittest.TestCase):
                 self.assertEqual(ond.mppt_count, 8)
                 self.assertEqual((ond.operating_current_a, ond.short_circuit_current_a), (20, 48))
                 self.assertEqual([field.raw for field in ond.fields if field.key == "NbInputs"], [str(total)])
-                spec = self.eight_tracker_project(pan, ond)
+                spec = self.project(pan, ond)
                 if total % 8:
                     self.assertIsNone(ond.terminals_per_mppt)
                     with self.assertRaisesRegex(ValueError, "NbInputs"):
@@ -123,6 +128,35 @@ class ComponentKernelTests(unittest.TestCase):
                 self.assertEqual(failures, [] if total == 16 else ["terminal count exceeded"] * 8)
                 self.assertEqual(sum(item.status == "pass" for item in results), 8 if total == 16 else 0)
 
+    def test_main_and_secondary_trackers_keep_physical_limits(self):
+        plate = dict(model="Dual", manufacturer="Lab", pnom_kw=15, vmin_mppt_v=200, vmax_mppt_v=800,
+                     vmax_abs_v=1000, mppt_count=2, terminals_per_mppt=4, terminals_secondary=2,
+                     imax_total_a=51, imax_mppt_a=33, imax_mppt_secondary_a=18,
+                     isc_max_mppt_a=49.5, isc_max_mppt_secondary_a=27)
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "Dual.OND"
+            path.write_text(build_ond_text(**normalize_nameplate("OND", plate)), encoding="utf-8")
+            details = inspect_component_file(path)
+            self.assertEqual((details["warnings"], details["total_terminals"]), ([], 6))
+            self.assertEqual({key: details[key] for key in plate}, plate)
+            ond = decode_component(path.read_bytes(), kind="OND")
+        self.assertEqual(ond.mppt_limits, ((4, 33, 49.5), (2, 18, 27)))
+        self.assertIsNone(ond.terminals_per_mppt)
+        self.assertEqual((ond.operating_current_a, ond.short_circuit_current_a), (18, 27))
+        panel = build_pan_text("P6/72-330", "Lab", 330, 45.8, 9.52, 36.75, 8.98, 1.98, 1)
+        pan = decode_component(panel.encode(), kind="PAN")
+        design = domain.DirectDesignSpec("plant", "fixed_ground", wiring=domain.WiringSpec(10, string_count=5))
+        topology, _ = expand_wiring(design, components=(pan, ond))
+        self.assertEqual([s.mppt for s in topology.strings], [1, 1, 1, 2, 2])
+        devices = (domain.Inverter("INV1", ond.model, 2),)
+        swapped = replace(topology, strings=tuple(replace(s, mppt=3 - s.mppt) for s in topology.strings))
+        for layout, expected in ((topology, set()), (swapped, {"INV1:MPPT:2"})):
+            spec = self.project(pan, ond, layout)
+            results = validate_electrical(spec, devices, components=(pan, ond))
+            failures = [f for f in results if f.status == "hard_infeasible"]
+            self.assertEqual({f.subject for f in failures}, expected)
+            self.assertEqual(any("exceeds 18 A" in f.detail for f in failures), bool(expected))
+
     def test_aggregate_does_not_hide_asymmetric_or_unpaired_inputs(self):
         pan = decode_component(PANEL, kind="PAN")
         data = INVERTER.replace(b"NbMPPT=1", b"NbMPPT=8")
@@ -130,19 +164,23 @@ class ComponentKernelTests(unittest.TestCase):
             with self.subTest(ports=ports):
                 ond = decode_component(data.replace(b"NbInputs=3", b"NbInputs=16\n" + ports), kind="OND")
                 self.assertIsNone(ond.terminals_per_mppt)
-                spec = self.eight_tracker_project(pan, ond)
+                self.assertEqual(ond.mppt_limits, ())
+                spec = self.project(pan, ond)
                 with self.assertRaisesRegex(ValueError, "NbInputs"):
                     validate_electrical(spec, (domain.Inverter("unit", ond.model, 8),), components=(pan, ond))
 
     @staticmethod
-    def eight_tracker_project(pan, ond):
-        strings = tuple(domain.StringAssignment(f"S{index}", "rack", pan.model, 12, "unit", index // 2 + 1)
-                        for index in range(16))
-        topology = domain.Topology("register", strings)
-        rows = (("site", "site", "farm", "project", "plant"), ("total", "total_quantity", 192, "project", "plant"),
+    def project(pan, ond, topology=None):
+        if topology is None:
+            strings = tuple(domain.StringAssignment(f"S{index}", "rack", pan.model, 12, "unit", index // 2 + 1)
+                            for index in range(16))
+            topology = domain.Topology("register", strings)
+        count = sum(s.module_count for s in topology.strings)
+        plane = topology.strings[0].plane_id
+        rows = (("site", "site", "farm", "project", "plant"), ("total", "total_quantity", count, "project", "plant"),
                 ("pan", "equipment", pan.model, "module", pan.model),
                 ("ond", "equipment", ond.model, "inverter", ond.model),
-                ("survey", "geometry", "layout", "plane", "rack"),
+                ("survey", "geometry", "layout", "plane", plane),
                 ("wires", "installed_wiring", topology.topology_id, "project", "plant"))
         facts = tuple(domain.CandidateFact(key, f"register:{key}", "register", "A", field, str(value), value,
                                            domain.FIELD_SPECS[field].unit, key,
@@ -154,8 +192,8 @@ class ComponentKernelTests(unittest.TestCase):
                                        tuple(item.fact_id for item in facts), clear)
         equipment = (domain.Equipment("module", pan.model, pan.sha256, "pan"),
                      domain.Equipment("inverter", ond.model, ond.sha256, "ond"))
-        intent = domain.PhysicalIntent("farm", "site", "b" * 64, 192, "total", False)
-        return domain.ProjectSpec(ledger, "fixed_ground", intent, (domain.Plane("rack", 10, 0, 192, "survey"),),
+        intent = domain.PhysicalIntent("farm", "site", "b" * 64, count, "total", False)
+        return domain.ProjectSpec(ledger, "fixed_ground", intent, (domain.Plane(plane, 10, 0, count, "survey"),),
                                   equipment, domain.InstalledWiring(topology, ("wires",)), None, clear)
 
     def test_project_includes_private_settings_and_interleaved_root_fields(self):

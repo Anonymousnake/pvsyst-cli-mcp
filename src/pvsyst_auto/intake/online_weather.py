@@ -19,6 +19,7 @@ from ..domain import require
 from ..domain.values import finite_number
 from . import weather
 from .bundle import Station, json_object
+from .design import _object
 
 
 PVGIS_TMY_URL = "https://re.jrc.ec.europa.eu/api/v5_3/tmy"
@@ -64,11 +65,15 @@ def _allowed(url):
     require(_is_allowed(url), "expected an allowed HTTPS weather host")
 
 
+class UpstreamWeatherError(ConnectionError, ValueError):
+    """A temporary failure of the weather service or its connection."""
+
+
 class _WeatherRedirect(request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if not _is_allowed(newurl):
             host = parse.urlsplit(newurl).netloc or "(unknown)"
-            raise ValueError(
+            raise UpstreamWeatherError(
                 f"weather provider redirected to external host {host} (HTTP {code}; upstream service may be under maintenance)"
             )
         return super().redirect_request(req, fp, code, msg, headers, newurl)
@@ -85,9 +90,13 @@ def _http_get_json(url, params, *, timeout=30.0, max_bytes=_MAX_BYTES, opener=No
             body = response.read(max_bytes + 1)
     except HTTPError as error:
         error.close()
-        raise ValueError(f"weather provider returned HTTP {error.code}") from None
+        retryable = error.code in (408, 429) or error.code >= 500
+        failure = UpstreamWeatherError if retryable else ValueError
+        raise failure(f"weather provider returned HTTP {error.code}") from None
+    except UpstreamWeatherError:
+        raise
     except (OSError, HTTPException, OverflowError):
-        raise ValueError("weather provider request failed or timed out") from None
+        raise UpstreamWeatherError("weather provider request failed or timed out") from None
     require(len(body) <= max_bytes, "weather response exceeds byte limit")
     try:
         return json_object(body)
@@ -415,10 +424,8 @@ def _weather_bytes(path, site, provider, year, use_horizon, label, timeout, open
 def acquire_online_weather(spec, *, site, external_horizon_active, cache_dir=None, timeout=30.0,
                            opener=None) -> OnlineWeatherResult:
     """Resolve one provider and keep external terrain out of PVGIS irradiance."""
-    require(isinstance(spec, dict) and spec.get("provider") in WEATHER_PROVIDERS, "unknown weather provider")
-    extra = set(spec) - {"provider", "year", "horizon"}
-    if extra:
-        raise ValueError(f"weather.{min(extra)} is unknown")
+    spec = _object(spec, "weather", {"provider", "year", "horizon"})
+    require(spec.get("provider") in WEATHER_PROVIDERS, "unknown weather provider")
     require(spec.get("horizon") in (None, "pvgis"), "unknown weather horizon")
     site = _online_site(site)
     provider = spec["provider"]

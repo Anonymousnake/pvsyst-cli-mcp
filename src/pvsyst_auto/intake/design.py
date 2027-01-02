@@ -22,7 +22,9 @@ def _object(value, path, allowed=None):
     if allowed is not None:
         extra = value.keys() - allowed
         if extra:
-            raise ValueError(f"{path}.{min(extra)} is unknown")
+            bad = sorted(extra)
+            detail = f" (unknown fields: {', '.join(bad)})" if len(bad) > 1 else ""
+            raise ValueError(f"{path}.{bad[0]} is unknown{detail}; allowed: {', '.join(sorted(allowed))}")
     return value.copy()
 
 
@@ -298,7 +300,8 @@ def parse_features(data: dict[str, object], *, geometry: tuple[domain.GeometrySp
     valid = MOUNT_KEYS | {field.name for field in fields(domain.GeometrySpec)}
     for index, plane in enumerate(planes):
         _object(plane, f"geometry[{index}]", valid)
-    losses = _object(data.get("losses", {}), "losses")
+    loss_keys = DC_KEYS | {field.name for field in fields(domain.PhysicalLossSpec)}
+    losses = _object(data.get("losses", {}), "losses", loss_keys)
     if not (data.keys() & {"obstacles", "horizon", "bifacial", "subarrays", "storage"} or losses.keys() - DC_KEYS
             or any(MOUNT_KEYS.intersection(plane) for plane in planes)):
         return None

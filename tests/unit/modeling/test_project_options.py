@@ -61,6 +61,22 @@ class ProjectOptionsTests(SurveyCase):
         with self.assertRaisesRegex(ValueError, "converter"):
             self.expand(replace(design, features=replace(features, subarrays=arrays + (third,))))
 
+    def test_shared_inverter_reserves_stronger_port_for_larger_array(self):
+        ond = self.inverter.snapshot
+        ratings = dict(NbMPPT=2, NbInputs=6, IMaxMain=33, IMaxSec=20, IscMax=48)
+        fields = tuple(replace(f, raw="53") if f.key == "IDCMax" else f for f in ond.fields if len(f.path) == 2)
+        fields += tuple(domain.NativeField(("pvGInverter",), k, str(v)) for k, v in ratings.items())
+        inverter = replace(ond, fields=fields, mppt_count=2, operating_current_a=20, mppt_limits=((3, 33, 48), (3, 20, 48)))
+        mount = domain.PlaneMount("plane-1", "portrait", 0, 0, "fixed")
+        arrays = tuple(domain.SubarraySpec(key, "plane-1", domain.ComponentRef("PAN", "Mono"),
+                                           domain.ComponentRef("OND", "Grid"), domain.WiringSpec(12, string_count=n),
+                                           inverter_group="G") for key, n in (("A", 2), ("B", 3)))
+        features = domain.DesignFeatures((mount,), (), None, None, arrays, domain.PhysicalLossSpec())
+        design = domain.DetailedDesignSpec("site", "fixed_ground", geometry=(self.plane,), features=features,
+                                           approved_capacity_kw=20)
+        topology, _ = expand_wiring(design, module=self.panel.snapshot, inverter=inverter)
+        self.assertEqual([s.mppt for s in topology.strings], [2, 2, 1, 1, 1])
+
     def test_storage_sizing_limits_and_dispatch(self):
         fields = dict(VNomCell="3.2", NCellSerie="16", NBlockParall="2", CapaRef="100",
                       IMaxCharge="25", IMaxDischarge="100")

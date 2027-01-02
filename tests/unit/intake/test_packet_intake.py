@@ -5,7 +5,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from pvsyst_auto import domain
+from pvsyst_auto import domain, verify
 from pvsyst_auto.intake import Document, feature_origins, inspect_documents, parse_features, prepare_design
 from pvsyst_auto.intake.claims import scalar
 from tests.support import plant
@@ -79,6 +79,39 @@ class PacketTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "losses.ac_wiring"):
             parse_features(raw, geometry=geometry, references=())
 
+    def test_loss_fields_and_fraction_hints(self):
+        with self.assertRaisesRegex(ValueError, r"losses.a is unknown \(unknown fields: a, z\); allowed: .*lid_loss"):
+            parse_features({"losses": {"z": 1, "a": 2}}, geometry=self.design.geometry, references=())
+        for key in ("lid_loss", "module_quality_loss"):
+            with self.assertRaisesRegex(ValueError, f"invalid module loss: {key} must be a decimal fraction"):
+                domain.PhysicalLossSpec(**{key: 2})
+
+    def test_pan_tolerance_default_and_explicit_zero_survive_recomputation(self):
+        pan = self.inputs["module_snapshot"]
+        fields = (domain.NativeField(("pvModule",), "PNomTolLow", "0.00"),
+                  domain.NativeField(("pvModule",), "PNomTolUp", "1.50"),
+                  domain.NativeField(("pvModule", "PVObject_Commercial"), "DataSource", "Nameplate, fit"))
+        weather = source("weather.csv", "timestamp,GHI_Wm2,Tamb_C\n2026-01-01 00:00,240,15\n2026-01-01 01:00,250,16")
+        inputs = dict(documents=(weather,), module_snapshot=replace(pan, fields=pan.fields + fields),
+                      inverter_snapshot=self.inputs["inverter_snapshot"])
+        direct = prepare_design(self.design, **inputs)
+        key = "losses.module_quality_loss"
+        origin, = (p for p in direct.provenance if p.parameter == key)
+        self.assertEqual((origin.kind, origin.value, origin.source), ("system_default", "-0.00375", "PAN_PNomTol"))
+        self.assertTrue(any("Mono361（.PAN）由铭牌参数自建" in s for s in direct.unverified_items))
+        for losses, expected in (({"u_wind": 2}, -0.00375), ({"module_quality_loss": 0}, 0)):
+            raw = dict(family="ci_roof", losses=losses)
+            features = parse_features(raw, geometry=self.design.geometry, references=())
+            spec = domain.DetailedDesignSpec("Mesa", "ci_roof", site=self.design.site, geometry=self.design.geometry,
+                                             features=features, provenance=tuple(feature_origins(features, raw)))
+            packet = prepare_design(spec, **inputs)
+            self.assertEqual(packet.design.features.losses.module_quality_loss, expected)
+            self.assertEqual(origin in packet.provenance, expected != 0)
+            self.assertEqual(any("PNomTolLow/PNomTolUp" in s for s in packet.unverified_items), expected == 0)
+            replay = prepare_design(packet.design, **inputs)
+            self.assertEqual(replay.design, packet.design)
+            self.assertEqual(verify.direct_input(replay), verify.direct_input(packet))
+
     def test_direct_inputs_keep_zero_distinct_from_missing(self):
         wiring = domain.WiringSpec(modules_per_string=18, string_count=3)
         design = replace(self.design, wiring=wiring, unverified_items=("核对排水口",))
@@ -125,6 +158,9 @@ class PacketTests(unittest.TestCase):
         for key, name in (("module", "Panel.PAN"), ("inverter", "Grid.OND"), ("weather", "weather.csv"),
                           ("geometry.boundary", "Roof.dxf"), ("site.name", "station.json"), ("load", "load.csv")):
             self.assertEqual((origins[key].kind, origins[key].source), ("document_fact", name))
+        terminals = origins["ratings.Grid20.terminal_count"]
+        self.assertEqual(terminals.value, "3 per MPPT")
+        self.assertIn("整机共 3 个", terminals.note)
         self.assertEqual(origins["geometry.tilt_deg"].kind, "user_assumption")
         self.assertEqual(origins["mismatch"].kind, "system_default")
         self.assertEqual(result.ledger, domain.decode_record(domain.encode_record(result.ledger)))

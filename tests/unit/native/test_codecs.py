@@ -302,6 +302,18 @@ class CatalogTests(unittest.TestCase):
                 self.assertEqual([r["name"] for r in catalog.search_catalog(work, "sites")], ["weather.csv"])
                 self.assertEqual(catalog.search_catalog(work, "variants", project="p.prj")[0]["source"], "pvsyst_builtin")
 
+    def test_nameplate_model_delimiter_and_secondary_ratings(self):
+        with self.assertRaisesRegex(ValueError, "model.*;"):
+            catalog.build_pan_text("P;1", "Lab", 580, 51.5, 14.1, 43.3, 13.4, 2.278, 1.134)
+        plate = dict(model="Dual", manufacturer="Lab", pnom_kw=15, vmin_mppt_v=200, vmax_mppt_v=800,
+                     vmax_abs_v=1000, imax_mppt_a=33, imax_mppt_secondary_a=18, mppt_count=2)
+        with self.assertRaisesRegex(ValueError, "model.*;"):
+            catalog.build_ond_text(**dict(plate, model="Dual;1"))
+        for bad in (dict(mppt_count=3), dict(terminals_secondary=0), dict(isc_max_mppt_secondary_a=17)):
+            self.assertRaises(ValueError, catalog.build_ond_text, **dict(plate, **bad))
+        with self.assertRaisesRegex(ValueError, "imax_total_a"):
+            catalog.normalize_nameplate("OND", dict(plate, imax_total_a=66))
+
     def test_nameplates_and_component_references(self):
         with TemporaryDirectory() as tmp, TemporaryDirectory() as other:
             work, library = Path(tmp).resolve(), Path(other).resolve()
@@ -333,6 +345,7 @@ class CatalogTests(unittest.TestCase):
             (work / "broken.OND").write_bytes(b"PVObject_=pvGInverter\nModel=SG250")
             pv, inv = (SimpleNamespace(**catalog.inspect_component_file(file)) for file in (panel, inverter))
             self.assertEqual(pv.warnings, [])
+            self.assertTrue(pv.data_source.startswith("Nameplate,"))
             self.assertEqual((pv.length_m, pv.cells_series, pv.temp_coeff_voc_pct_per_c), (2.278, 72, -0.26))
             self.assertEqual((inv.imax_mppt_a, inv.imax_total_a, inv.terminals_per_mppt, inv.warnings), (30, 360, 2, []))
             module, = catalog.search_catalog(work, "components", query="LONGI 580", extra_roots=[library])

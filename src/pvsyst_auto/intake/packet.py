@@ -3,6 +3,7 @@
 from dataclasses import dataclass, fields, replace
 from decimal import Decimal
 import json
+import math
 from types import MappingProxyType
 
 from .. import domain
@@ -374,7 +375,34 @@ def _geometry_origins(geometry):
             yield _origin(prefix + key, _display(key, value), document=drawing, default=default)
 
 
-def _design_origins(raw, design, site_file, wiring_file):
+_QUALITY = "losses.module_quality_loss"
+
+
+def _pan_tolerance(snapshot):
+    values = {}
+    for field in snapshot.fields:
+        if field.path == ("pvModule",) and field.key in ("PNomTolLow", "PNomTolUp"):
+            value = float(field.raw)
+            require(math.isfinite(value) and "_" not in field.raw and values.get(field.key, value) == value,
+                    f"invalid or conflicting PAN {field.key}")
+            values[field.key] = value
+    if len(values) == 2:
+        low, up = values["PNomTolLow"], values["PNomTolUp"]
+        return round(-0.25 * (low + up) / 100, 6), low, up
+
+
+def _quality_default(components):
+    tolerances = [_pan_tolerance(s) for s in components if s.kind == "PAN"]
+    if not tolerances or None in tolerances:
+        return None, None
+    effective, low, up = tolerances[0]
+    if not effective or any(value != effective for value, _, _ in tolerances):
+        return None, None
+    note = f"由 PAN 功率公差（{low:g}%..+{up:g}%）推导的 PVsyst 默认值"
+    return effective, _origin(_QUALITY, str(effective), default="PAN_PNomTol", note=note)
+
+
+def _design_origins(raw, design, site_file, wiring_file, quality):
     yield _origin("scope", design.scope)
     yield _origin("family", design.family)
     yield _origin("purpose", design.purpose, default="default_purpose" if design.purpose == "design" else None)
@@ -407,14 +435,23 @@ def _design_origins(raw, design, site_file, wiring_file):
         default_uc = 29 if design.family == "fixed_ground" else 20
         note = "开敞支架默认热损系数" if design.family == "fixed_ground" else "屋面安装默认热损系数"
         yield _origin("losses.u_const", f"{default_uc} W/m²K", default="default_u_const", note=note)
+        if quality:
+            yield quality
 
 
 def _file_origins(decoded):
     for item in decoded:
+        counts = {f.applicability: f.normalized for f in item.facts if f.field == "mppt_count"}
         for fact in item.facts:
             if fact.field in domain.COMPONENT_RATING_FIELDS and fact.field != "equipment":
                 key = f"ratings.{fact.applicability}.{fact.field}"
-                yield _origin(key, f"{fact.normalized} {fact.unit}", document=item.document.name, note=fact.locator)
+                value, note = f"{fact.normalized} {fact.unit}", fact.locator
+                if fact.field == "terminal_count" and fact.scope == "mppt":
+                    value = f"{fact.normalized} per MPPT"
+                    count = counts.get(fact.applicability)
+                    total = f"，整机共 {fact.normalized * count} 个" if count else ""
+                    note = f"{fact.locator} (每路 MPPT 端子数{total})"
+                yield _origin(key, value, document=item.document.name, note=note)
         for band in item.tariffs:
             value = f"{_number(band.rate)} {band.currency}/kWh"
             note = f"{band.account}, {band.day_type}, {band.months or 'all'}, {band.start_minute}-{band.end_minute} min"
@@ -451,11 +488,27 @@ def _feature_risks(features, shading):
         yield "双面模型未单独指定离地高度，请核实实际安装高度"
 
 
-def _unverified(design):
+def _component_risks(design, components):
+    explicit = any(p.parameter == _QUALITY and p.kind == "user_assumption" for p in design.provenance)
+    for snap in components:
+        for field in snap.fields:
+            if field.key != "DataSource" or field.path[1:] not in ((), ("PVObject_Commercial",)):
+                continue
+            ds = field.raw.strip()
+            if ds.startswith("Nameplate,"):
+                yield f"设备 {snap.model}（.{snap.kind}）由铭牌参数自建（{ds}），正式设计建议核实厂家官方 .{snap.kind} 文件"
+        if explicit and snap.kind == "PAN" and isinstance(design, domain.DetailedDesignSpec):
+            tolerance = _pan_tolerance(snap)
+            if tolerance and any(tolerance[1:]) and tolerance[0] != design.features.losses.module_quality_loss:
+                yield (f"{snap.model} 的 PAN 功率公差与指定的 losses.module_quality_loss 不一致，"
+                       "PVsystCLI 8.1.7 会按 PNomTolLow/PNomTolUp 计算，除非 .PAN 公差为 0/0")
+
+
+def _unverified(design, components=()):
     no_cap = "未提供并网限电参数，本次按无额外限电计算"
     roof = "未核验屋面结构荷载与剖面细节"
     shading = "未计入周边建筑、女儿墙、树木及远景山体遮挡，请以现场照片为主、结合地图数据核实"
-    items = [note for note in design.unverified_items if note not in (no_cap, roof, shading)]
+    items = []
     if design.export_limit_kw is None:
         items.append(no_cap)
     if design.family == "ci_roof":
@@ -468,7 +521,11 @@ def _unverified(design):
     limits = [design] + ([a.inverter for a in features.subarrays] if features else [])
     if any(v.imax_mppt_a is not None or v.isc_max_mppt_a is not None for v in limits):
         items.append("每路 MPPT 电流上限采用工程假设，需对照逆变器铭牌核实")
-    return tuple(dict.fromkeys(items))
+    items.extend(_component_risks(design, components))
+    # Regenerate derived notes in the same order when replaying an already prepared design.
+    derived = {no_cap, roof, shading, *items}
+    supplied = (note for note in design.unverified_items if note not in derived)
+    return tuple(dict.fromkeys((*supplied, *items)))
 
 
 def _intervals(decoded, station, weather_series, load_series):
@@ -489,11 +546,17 @@ def _assemble(design, decoded, station, site_file, snapshots, intervals, native=
     design, components, equipment, books = _equipment(design, decoded, snapshots)
     wiring, wiring_file = _wiring(design, decoded, components)
     resolved = _resolved_design(design, station, decoded, wiring)
+    effective, quality = _quality_default(components)
     if isinstance(resolved, domain.DetailedDesignSpec):
         if not resolved.provenance:
             resolved = replace(resolved, provenance=tuple(feature_origins(resolved.features, family=resolved.family)))
         resolved = claims.roof_mounts(resolved, components)
-    origins = list(_design_origins(design, resolved, site_file, wiring_file))
+        prior = next((p for p in resolved.provenance if p.parameter == _QUALITY), None)
+        if quality and prior and prior.kind == "system_default":
+            losses = replace(resolved.features.losses, module_quality_loss=effective)
+            provenance = tuple(quality if p == prior else p for p in resolved.provenance)
+            resolved = replace(resolved, features=replace(resolved.features, losses=losses), provenance=provenance)
+    origins = list(_design_origins(design, resolved, site_file, wiring_file, quality))
     origins.extend(equipment)
     if native:
         origins.append(_origin("weather", weather_file, document=weather_file))
@@ -507,7 +570,7 @@ def _assemble(design, decoded, station, site_file, snapshots, intervals, native=
                 if file is None:
                     books.append(_direct_book(design.scope, label, series, series.source_sha256))
     origins.extend(_file_origins(decoded))
-    unverified = _unverified(resolved)
+    unverified = _unverified(resolved, components)
     origins = _merge_origins(resolved.provenance, origins)
     resolved = replace(resolved, provenance=origins, unverified_items=unverified)
     book = _direct_book(design.scope, "design", resolved)

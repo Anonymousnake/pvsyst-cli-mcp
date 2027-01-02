@@ -627,7 +627,11 @@ class PhysicalLossSpec(Value):
                 require(0 <= value <= 1, "invalid albedo or soiling fraction")
         require(15 <= self.u_const <= 100 and (self.u_wind is None or 0 <= self.u_wind <= 50),
                 "invalid thermal coefficients")
-        require(0 <= self.lid_loss <= 1 and -0.05 <= self.module_quality_loss <= 0.20, "invalid module loss")
+        require(0 <= self.lid_loss <= 1,
+                "invalid module loss: lid_loss must be a decimal fraction in [0, 1] (e.g. 0.02 for 2%)")
+        require(-0.05 <= self.module_quality_loss <= 0.20,
+                "invalid module loss: module_quality_loss must be a decimal fraction in [-0.05, 0.20] "
+                "(e.g. -0.008 for +0.8% gain or 0.02 for 2% loss)")
         if isinstance(self.ac_wiring, tuple):
             distinct((item.inverter_id for item in self.ac_wiring), "inverter AC cables")
         distinct((item.subarray_id for item in self.dc_wiring_mohm), "subarray DC resistance", required=False)
