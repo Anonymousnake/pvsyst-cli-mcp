@@ -279,6 +279,53 @@ class ServiceVerificationTests(unittest.TestCase):
             self.assertEqual((comp_bad["run_ids"], comp_bad["comparison_complete"]), ([], False))
             self.assertEqual(fresh2.verify(root, artifact=exp_bad["path"], mode="integrity")["status"], "ok")
 
+    def test_reprice_linkage_across_usd_sync_mixed_pricing_cny_switch_and_partial(self):
+        with TemporaryDirectory() as temporary, patch.dict(os.environ, {}, clear=True):
+            root = Path(temporary)
+            engine, svc, project, base_routing, roof, ground, blocked = self._routed_project(root)
+            run_def = svc.run_native(root, project=project, variant="VC0", study_id="rp-route",
+                                     routing=dict(base_routing, candidates=[roof, ground]))
+            # 1) USD reprice syncs financial terms into routing_lifecycle_npv across results/export/verify.
+            usd = dict(currency="USD", export_rate=0.14, study_years=20, discount_rate=0.06, cost_per_w=0.8)
+            rp_usd = svc.reprice(root, study_id="rp-route", pricing=usd)
+            self.assertEqual((rp_usd["status"], rp_usd["objective"], rp_usd["routing_comparison"]["study_years"]),
+                             ("ok", "routing_lifecycle_npv", 20))
+            fresh = build_service(engine, extensions=("bess", "bom", "routing"))
+            res_usd = fresh.results(root, study_id="rp-route", view="summary")
+            self.assertEqual((res_usd["winner"], res_usd["routing_comparison"]["study_years"],
+                              res_usd["routing_comparison"]["candidates"][0]["revenue_source"]),
+                             (rp_usd["winner"], 20, "year1_revenue_usd"))
+            exp_usd = fresh.export(root, study_id="rp-route", format="zip", destination="exports/rp-usd.zip")
+            self.assertEqual(fresh.verify(root, artifact=exp_usd["path"], mode="recompute")["status"], "ok")
+            # 2) Single-run reprice creates mixed pricing -> withdraws winner until aligned via study_id.
+            one_id = run_def["candidates"][0]["run_id"]
+            rp_one = fresh.reprice(root, run_id=one_id, pricing=dict(currency="USD", export_rate=0.30))
+            self.assertFalse(rp_one["pricing_consistent"])
+            res_mix = build_service(engine, extensions=("bess", "bom", "routing")).results(
+                root, study_id="rp-route", view="summary")
+            self.assertFalse(res_mix["pricing_consistent"])
+            for layer in (res_mix, res_mix["routing_comparison"]):
+                self.assertFalse({"winner", "recommendation", "selected_id"} & layer.keys())
+            exp_mix = fresh.export(root, study_id="rp-route", format="zip", destination="exports/rp-mix.zip")
+            self.assertFalse(exp_mix["pricing_consistent"])
+            self.assertEqual(fresh.verify(root, artifact=exp_mix["path"], mode="integrity")["status"], "ok")
+            # 3) Non-USD pricing warns under routing_lifecycle_npv; explicit objective="npv" switches cleanly.
+            cny = dict(currency="CNY", export_rate=0.55, cost_per_w=3.2)
+            rp_cny = fresh.reprice(root, study_id="rp-route", pricing=cny)
+            self.assertEqual(rp_cny["objective"], "routing_lifecycle_npv")
+            self.assertTrue(any("非美元电价" in w for w in rp_cny["warnings"]))
+            rp_npv = fresh.reprice(root, study_id="rp-route", objective="npv")
+            self.assertEqual((rp_npv["objective"], rp_npv["objective_source"], rp_npv["winner"]),
+                             ("npv", "explicit", "Roof"))
+            exp_npv = fresh.export(root, study_id="rp-route", format="zip", destination="exports/rp-npv.zip")
+            self.assertEqual(fresh.verify(root, artifact=exp_npv["path"], mode="recompute")["status"], "ok")
+            # 4) Single-run reprice on a partial study preserves study_status="partial".
+            part = fresh.run_native(root, project=project, variant="VC0", study_id="rp-part",
+                                    routing=dict(base_routing, candidates=[roof, blocked]))
+            rp_part = fresh.reprice(root, run_id=part["candidates"][0]["run_id"], pricing=usd)
+            self.assertEqual((rp_part["run_status"], rp_part["study_status"], rp_part["comparison_complete"]),
+                             ("ok", "partial", False))
+
     def test_subarray_met_revision_and_recompute(self):
         with TemporaryDirectory() as temporary, patch.dict(os.environ, {}, clear=True):
             root = Path(temporary)

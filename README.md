@@ -2,7 +2,7 @@
 
 **English** · [简体中文](README.zh-CN.md) · [Migration from v0.109.0](docs/v2/migration-guide.md) · [MIT license](LICENSE)
 
-**V2 · 0.251.1 engineering contract**
+**V2 · 0.251.2 engineering contract**
 
 Design fixed-tilt, single-axis tracking, east-west dome ground arrays, conventional commercial and industrial roofs and PV+BESS storage systems on Windows x64, with local EPW/TMY3 or online weather (PVGIS, NASA POWER, Open-Meteo), PVGIS/DEM far horizons, external 3D obstacles, roof parapets, bifacial modules, heterogeneous multi-model subarrays with shared-inverter PowerSharing, full PAN/OND/BTR component modeling, granular physical losses, 3D equipment siting/two-pole DC & AC cable routing with USD lifecycle ranking, weak-grid `E_Miss` readback and single-pass official PVsyst PDF reports. The CLI and MCP server share 11 tools for finding local equipment, simulating options, evaluating pricing/BESS/BOM and exporting a study. The [contract](docs/v2/v2-contracts.md) defines the requests and the [capability ledger](docs/v2/capability-ledger.json) identifies their checks.
 
@@ -13,7 +13,7 @@ Use a tested Windows wheel and a licensed PVsyst 8 installation for native simul
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install ".\pvsyst_cli_mcp-0.251.1-cp310-abi3-win_amd64.whl[pdf]"
+python -m pip install ".\pvsyst_cli_mcp-0.251.2-cp310-abi3-win_amd64.whl[pdf]"
 ```
 
 Set `PVSYST_WORKSPACE` to a dedicated project directory or start in that directory. Launch `pvsyst-mcp` or `pvsyst-cli-mcp` from the same environment for MCP over stdio. Set `PVSYST_CLI` if the executable is outside the default installation. Internal study data belongs in `.pvsyst/studies/<study_id>/`. Use relative paths and new destination names for exports.

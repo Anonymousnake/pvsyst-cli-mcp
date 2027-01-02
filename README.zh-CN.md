@@ -2,7 +2,7 @@
 
 [English](README.md) · **简体中文** · [从 v0.109.0 迁移](docs/v2/migration-guide.md) · [MIT 许可证](LICENSE)
 
-**V2 · 0.251.1 工程契约**
+**V2 · 0.251.2 工程契约**
 
 面向 Windows x64 上的固定倾角、平单轴跟踪、东西人字架地面电站、常规工商业屋顶及光储一体化系统，支持本机 EPW/TMY3 与在线气象源（PVGIS/NASA POWER/Open-Meteo）、PVGIS/DEM 远景地平线、外部 3D 遮挡与女儿墙、双面组件、异构多型号子阵与共逆变器 PowerSharing、PAN 弱光/IEC 61853 校准、OND 三电压/热降额与 BTR 电池建模、细项物理损耗、三维布点与双极/跨区走线及美元全生命周期比选、弱电网 `E_Miss` 缺供回读以及同次仿真直出官方 PVsyst PDF 报告。CLI 与 MCP 共用 11 个工具，可查本机设备、模拟方案、评估收益/储能/BOM 并交付项目。[接口契约](docs/v2/v2-contracts.md)列出参数，[能力台账](docs/v2/capability-ledger.json)列出对应验证。
 
@@ -13,7 +13,7 @@
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install ".\pvsyst_cli_mcp-0.251.1-cp310-abi3-win_amd64.whl[pdf]"
+python -m pip install ".\pvsyst_cli_mcp-0.251.2-cp310-abi3-win_amd64.whl[pdf]"
 ```
 
 将 `PVSYST_WORKSPACE` 设为独立项目目录，默认使用当前目录。MCP 客户端可从同一环境启动 `pvsyst-mcp` 或 `pvsyst-cli-mcp`，通过标准输入输出通信。若程序装在其他位置，可设置 `PVSYST_CLI`。研究数据保存在 `.pvsyst/studies/<study_id>/`。文件使用工作区相对路径，导出请选择新文件名。

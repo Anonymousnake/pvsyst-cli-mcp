@@ -1449,8 +1449,10 @@ class StudyService:
     @_operation
     def reprice(self, workspace_root: Path, *, pricing: dict[str, object] | None = None,
                 bess: dict[str, object] | None = None, study_id: str | None = None,
-                run_id: str | None = None) -> dict[str, object]:
-        require(pricing is not None or bess is not None, "supply pricing or bess")
+                run_id: str | None = None, objective: str | None = None,
+                reference: str | None = None) -> dict[str, object]:
+        require(pricing is not None or bess is not None or objective is not None, "supply pricing, bess or objective")
+        require(objective is None or study_id is not None, "objective requires study_id")
         terms = _pricing(workspace_root, pricing) if pricing is not None else None
         runs, state = _select_study(workspace_root, study_id, run_id)
         require(runs, "no completed runs in this study")
@@ -1461,9 +1463,13 @@ class StudyService:
             if spec is not None:
                 _apply_bess(self._bess_extension(spec), self.files, run, spec)
         rows = [_save(workspace_root, run, update=True) for run in runs]
-        is_study_comp = study_id is not None and _is_comparison_study(runs, state)
+        if run_id is not None:
+            return _reprice_single_reply(workspace_root, runs[0], rows[0], self.extensions.get("routing"))
+        is_study_comp = _is_comparison_study(runs, state)
         if not is_study_comp:
+            require(objective is None, "objective requires a multi-candidate study")
             return rows[0]
+        state = _apply_reprice_objective(runs, state, objective, reference)
         comp, routing_comp, cost_model = _study_comparison(runs, state, self.extensions.get("routing"))
         _refresh_study_state(workspace_root, study_id, runs, state, comp, cost_model)
         payload = _attach_comparison_payload(dict(study_id=study_id, runs=rows, **_combined(rows)),
@@ -1546,10 +1552,12 @@ def _export_reply(fmt, name, rows, comp):
                 "succeeded_count", "failed_count", "failed_candidates", "failed_details"):
         if key in comp:
             reply[key] = comp[key]
-    if comp.get("comparison_complete"):
+    if comp.get("comparison_complete") and comp.get("pricing_consistent") is not False:
         for key in ("recommendation", "selected_id"):
             if key in comp:
                 reply[key] = comp[key]
+    if comp.get("pricing_consistent") is False:
+        reply["pricing_consistent"] = False
     warnings = list(dict.fromkeys((*comp.get("warnings", ()), *(w for row in rows for w in row.get("warnings", ())))))
     if warnings:
         reply["warnings"] = warnings
@@ -1562,6 +1570,39 @@ def _routing_comparison(extension, rows, cost_model=None):
             cost_model = rows[0]["routing"].get("cost_model")
         return extension.evaluate_candidates_lifecycle(rows, cost_model=cost_model)
     return None
+
+
+def _reprice_single_reply(root, run, row, routing_ext):
+    parent_study = run.metadata["study_id"]
+    parent_runs, parent_state = _select_study(root, parent_study, None)
+    if not _is_comparison_study(parent_runs, parent_state):
+        return row
+    comp, _, cost_model = _study_comparison(parent_runs, parent_state, routing_ext)
+    _refresh_study_state(root, parent_study, parent_runs, parent_state, comp, cost_model)
+    reply = dict(row, run_status="ok", study_status=comp["study_status"],
+                 comparison_complete=comp["comparison_complete"])
+    if comp.get("pricing_consistent") is False:
+        reply["pricing_consistent"] = False
+        reply["warnings"] = list(dict.fromkeys((*(reply.get("warnings") or ()), *(comp.get("warnings") or ()))))
+    return reply
+
+
+def _apply_reprice_objective(runs, state, objective, reference):
+    if objective is None and reference is None:
+        return state
+    updated = dict(state or {})
+    if objective is not None:
+        require(objective in verify.OBJECTIVES, "unsupported objective")
+        require(objective != "routing_lifecycle_npv" or all(r.metadata.get("routing") for r in runs),
+                "routing_lifecycle_npv requires routed candidates")
+        updated.update(objective=objective, objective_source="explicit")
+    if reference is not None:
+        updated["reference"] = reference
+    eff_obj = updated.get("objective")
+    if eff_obj == "incremental_npv":
+        names = {r.metadata["name"] for r in runs}
+        require(updated.get("reference") in names, "select a reference candidate")
+    return updated
 
 
 def _study_comparison(runs, state, routing_ext):
@@ -1578,14 +1619,18 @@ def _study_comparison(runs, state, routing_ext):
     else:
         objective, obj_source = "energy", "fallback_default"
     reference = state.get("reference") if state else (rows[0].get("reference") if rows else None)
-    cost_model = (state.get("cost_model") or None) if state else (
-        rows[0]["routing"].get("cost_model") if all_routed else None)
+    base_cost = ((state.get("base_cost_model") if state else None)
+                 or (rows[0]["routing"].get("cost_model") if all_routed else None)
+                 or (state.get("cost_model") if state else None))
+    cost_model = verify.effective_routing_cost_model(rows, base_cost) if all_routed else None
     failed = tuple(state.get("failed_details") or ()) if state else ()
     total = state.get("total_candidates") if state else len(rows)
     raw = _routing_comparison(routing_ext, rows, cost_model)
     comp = verify.build_comparison(rows, objective=objective, objective_source=obj_source, reference=reference,
                                    failed_details=failed, total_candidates=total, routing_comparison=raw)
-    sanitized = verify.sanitize_routing_comparison(raw, complete=comp["comparison_complete"], objective=objective)
+    sanitized = verify.sanitize_routing_comparison(
+        raw, complete=comp["comparison_complete"], objective=objective,
+        pricing_consistent=comp.get("pricing_consistent", True))
     return comp, sanitized, cost_model
 
 
@@ -1659,8 +1704,11 @@ def _refresh_study_state(root, study, runs, state, comp, cost_model):
             candidates.append(dict(name=name, status="ok", run_id=meta["run_id"], warnings=meta.get("warnings", [])))
         else:
             candidates.append(existing[name])
+    base_cost = ((state.get("base_cost_model") if state else None)
+                 or (runs[0].metadata["routing"].get("cost_model") if runs and runs[0].metadata.get("routing") else None)
+                 or (state.get("cost_model") if state else None))
     saved = dict(schema_version=1, study_id=study, run_ids=[r.metadata["run_id"] for r in runs],
-                 candidates=candidates, cost_model=dict(cost_model or {}),
+                 candidates=candidates, base_cost_model=dict(base_cost or {}), cost_model=dict(cost_model or {}),
                  errors=list((state or {}).get("errors") or ()),
                  missing_inputs=list((state or {}).get("missing_inputs") or ()), **comp)
     _save_study_state(root, study, saved)
@@ -1688,7 +1736,8 @@ def _finalize_comparison(root, study, evaluated, preview, objective, objective_s
         saved = dict(schema_version=1, study_id=study,
                      run_ids=[row["run_id"] for row in rows if row.get("run_id")],
                      candidates=[_candidate_snapshot(row) for row in evaluated],
-                     cost_model=dict(cost_model or {}), errors=errors, missing_inputs=missing, **comp)
+                     base_cost_model=dict(cost_model or {}), cost_model=dict(cost_model or {}),
+                     errors=errors, missing_inputs=missing, **comp)
         _save_study_state(root, study, saved)
     return response
 

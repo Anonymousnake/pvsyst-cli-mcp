@@ -481,3 +481,22 @@ class QuickEstimateTests(DecisionCase):
         result = summarize_diagnostics(run, dc_kwp=10)
         self.assertEqual((result["soiling_loss_kwh_m2"], result["bifacial_rear_kwh_m2"]), (0.3, 0.15))
         self.assertIsNone(result["ac_energy_balance_kwh"])
+
+    def test_native_self_consumption_settlement_and_export_only_warning(self):
+        # Hour 0: surplus export; Hour 1: outage with E_Miss; Hour 2: off-peak grid charge.
+        ch = dict(E_User=(10, 8, 5), EFrGrid=(0, 0, 7), E_Miss=(0, 2, 0),
+                  EDirUse=(14, 6, 0), EBatDis=(0, 0, 0), CL_InvB=(0, 0, 0))
+        output = replace(self.first.output, required_variables=("E_Grid", *ch))
+        run = self.receipt(replace(self.first, output=output), "native-sc", (4, 0, 0), **ch)
+        self_use = domain.PricingSpec(currency="USD", mode="self_use", import_rate=0.20, export_rate=0.05,
+                                      demand_rate_per_kw=10, capex=100, annual_opex=0, study_years=1, discount_rate=0)
+        res = calculate_economics(run, self_use, dc_kwp=10)
+        # Avoided import: (10-0)+(6-0)+(5-7)=14 kWh @ 0.20 = 2.80; export: 4 @ 0.05 = 0.20;
+        # Jan peak (22:00,23:00): 10->0 (+10 kW); Feb peak (00:00 grid charge): 5->7 (-2 kW) => +8 kW @ 10 = 80.00
+        self.assertEqual((res["status"], res["year1_revenue"]), ("calculated", 83.0))
+        self.assertTrue(res["assumptions"]["native_self_consumption"])
+        export_only = domain.PricingSpec(currency="USD", mode="export", export_rate=0.05)
+        warned = calculate_economics(run, export_only, dc_kwp=10)
+        self.assertEqual(warned["year1_revenue"], 0.2)
+        self.assertTrue(warned["assumptions"]["export_only_on_native_self_use"])
+        self.assertTrue(any("import_rate" in w for w in warned["warnings"]))

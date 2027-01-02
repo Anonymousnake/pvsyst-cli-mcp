@@ -191,9 +191,9 @@ Objective = Literal["energy", "year1_revenue", "npv", "incremental_npv", "routin
 
 class Compare(Simulation):
     candidates: list[Candidate] = Field(min_length=2)
-    base: DesignInput | None = Field(None, description="Shared design inputs.")
+    base: DesignInput | None = None
     objective: Objective = "energy"
-    reference: Text | None = Field(None, description="Incremental NPV reference.")
+    reference: Text | None = None
 
 
 class Run(Simulation):
@@ -225,14 +225,16 @@ class Results(Target):
 
 
 class Price(Target):
-    pricing: Pricing | None = Field(None, description="Rates/costs or JSON path.")
-    bess: Values | None = Field(None, validate_default=True, description="Optional BESS dispatch or sweep spec.")
+    pricing: Pricing | None = None
+    bess: Values | None = None
+    objective: Objective | None = Field(None, validate_default=True)
+    reference: Text | None = None
 
-    @field_validator("bess")
+    @field_validator("objective")
     @classmethod
     def check_payload(cls, value, info: ValidationInfo):
-        if "pricing" in info.data and info.data["pricing"] is None and value is None:
-            raise ValueError("Provide pricing or bess")
+        if info.data.get("pricing") is None and info.data.get("bess") is None and value is None:
+            raise ValueError("Provide pricing, bess or objective")
         return value
 
 

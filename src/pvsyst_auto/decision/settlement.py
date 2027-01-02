@@ -144,6 +144,28 @@ class PricingColumns:
             return (total * self.cadence + reduction * self.demand_rate * 3600) / (3600 * self.cadence)
         return total / 3600
 
+    def value_native(self, grid_kwh, user_kwh, fr_grid_kwh, miss_kwh=None):
+        n = len(self.intervals)
+        require(len(grid_kwh) == len(user_kwh) == len(fr_grid_kwh) == n, "missing_coverage: native storage")
+        miss = (0,) * n if miss_kwh is None else miss_kwh
+        require(len(miss) == n, "missing_coverage: E_Miss")
+        actual = [0] * len(self.baseline_peaks)
+        total = 0
+        cap = self.export_cap
+        for g, u, fr, ms, (buy, sell, _, bucket) in zip(grid_kwh, user_kwh, fr_grid_kwh, miss, self.intervals):
+            served = (u - ms) * 3600
+            imported = fr * 3600
+            exported = g * 3600
+            if cap is not None and exported > cap:
+                exported = cap
+            total += (served - imported) * buy + exported * (sell if exported >= 0 else buy)
+            if bucket is not None and imported > actual[bucket]:
+                actual[bucket] = imported
+        if self.demand_rate is not None:
+            reduction = sum(self.baseline_peaks) - sum(actual)
+            return (total * self.cadence + reduction * self.demand_rate * 3600) / (3600 * self.cadence)
+        return total / 3600
+
 
 def _peak_columns(schedule, stamps, slots, demand):
     if schedule.demand_rate_per_kw is None:
@@ -203,9 +225,40 @@ def compile_pricing(schedule, load, stamps, cadence, calendar, *, exact: bool) -
     return PricingColumns(cadence, intervals, peaks, rate, cap)
 
 
-def year_one_minor(receipt: NativeReceipt, schedule: TariffSchedule, load: LoadSeries | None) -> Decimal:
+def has_native_self_consumption(receipt: NativeReceipt) -> bool:
+    names = {item.variable for item in receipt.readback.series}
+    return {"E_Grid", "E_User", "EFrGrid"} <= names and bool({"EDirUse", "EBatDis"} & names)
+
+
+def _native_minor(receipt: NativeReceipt, schedule: TariffSchedule) -> Decimal:
+    output = receipt.execution.output
+    by_var = {item.variable: item for item in receipt.readback.series}
+    grid, user, fr_grid = by_var.get("E_Grid"), by_var.get("E_User"), by_var.get("EFrGrid")
+    require(grid is not None and user is not None and fr_grid is not None, "required_channel_missing: native storage")
+    miss = by_var.get("E_Miss")
+    with localcontext(Context(prec=1350)):
+        g = tuple(map(_decimal, grid.samples))
+        u = tuple(map(_decimal, user.samples))
+        fr = tuple(map(_decimal, fr_grid.samples))
+        ms = tuple(map(_decimal, miss.samples)) if miss is not None else (Decimal(0),) * len(g)
+        demand = tuple((ui - mi) * 3600 for ui, mi in zip(u, ms, strict=True))
+        table = _rate_table(schedule.import_rate, schedule.export_rate, schedule.periods)
+        slots = tuple(_calendar(schedule, grid.timestamps_utc, output.cadence_seconds, output.calendar))
+        rates = _priced_rates(table, slots, True, _decimal)
+        months, peaks = _peak_columns(schedule, grid.timestamps_utc, slots, demand)
+        intervals = tuple((*rates[slot], 0, months[i] if months else None) for i, (_, slot) in enumerate(slots))
+        rate = None if schedule.demand_rate_per_kw is None else _decimal(schedule.demand_rate_per_kw)
+        cap = None if schedule.export_limit_kw is None else _decimal(schedule.export_limit_kw) * output.cadence_seconds
+        columns = PricingColumns(output.cadence_seconds, intervals, peaks, rate, cap)
+        return columns.value_native(g, u, fr, ms) * 10 ** schedule.minor_digits
+
+
+def year_one_minor(receipt: NativeReceipt, schedule: TariffSchedule, load: LoadSeries | None, *,
+                   native_self_use: bool = False) -> Decimal:
     """Keep sub-minor precision for comparisons and discounted cash flows."""
     require(type(receipt) is NativeReceipt, "mandatory_readback: expected native receipt")
+    if native_self_use:
+        return _native_minor(receipt, schedule)
     output = receipt.execution.output
     grid = next((item for item in receipt.readback.series if item.variable == "E_Grid"), None)
     require(grid is not None, "required_channel_missing: E_Grid")

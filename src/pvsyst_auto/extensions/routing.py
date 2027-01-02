@@ -528,7 +528,8 @@ def _lifecycle_row(row):
     plan = row["routing"]
     metrics, economics = row["diagnostics"], row.get("economics") or {}
     useful = metrics.get("useful_yield_kwh")
-    revenue = economics.get("year1_revenue") if economics.get("currency") == "USD" else None
+    export_only = (economics.get("assumptions") or {}).get("export_only_on_native_self_use")
+    revenue = economics.get("year1_revenue") if economics.get("currency") == "USD" and not export_only else None
     return dict(plan["lifecycle_inputs"], name=row.get("name") or plan["name"], run_id=row["run_id"],
                 useful_yield_kwh=metrics.get("grid_kwh") if useful is None else useful,
                 grid_kwh=metrics.get("grid_kwh"), ac_ohmic_loss_kwh=metrics.get("ac_ohmic_loss_kwh"),

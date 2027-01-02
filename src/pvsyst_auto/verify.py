@@ -227,6 +227,55 @@ _SOURCE_LABELS = {
     "fallback_default": "默认回退目标",
 }
 _WINNER_KEYS = ("winner", "recommendation", "selected_id")
+_SYNC_COST_KEYS = ("study_years", "discount_rate", "degradation", "tariff_escalation", "opex_escalation")
+
+
+def _pricing_signature(row):
+    pricing = row.get("pricing")
+    if not isinstance(pricing, dict):
+        return None
+    clean = {k: v for k, v in pricing.items() if k != "sources"}
+    return json.dumps(clean, sort_keys=True, ensure_ascii=False)
+
+
+def effective_routing_cost_model(rows, base_cost_model=None):
+    base = dict(base_cost_model or (rows[0]["routing"].get("cost_model") if rows and rows[0].get("routing") else {}) or {})
+    if not rows:
+        return base or None
+    sigs = {_pricing_signature(row) for row in rows}
+    if len(sigs) != 1 or None in sigs:
+        return base or None
+    if not all((row.get("economics") or {}).get("currency") == "USD"
+               and not ((row.get("economics") or {}).get("assumptions") or {}).get("export_only_on_native_self_use")
+               for row in rows):
+        return base or None
+    pricing = rows[0].get("pricing") or {}
+    for key in _SYNC_COST_KEYS:
+        if key in pricing:
+            base[key] = pricing[key]
+    return base or None
+
+
+def _pricing_audit(rows, objective):
+    warnings = []
+    sigs = {_pricing_signature(row) for row in rows}
+    if len(rows) > 1 and len(sigs) > 1 and objective != "energy":
+        warnings.append("研究内各候选电价口径不一致（存在单独调价或币种差异），在统一按 study_id 调用 pv_price 对齐所有候选前不输出最终推荐方案。")
+        return False, warnings
+    if objective == "routing_lifecycle_npv":
+        currencies = {row["economics"]["currency"] for row in rows if (row.get("economics") or {}).get("currency")}
+        if currencies and currencies != {"USD"}:
+            names = "/".join(sorted(currencies))
+            warnings.append(
+                f"当前研究主目标为美元口径 routing_lifecycle_npv，已配置的非美元电价（{names}）未并入三维走线美元净现值排序；"
+                f"如需按 {names} 经济性排序，请在 pv_price 显式传入 objective=\"npv\" 或 \"year1_revenue\"。"
+            )
+        if any(((row.get("economics") or {}).get("assumptions") or {}).get("export_only_on_native_self_use") for row in rows):
+            warnings.append("当前电价仅按余电上网 E_Grid 计费（未含厂内自发自用节省），三维走线美元净现值仍沿用统一电价折现，未代入局部余电收益；"
+                            "如需按实际电价计入，请在 pv_price 提供 import_rate。")
+    if any(row.get("bess") for row in rows):
+        warnings.append("多方案主排序基于光伏侧指标；各方案后处理储能调度/初筛结果已按单方案独立记录。")
+    return True, warnings
 
 
 def resolve_objective(explicit=None, *, has_routing=False, fallback="energy"):
@@ -261,16 +310,18 @@ def failed_record(row):
     )
 
 
-def sanitize_routing_comparison(routing_comparison, *, complete, objective):
+def sanitize_routing_comparison(routing_comparison, *, complete, objective, pricing_consistent=True):
     if not routing_comparison:
         return None
     result = dict(routing_comparison)
     candidates = result.get("candidates") or ()
     leader = result.get("winner") or (candidates[0]["name"] if candidates else None)
-    if not complete:
+    if not complete or not pricing_consistent:
         for key in _WINNER_KEYS:
             result.pop(key, None)
-        result["comparison_complete"] = False
+        result["comparison_complete"] = bool(complete)
+        if not pricing_consistent:
+            result["pricing_consistent"] = False
         if leader is not None:
             result["provisional_leader"] = leader
         return result
@@ -423,6 +474,20 @@ def _complete_comparison(result, rows, objective, objective_source, ranked, rout
     return result
 
 
+def _inconsistent_pricing(result, rows, objective, reference, routing_comparison):
+    result["pricing_consistent"] = False
+    try:
+        ranked = rank(rows, objective, reference, routing_comparison=routing_comparison)
+        provisional = [dict(item, rank=i) for i, item in enumerate(ranked["ranking"], 1)]
+    except ValueError:
+        provisional = []
+    result["provisional_ranking"] = provisional
+    if provisional:
+        result["provisional_leader"] = provisional[0]["name"]
+    result["recommendation_basis"] = "研究内各候选电价口径不一致，暂不输出最终推荐方案，请按 study_id 统一调价后再比较。"
+    return result
+
+
 def build_comparison(rows, *, objective, objective_source, reference=None, failed_details=(),
                      total_candidates=None, routing_comparison=None, preview=False):
     failed = [dict(item) for item in failed_details]
@@ -452,6 +517,10 @@ def build_comparison(rows, *, objective, objective_source, reference=None, faile
         result["recommendation_basis"] = _basis_text(
             objective, objective_source, complete, [], [], None, "", failed_names, total, succeeded)
         return result
+    pricing_ok, pricing_warnings = _pricing_audit(rows, objective)
+    result["warnings"] = list(dict.fromkeys((*result["warnings"], *pricing_warnings)))
+    if not pricing_ok:
+        return _inconsistent_pricing(result, rows, objective, reference, routing_comparison)
     ranked = rank(rows, objective, reference, routing_comparison=routing_comparison)
     scores = ranked["ranking"]
     unit = _objective_unit(objective, rows, routing_comparison)
@@ -488,14 +557,15 @@ def _verify_unified_comparison(comparison, runs, routing_ext):
         if objective == "routing_lifecycle_npv":
             require(routing_ext is not None, "routing extension required to verify routing lifecycle comparison")
         if routing_ext is not None:
-            routing_comp = routing_ext.evaluate_candidates_lifecycle(rows, cost_model=comparison.get("cost_model") or None)
+            model = effective_routing_cost_model(rows, comparison.get("cost_model") or None)
+            routing_comp = routing_ext.evaluate_candidates_lifecycle(rows, cost_model=model)
     expected = build_comparison(rows, objective=objective, objective_source=source,
                                 reference=comparison.get("reference"), failed_details=failed,
                                 total_candidates=comparison["total_candidates"], routing_comparison=routing_comp)
-    if not expected["comparison_complete"]:
-        require(not (set(_WINNER_KEYS) & comparison.keys()), "incomplete comparison must not contain a final recommendation")
-    checked = ("status", "study_status", "comparison_complete", "objective", "objective_source", "reference",
-               "tie_break_rule", "ranking", "recommendation", "selected_id", "winner", "tied", "margin",
+    if not expected["comparison_complete"] or expected.get("pricing_consistent") is False:
+        require(not (set(_WINNER_KEYS) & comparison.keys()), "incomplete or inconsistent comparison must not contain a final recommendation")
+    checked = ("status", "study_status", "comparison_complete", "pricing_consistent", "objective", "objective_source",
+               "reference", "tie_break_rule", "ranking", "recommendation", "selected_id", "winner", "tied", "margin",
                "delta_vs_runner_up_usd", "highlights", "provisional_ranking", "provisional_leader")
     for key in checked:
         require(comparison.get(key) == expected.get(key), "comparison differs from verified metrics")

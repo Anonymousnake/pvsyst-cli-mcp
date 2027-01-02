@@ -407,6 +407,8 @@ def render_report(views: dict[str, object]) -> str:
             f"失败候选：{_markdown(failed)}，本报告不输出最终推荐方案。",
             "",
         ))
+    elif comp.get("pricing_consistent") is False:
+        lines.extend(("> **电价口径未对齐**：各候选电价或币种不一致，本报告暂不输出最终推荐方案。", ""))
     lines.extend(("## 工程 KPI 汇总", ""))
     columns, summary = _summary(views, brief=True)
     _table(lines, columns.values(), summary)
